@@ -1539,11 +1539,11 @@ mod tests {
         let projection = Extraction {
             status: Status::Extracted,
             units: [
-                ("A1", "Title"),
+                ("A1", "the box is empty."),
                 ("A5", "Email"),
                 ("A6", "x"),
                 ("A7", "y"),
-                ("A8", "Note"),
+                ("A8", "the box is empty."),
             ]
             .into_iter()
             .map(|(cell, value)| Unit {
