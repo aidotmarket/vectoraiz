@@ -18,6 +18,8 @@ listing-preview-test-switch = []
 vz-core.workspace = true
 serde_json.workspace = true
 serde.workspace = true
+csv.workspace = true
+regex.workspace = true
 uuid = { version = "1", features = ["serde", "v4"] }
 anyhow = "1"
 quick-xml = "=0.38.4"

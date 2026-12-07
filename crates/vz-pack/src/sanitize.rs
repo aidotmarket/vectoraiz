@@ -1345,12 +1345,7 @@ impl EstateCsvTransform {
     }
 }
 
-pub fn needs_estate_csv_prefix(value: &str) -> bool {
-    value.starts_with(['\t', '\r'])
-        || value
-            .trim_start_matches(|c: char| c.is_whitespace() || c.is_control())
-            .starts_with(['=', '+', '-', '@'])
-}
+pub use crate::estate_csv::needs_estate_csv_prefix;
 
 /// Bind decoded release findings to their review context.
 pub struct EstateReadbackContext<'a> {
