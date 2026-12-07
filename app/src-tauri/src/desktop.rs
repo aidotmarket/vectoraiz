@@ -39,7 +39,14 @@ struct EstateJob {
     id: uuid::Uuid,
     generation: uuid::Uuid,
     cancel: tokio_util::sync::CancellationToken,
-    scan: bool,
+    kind: EstateJobKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EstateJobKind {
+    Inventory,
+    Scan,
+    Stage,
 }
 
 struct EstateScanSlot<R: tauri::Runtime> {
@@ -470,6 +477,12 @@ fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R>
         estate_scan_start,
         estate_scan_page,
         estate_scan_cancel,
+        estate_stage_review,
+        estate_stage_cancel,
+        estate_review_preview,
+        estate_review_accept,
+        estate_review_invalidate,
+        estate_transfer,
         app_status,
         app_disclosure,
         app_connect_claude,
@@ -1848,13 +1861,7 @@ struct DesktopListingStatus {
 fn estate_policy(
     policy: &vz_pack::listing_policy::ListingPolicy,
 ) -> Result<vz_pack::listing_policy::PolicyLease, vz_pack::listing_policy::ListingError> {
-    use vz_pack::listing_policy::{self, ListingError};
-    let lease = policy.policy_lease()?;
-    if !listing_policy::estate_broker_preview_on() {
-        return Err(ListingError::PreviewDisabled);
-    }
-    lease.check(policy)?;
-    Ok(lease)
+    vz_pack::listing_commands::require_estate(policy)
 }
 
 fn estate_failure(error: anyhow::Error) -> vz_pack::listing_commands::ListingFailure {
@@ -1921,7 +1928,7 @@ fn estate_inventory_start<R: tauri::Runtime>(
             id,
             generation,
             cancel: cancel.clone(),
-            scan: false,
+            kind: EstateJobKind::Inventory,
         });
         drop(current);
         tauri::async_runtime::spawn(async move {
@@ -1963,7 +1970,7 @@ async fn estate_inventory_page<R: tauri::Runtime>(
                 .lock()
                 .unwrap()
                 .as_ref()
-                .is_some_and(|job| job.generation == generation && !job.scan);
+                .is_some_and(|job| job.generation == generation && job.kind == EstateJobKind::Inventory);
             let page = estate_store(&app, false)?.estate_inventory_page(
                 generation,
                 cursor,
@@ -2049,7 +2056,7 @@ fn estate_scan_start<R: tauri::Runtime>(
             id,
             generation,
             cancel: cancel.clone(),
-            scan: true,
+            kind: EstateJobKind::Scan,
         });
         drop(current);
         let slot = EstateScanSlot { app, id };
@@ -2090,7 +2097,7 @@ async fn estate_scan_page<R: tauri::Runtime>(
             let current = jobs.current.lock().unwrap();
             let active = current
                 .as_ref()
-                .filter(|job| job.scan && job.generation == generation)
+                .filter(|job| job.kind == EstateJobKind::Scan && job.generation == generation)
                 .map(|job| job.id);
             let runtime = estate_scan_runtime(&app)?;
             let page = estate_store(&app, false)?
@@ -2446,7 +2453,13 @@ mod estate_tests {
                 estate_inventory_cancel,
                 estate_scan_start,
                 estate_scan_page,
-                estate_scan_cancel
+                estate_scan_cancel,
+                estate_stage_review,
+                estate_stage_cancel,
+                estate_review_preview,
+                estate_review_accept,
+                estate_review_invalidate,
+                estate_transfer,
             ])
             .build(context)
             .unwrap();
@@ -2476,6 +2489,26 @@ mod estate_tests {
             ),
             ("estate_scan_page", json!({ "generation": missing })),
             ("estate_scan_cancel", json!({ "job": missing })),
+            ("estate_stage_review", json!({
+                "generation": missing, "selection": {"item_ids": [1]},
+                "cardEdits": {"description": "", "source_description": ""},
+                "sampleChoice": {"mode": "none"}
+            })),
+            ("estate_stage_cancel", json!({"generation": missing})),
+            ("estate_review_preview", json!({
+                "current": {"pack_id": missing, "generation": missing, "review_hash": "0".repeat(64)},
+                "member": 0, "sample": false
+            })),
+            ("estate_review_accept", json!({
+                "current": {"pack_id": missing, "generation": missing, "review_hash": "0".repeat(64)}
+            })),
+            ("estate_review_invalidate", json!({
+                "current": {"pack_id": missing, "generation": missing, "review_hash": "0".repeat(64)}
+            })),
+            ("estate_transfer", json!({
+                "current": {"pack_id": missing, "generation": missing, "review_hash": "0".repeat(64)},
+                "target": {"kind": "package", "directory": &source}
+            })),
         ];
         for (command, args) in &arguments {
             assert!(
@@ -2795,4 +2828,129 @@ mod estate_tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
+}
+
+#[tauri::command]
+async fn estate_stage_review<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    generation: uuid::Uuid,
+    selection: vz_pack::estate_pack::EstateSelection,
+    card_edits: vz_pack::estate_pack::CardEdits,
+    sample_choice: Option<vz_pack::estate_pack::SampleChoice>,
+) -> Result<vz_pack::listing_commands::EstateReviewReference, vz_pack::listing_commands::ListingFailure> {
+    use tauri::Manager;
+    use vz_pack::listing_commands;
+    let policy = vz_pack::listing_policy::system();
+    let lease = estate_policy(policy).map_err(|error| estate_failure(error.into()))?;
+    let store = estate_store(&app, false).map_err(estate_failure)?;
+    let context = (|| -> anyhow::Result<_> {
+        Ok(vz_pack::review_build::EstateBuildContext {
+            worker: vz_core::worker::executable()?,
+            scanner_resource: estate_scan_runtime(&app)?,
+            pdfium: app.path().resource_dir().ok().map(|dir| dir.join("assets/pdfium/lib/libpdfium.dylib")),
+        })
+    })().map_err(estate_failure)?;
+    let jobs = app.state::<EstateJobs>();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let id = uuid::Uuid::new_v4();
+    {
+        let mut current = jobs.current.lock().unwrap();
+        if current.is_some() {
+            return Err(listing_commands::ListingFailure::from(anyhow::anyhow!("An estate job is already running")));
+        }
+        *current = Some(EstateJob { id, generation, cancel: cancel.clone(), kind: EstateJobKind::Stage });
+    }
+    let cleanup = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        struct Reset<R: tauri::Runtime>(tauri::AppHandle<R>, uuid::Uuid);
+        impl<R: tauri::Runtime> Drop for Reset<R> {
+            fn drop(&mut self) {
+                let jobs = self.0.state::<EstateJobs>();
+                let mut current = jobs.current.lock().unwrap();
+                if current.as_ref().is_some_and(|job| job.id == self.1) {
+                    *current = None;
+                }
+            }
+        }
+        let _reset = Reset(cleanup, id);
+        let check = || -> anyhow::Result<()> {
+            lease.check(policy)?;
+            anyhow::ensure!(!cancel.is_cancelled(), "Estate review preparation cancelled");
+            Ok(())
+        };
+        listing_commands::estate_stage_review(
+            policy, &store, generation, selection, card_edits, sample_choice.unwrap_or_default(), context, &check,
+        )
+        .map_err(estate_failure)
+    }).await.map_err(|error| estate_failure(error.into()))?
+}
+
+#[tauri::command]
+fn estate_stage_cancel(
+    jobs: tauri::State<'_, EstateJobs>,
+    generation: uuid::Uuid,
+) -> Result<bool, vz_pack::listing_commands::ListingFailure> {
+    let policy = vz_pack::listing_policy::system();
+    let lease = estate_policy(policy).map_err(|error| estate_failure(error.into()))?;
+    let jobs = jobs.current.lock().unwrap();
+    lease.check(policy).map_err(|error| estate_failure(error.into()))?;
+    if let Some(job) = jobs.as_ref().filter(|job| job.generation == generation && job.kind == EstateJobKind::Stage) {
+        job.cancel.cancel();
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+async fn estate_review_preview<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    current: vz_pack::review_store::CurrentReview,
+    member: usize,
+    sample: bool,
+) -> Result<vz_pack::listing_commands::EstatePreview, vz_pack::listing_commands::ListingFailure> {
+    with_estate_review(app, move |policy, store| vz_pack::listing_commands::estate_preview(policy, store, &current, member, sample)).await
+}
+
+#[tauri::command]
+async fn estate_review_accept<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    current: vz_pack::review_store::CurrentReview,
+) -> Result<vz_pack::review::ListingReview, vz_pack::listing_commands::ListingFailure> {
+    with_estate_review(app, move |policy, store| vz_pack::listing_commands::estate_accept(policy, store, &current)).await
+}
+
+#[tauri::command]
+async fn estate_review_invalidate<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    current: vz_pack::review_store::CurrentReview,
+) -> Result<(), vz_pack::listing_commands::ListingFailure> {
+    with_estate_review(app, move |policy, store| vz_pack::listing_commands::estate_invalidate(policy, store, &current)).await
+}
+
+#[tauri::command]
+async fn estate_transfer<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    current: vz_pack::review_store::CurrentReview,
+    target: vz_pack::listing_commands::EstateDestination,
+) -> Result<serde_json::Value, vz_pack::listing_commands::ListingFailure> {
+    with_estate_review(app, move |policy, store| {
+        vz_pack::listing_commands::estate_transfer(policy, store, &current, target)
+    }).await
+}
+
+async fn with_estate_review<R: tauri::Runtime, T: Send + 'static>(
+    app: tauri::AppHandle<R>,
+    run: impl FnOnce(&vz_pack::listing_policy::ListingPolicy, &vz_pack::review_store::ReviewStore) -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, vz_pack::listing_commands::ListingFailure> {
+    let policy = vz_pack::listing_policy::system();
+    let lease = estate_policy(policy).map_err(|error| estate_failure(error.into()))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let use_review = || -> anyhow::Result<T> {
+            lease.check(policy)?;
+            let store = estate_store(&app, false)?;
+            run(policy, &store)
+        };
+        use_review().map_err(estate_failure)
+    }).await.map_err(|error| estate_failure(error.into()))?
 }

@@ -18,7 +18,7 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256 as Hasher};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -329,10 +329,50 @@ pub struct CurrentReview {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum GenerationBinding {
+    Vector(ReviewBinding),
+    Estate(EstateBinding),
+}
+
+impl GenerationBinding {
+    fn vector(&self) -> Result<&ReviewBinding> {
+        match self {
+            Self::Vector(binding) => Ok(binding),
+            Self::Estate(_) => Err(ListingError::ReviewRequired.into()),
+        }
+    }
+
+    fn check(&self, store: &ReviewStore, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        match self {
+            Self::Vector(binding) => binding.check_with(check),
+            Self::Estate(binding) => store.check_estate_binding(binding, check),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EstateBinding {
+    pub inventory_generation: Uuid,
+    pub scan_run: Uuid,
+    pub scanner_resource: PathBuf,
+    pub items: BTreeMap<i64, EstateItemBinding>,
+    pub destination_scope: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EstateItemBinding {
+    pub revision: ScanRevision,
+    pub item_review_sha256: Sha256,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Generation {
     current: CurrentReview,
-    binding: ReviewBinding,
+    binding: GenerationBinding,
     review: ListingReview,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sanitizer: Option<String>,
@@ -479,7 +519,7 @@ impl ReviewStore {
         let check = || pack.check_cancel();
         let selection = NativeSelection::capture(library, &check);
         check()?;
-        if selection.as_ref().ok() != generation.binding.selection.as_ref() {
+        if selection.as_ref().ok() != generation.binding.vector()?.selection.as_ref() {
             pack.invalidate(current, "native index selection changed or binding absent")?;
             return Err(ListingError::StaleGeneration.into());
         }
@@ -549,11 +589,11 @@ impl NativePackReview<'_> {
         // immutable generation remains usable solely as an edit precondition.
         let generation = self.pack.validate_inner(current, false, true)?;
         ensure!(
-            generation.binding.selection.as_ref() == Some(&self.index.selection),
+            generation.binding.vector()?.selection.as_ref() == Some(&self.index.selection),
             ListingError::StaleGeneration
         );
         if let Some(source) = vz_core::storage::State::review_selected_folder(self.index_path())? {
-            if source != generation.binding.source {
+            if source != generation.binding.vector()?.source {
                 self.pack
                     .invalidate(current, "selected source folder changed")?;
                 return Err(ListingError::StaleGeneration.into());
@@ -748,7 +788,7 @@ impl NativePackReview<'_> {
         private: serde_json::Value,
     ) -> Result<CurrentReview> {
         self.pack
-            .freeze_inner(binding, review, payload, Some(private))
+            .freeze_inner(GenerationBinding::Vector(binding), review, payload, Some(private))
     }
     /// Only a sanitizer rebuild may call freeze with this captured binding.
     pub fn capture(&self, source: &Path) -> Result<ReviewBinding> {
@@ -769,7 +809,7 @@ impl NativePackReview<'_> {
 
     fn check_native(&self, current: &CurrentReview, accepted: bool) -> Result<ListingReview> {
         let generation = self.pack.validate(current, accepted)?;
-        if generation.binding.selection.as_ref() != Some(&self.index.selection) {
+        if generation.binding.vector()?.selection.as_ref() != Some(&self.index.selection) {
             self.pack
                 .invalidate(current, "native index selection changed or binding absent")?;
             return Err(ListingError::StaleGeneration.into());
@@ -820,6 +860,15 @@ impl PackReview<'_> {
         check_cancel(self.cancel)
     }
 
+    pub(crate) fn check_policy(&self) -> Result<()> {
+        self.check_cancel()?;
+        Ok(self.lease.check(self.policy)?)
+    }
+
+    pub(crate) fn cancellation_token(&self) -> CancellationToken {
+        self.lease.cancellation_token()
+    }
+
     fn invalidate(&self, current: &CurrentReview, reason: &str) -> Result<()> {
         self.check_cancel()?;
         let path = self.generation_path(current).join("invalidated.json");
@@ -837,23 +886,29 @@ impl PackReview<'_> {
         review: ListingReview,
         payload: &Path,
     ) -> Result<CurrentReview> {
-        self.freeze_inner(binding, review, payload, None)
+        self.freeze_inner(GenerationBinding::Vector(binding), review, payload, None)
     }
 
     fn freeze_inner(
         &self,
-        binding: ReviewBinding,
+        binding: GenerationBinding,
         mut review: ListingReview,
         payload: &Path,
         private: Option<serde_json::Value>,
     ) -> Result<CurrentReview> {
         self.lease.check(self.policy)?;
-        for protected in [&binding.source, &binding.index] {
-            ensure!(
-                !self.store.root.starts_with(protected) && !protected.starts_with(&self.store.root),
-                "review store must be outside source and index trees"
-            );
+        if let GenerationBinding::Vector(vector) = &binding {
+            ensure!(review.estate.is_none(), ListingError::ReviewRequired);
+            for protected in [&vector.source, &vector.index] {
+                ensure!(
+                    !self.store.root.starts_with(protected) && !protected.starts_with(&self.store.root),
+                    "review store must be outside source and index trees"
+                );
+            }
+        } else {
+            ensure!(review.estate.is_some() && private.is_some(), ListingError::ReviewRequired);
         }
+        let check = || self.check_policy();
         ensure!(
             review.pack_id == self.pack_id && review.pack_id.get_version_num() == 4,
             "new reviews require the pack's UUID v4"
@@ -863,7 +918,7 @@ impl PackReview<'_> {
                 && review.completed_transfer_fingerprint.is_none(),
             "new generation cannot inherit acceptance or transfer"
         );
-        binding.check()?;
+        binding.check(self.store, &check)?;
         let generation = Uuid::new_v4();
         let partial = self.path.join(format!("{generation}.partial"));
         private_directory(&partial)?;
@@ -909,8 +964,10 @@ impl PackReview<'_> {
                     sha256: hash.sha256,
                 })
                 .collect();
-            (review.source_revision, review.index_revision) = binding.revisions()?;
-            review.embedding_recipe_sha256 = binding.recipe_sha256.clone();
+            if let GenerationBinding::Vector(vector) = &binding {
+                (review.source_revision, review.index_revision) = vector.revisions()?;
+                review.embedding_recipe_sha256 = vector.recipe_sha256.clone();
+            }
             let sanitizer = private
                 .as_ref()
                 .map(digest)
@@ -925,16 +982,15 @@ impl PackReview<'_> {
                 generation,
                 review_hash,
             };
-            write_json(
-                &partial.join("generation.json"),
-                &Generation {
-                    current: current.clone(),
-                    binding: binding.clone(),
-                    review,
-                    sanitizer,
-                },
-            )?;
-            binding.check()?;
+            binding.check(self.store, &check)?;
+            let record = Generation {
+                current: current.clone(),
+                binding,
+                review,
+                sanitizer,
+            };
+            write_json(&partial.join("generation.json"), &record)?;
+            record.binding.check(self.store, &check)?;
             self.lease.check(self.policy)?;
             // Persist nested directory entries as well as file data before
             // exposing the immutable generation after a power loss.
@@ -1184,7 +1240,10 @@ impl PackReview<'_> {
                 )
             })
             .collect();
-        let binding = generation.binding.check_with(&check);
+        if matches!(&generation.binding, GenerationBinding::Estate(_)) {
+            crate::listing_commands::require_estate(self.policy)?;
+        }
+        let binding = generation.binding.check(self.store, &check);
         check()?;
         let binding_changed = match binding {
             Ok(()) => false,
@@ -1247,7 +1306,7 @@ impl PackReview<'_> {
     }
 }
 
-fn digest(value: &impl Serialize) -> Result<Sha256> {
+pub(crate) fn digest(value: &impl Serialize) -> Result<Sha256> {
     let mut value = serde_json::to_value(value)?;
     value.sort_all_objects();
     format!("{:x}", Hasher::digest(serde_json::to_vec(&value)?))
@@ -1256,7 +1315,7 @@ fn digest(value: &impl Serialize) -> Result<Sha256> {
 }
 
 fn generation_hash(
-    binding: &ReviewBinding,
+    binding: &GenerationBinding,
     review: &ListingReview,
     sanitizer: &Option<String>,
 ) -> Result<Sha256> {
@@ -1638,6 +1697,7 @@ mod tests {
             pack.freeze(
                 binding,
                 ListingReview {
+                    estate: None,
                     schema_version: ReviewVersion::V1,
                     pack_id: pack.pack_id,
                     staged_artifacts: vec![],
@@ -2547,6 +2607,7 @@ mod tests {
         let pack = store.lock(&policy, Uuid::new_v4()).unwrap();
         let binding = fixture.binding();
         let review = ListingReview {
+            estate: None,
             schema_version: ReviewVersion::V1,
             pack_id: pack.pack_id,
             staged_artifacts: vec![],
@@ -4834,5 +4895,235 @@ fn estate_inventory_fences_lost_traversal_and_disconnected_roots() {
         } else {
             assert_eq!(result.unwrap().status, Status::NeedsOcr);
         }
+    }
+}
+
+pub(crate) struct EstateCandidate {
+    pub row: Row,
+    pub source: PathBuf,
+    pub scan: EstateItemScan,
+    pub binding: EstateItemBinding,
+    pub decisions: Vec<crate::sanitize::EstateReviewDecision>,
+}
+
+impl ReviewStore {
+    pub(crate) fn estate_candidates(
+        &self,
+        generation: Uuid,
+        ids: &BTreeSet<i64>,
+        runtime: &Path,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<(Vec<EstateCandidate>, u64)> {
+        let db = self.open_estate_database(generation)?;
+        self.refresh_estate_roots(&db)?;
+        Self::check_estate_scope_complete(&db)?;
+        let mut candidates = Vec::with_capacity(ids.len());
+        for &id in ids {
+            check()?;
+            self.check_estate_scan_source(&db, id)?;
+            let candidate = Self::load_estate_candidate(&db, id, runtime)?;
+            candidates.push(candidate);
+        }
+        let exclusions = db.query_row(
+            "SELECT COUNT(DISTINCT item_id) FROM estate_scan_report_v1 WHERE reason IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok((candidates, exclusions))
+    }
+
+    fn load_estate_candidate(db: &Connection, id: i64, runtime: &Path) -> Result<EstateCandidate> {
+        let tx = db.unchecked_transaction()?;
+        let (run, revision) = Self::current_estate_scan(&tx, id, runtime)?;
+        let (root, physical) = Self::estate_physical_source(&tx, id)?
+            .ok_or(ListingError::StaleGeneration)?;
+        let row: Row = tx.query_row("SELECT payload FROM inventory_rows WHERE item_id=?1", [id], |r| {
+            serde_json::from_str::<Row>(&r.get::<_, String>(0)?).map_err(estate_conversion)
+        })?;
+        let fenced: bool = tx.query_row(
+            "WITH RECURSIVE ancestors(item_id,parent_id) AS (
+                SELECT item_id,parent_id FROM inventory_rows WHERE item_id=?1
+                UNION
+                SELECT r.item_id,r.parent_id FROM inventory_rows r JOIN ancestors a ON r.item_id=a.parent_id
+             )
+             SELECT EXISTS(SELECT 1 FROM ancestors a JOIN inventory_traversals t
+               ON a.item_id=t.item_id WHERE t.walk!='complete')
+             OR EXISTS(SELECT 1 FROM estate_scan_report_v1 WHERE item_id=?1 AND reason IS NOT NULL)",
+            [id],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            !fenced && row.status == Status::Extracted
+                && row.source_revision.as_deref() == Some(revision.source_revision.as_str()),
+            ListingError::StaleGeneration
+        );
+        let findings = tx.prepare(
+            "SELECT finding FROM estate_scan_report_v1 WHERE item_id=?1 AND finding IS NOT NULL ORDER BY id",
+        )?.query_map([id], |r| {
+            serde_json::from_str::<estate_scan::Finding>(&r.get::<_, String>(0)?).map_err(estate_conversion)
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let decisions = tx.prepare(
+            "SELECT decision FROM estate_scan_decisions_v1 WHERE item_id=?1 ORDER BY finding",
+        )?.query_map([id], |r| {
+            serde_json::from_str::<crate::sanitize::EstateReviewDecision>(&r.get::<_, String>(0)?).map_err(estate_conversion)
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let binding = EstateItemBinding {
+            revision: revision.clone(),
+            item_review_sha256: digest(&(&row, &findings, &decisions))?,
+        };
+        Ok(EstateCandidate {
+            source: root.join(physical.relative_path.context("Inventory source path is unavailable")?),
+            row,
+            scan: EstateItemScan { run, revision, findings },
+            binding,
+            decisions,
+        })
+    }
+
+    fn check_estate_binding(&self, binding: &EstateBinding, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        let db = self.open_estate_database(binding.inventory_generation)?;
+        self.refresh_estate_roots(&db)?;
+        Self::check_estate_scope_complete(&db)?;
+        for (&id, expected) in &binding.items {
+            check()?;
+            self.check_estate_scan_source(&db, id)?;
+            let candidate = Self::load_estate_candidate(&db, id, &binding.scanner_resource)?;
+            ensure!(
+                candidate.scan.run == binding.scan_run && candidate.binding == *expected,
+                ListingError::StaleGeneration
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn work_directory(&self) -> Result<tempfile::TempDir> {
+        Ok(tempfile::tempdir_in(&self.root)?)
+    }
+}
+
+impl PackReview<'_> {
+    pub(crate) fn freeze_estate(
+        &self,
+        binding: EstateBinding,
+        review: ListingReview,
+        payload: &Path,
+        ledger: &crate::estate_pack::EstateLedger,
+    ) -> Result<CurrentReview> {
+        crate::listing_commands::require_estate(self.policy)?;
+        self.freeze_inner(GenerationBinding::Estate(binding), review, payload, Some(serde_json::to_value(ledger)?))
+    }
+
+    pub(crate) fn estate_payload(
+        &self,
+        current: &CurrentReview,
+        accepted: bool,
+    ) -> Result<(ListingReview, PathBuf, crate::estate_pack::EstateLedger, Option<String>)> {
+        crate::listing_commands::require_estate(self.policy)?;
+        let generation = self.validate(current, accepted)?;
+        let GenerationBinding::Estate(binding) = &generation.binding else {
+            return Err(ListingError::ReviewRequired.into());
+        };
+        let profile = generation.review.estate.as_ref().context("Missing estate profile")?;
+        let path = self.generation_path(current);
+        let ledger: crate::estate_pack::EstateLedger = read_json(&path.join("private.json"))?;
+        ensure!(
+            digest(&ledger)? == profile.local_manifest_sha256 && ledger.pack_id == current.pack_id
+                && generation.review.staged_artifacts.iter().any(|f| f == &profile.zip),
+            ListingError::StaleGeneration
+        );
+        let scope = binding.destination_scope.clone();
+        let review = if accepted { self.accepted_review(generation)? } else { generation.review };
+        Ok((review, path.join("payload"), ledger, scope))
+    }
+}
+
+impl ReviewStore {
+    pub(crate) fn lock_estate<'a>(&'a self, policy: &'a ListingPolicy, current: &CurrentReview) -> Result<PackReview<'a>> {
+        crate::listing_commands::require_estate(policy)?;
+        self.lock_pack(policy, current.pack_id, false, None)
+    }
+}
+
+impl PackReview<'_> {
+    pub(crate) fn invalidate_estate(&self, current: &CurrentReview) -> Result<()> {
+        self.estate_payload(current, false)?;
+        self.invalidate(current, "seller requested estate rebuild")
+    }
+
+    pub(crate) fn estate_destination_root(&self, current: &CurrentReview, root: &Path) -> Result<()> {
+        let generation = self.validate(current, true)?;
+        let GenerationBinding::Estate(binding) = generation.binding else {
+            return Err(ListingError::ReviewRequired.into());
+        };
+        let db = self.store.open_estate_database(binding.inventory_generation)?;
+        let mut query = db.prepare("SELECT path FROM inventory_roots")?;
+        let paths = query.query_map([], |row| row.get::<_, String>(0))?;
+        for path in paths {
+            let path = PathBuf::from(path?);
+            ensure!(
+                !root.starts_with(&path) && !path.starts_with(root),
+                "Estate destination overlaps an inventory root"
+            );
+        }
+        ensure!(
+            !root.starts_with(&self.store.root) && !self.store.root.starts_with(root),
+            "Estate destination overlaps the private review store"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn estate_intent(
+        &self,
+        current: &CurrentReview,
+        destination: &str,
+    ) -> Result<(TransferIntent, bool)> {
+        self.check_accepted(current)?;
+        let path = self.generation_path(current);
+        let mut found = None;
+        for entry in fs::read_dir(&path)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with("transfer-") || !name.ends_with(".json") {
+                continue;
+            }
+            let intent: TransferIntent = read_json(&entry.path())?;
+            let stored = intent.destination.as_deref().context("Missing estate transfer destination")?;
+            ensure!(intent.current == *current && intent.destination_commitment == digest(&stored)?, ListingError::StaleGeneration);
+            if stored == destination {
+                ensure!(found.is_none(), "Duplicate estate transfer intent");
+                let complete = path.join(format!("completed-{}.json", intent.job_id)).try_exists()?;
+                found = Some((intent, complete));
+            } else if !stored.starts_with("package:") && !destination.starts_with("package:") {
+                anyhow::bail!("This pack is already bound to another seller-storage destination");
+            }
+        }
+        if let Some(found) = found {
+            Ok(found)
+        } else {
+            Ok((self.record_transfer_intent_at(current, digest(&destination)?, Some(destination.into()))?, false))
+        }
+    }
+
+    pub(crate) fn estate_completed(&self, intent: &TransferIntent, evidence: &impl Serialize) -> Result<()> {
+        self.check_policy()?;
+        #[cfg(all(debug_assertions, feature = "listing-preview-harness"))]
+        ensure!(
+            !transfer_fault_enabled(
+                cfg!(feature = "listing-preview-harness"), cfg!(debug_assertions),
+                std::env::var_os("VZ_TEST_LOST_TRANSFER_RECEIPT").as_deref(),
+            ),
+            "injected lost transfer receipt"
+        );
+        let entry = self.generation_path(&intent.current).join(format!("estate-receipt-{}.json", intent.job_id));
+        let committed = digest(&(intent, evidence))?;
+        if entry.try_exists()? {
+            let stored: serde_json::Value = read_json(&entry)?;
+            ensure!(digest(&stored)? == digest(evidence)?, "Estate destination verification changed");
+        } else {
+            write_json(&entry, evidence)?;
+        }
+        self.record_completed_transfer(intent, committed)?;
+        Ok(())
     }
 }

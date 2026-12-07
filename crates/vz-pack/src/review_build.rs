@@ -711,6 +711,7 @@ fn build(
             }
         }
         let review = ListingReview {
+            estate: None,
             schema_version: ReviewVersion::V1,
             pack_id,
             staged_artifacts: Vec::new(),
@@ -3388,5 +3389,402 @@ mod tests {
             Some(format!("package:{}", output.display()).as_str())
         );
         assert!(output.join("manifest.json").is_file());
+    }
+}
+
+/// Runtime assets come from the same signed resources that supplied C2.
+pub struct EstateBuildContext {
+    pub worker: std::path::PathBuf,
+    pub scanner_resource: std::path::PathBuf,
+    pub pdfium: Option<std::path::PathBuf>,
+}
+
+pub(crate) mod raw_estate {
+    use super::*;
+    use crate::{
+        estate_csv,
+        estate_pack::{self as raw, *},
+        review_store::{digest, EstateBinding, EstateCandidate},
+        sanitize::{self, EstateDisposition, EstateSurface},
+    };
+    use anyhow::bail;
+    use std::{collections::{BTreeMap, BTreeSet}, fs};
+    use vz_core::{estate_inventory::{Kind, Status, Unit}, estate_scan::{self, Finding, ScanRevision}};
+
+    struct Derived {
+        kind: MemberKind,
+        text: Vec<String>,
+        rows: Vec<Vec<String>>,
+    }
+
+    /// Convert only C1 projected cells. Compact omitted columns/rows without
+    /// reading their cached values or manufacturing extra hidden-cell data.
+    fn derive(row_kind: Kind, format: SourceFormat, units: Vec<Unit>) -> Result<Vec<Derived>> {
+        if !matches!(format, SourceFormat::Csv | SourceFormat::Xlsx) {
+            let kind = if row_kind == Kind::Message { MemberKind::Message } else { MemberKind::Document };
+            return Ok(vec![Derived { kind, text: units.into_iter().map(|u| u.value).collect(), rows: Vec::new() }]);
+        }
+        let mut sheets = Vec::<(&str, BTreeMap<u32, BTreeMap<u32, String>>)>::new();
+        // Keep the worker's sheet order. Row and cell coordinates may be sparse.
+        for unit in &units {
+            let (sheet, row, col) = coordinates(&unit.location, format)?;
+            if sheets.last().is_none_or(|(prior, _)| *prior != sheet) {
+                ensure!(!sheets.iter().any(|(prior, _)| *prior == sheet), "Non-contiguous projected sheet");
+                sheets.push((sheet, BTreeMap::new()));
+            }
+            ensure!(
+                sheets.last_mut().unwrap().1.entry(row).or_default().insert(col, unit.value.clone()).is_none(),
+                "Repeated projected cell"
+            );
+        }
+        let mut derived = Vec::new();
+        for (_, grid) in sheets {
+            let columns: BTreeSet<_> = grid.values().flat_map(|row| row.keys().copied()).collect();
+            let mut cells = 0usize;
+            let mut rows = Vec::new();
+            for (_, mut row) in grid {
+                // Keep ragged CSV rows and alignment for sparse worksheet values.
+                let last = *row.last_key_value().context("Empty projected row")?.0;
+                let values: Vec<_> = columns.range(..=last).map(|column| row.remove(column).unwrap_or_default()).collect();
+                cells += values.len();
+                ensure!(cells <= estate_scan::MAX_UNITS, "Derived estate table exceeds scan limits");
+                rows.push(values);
+            }
+            derived.push(Derived { kind: MemberKind::Table, text: Vec::new(), rows });
+        }
+        Ok(derived)
+    }
+
+    fn coordinates(location: &str, format: SourceFormat) -> Result<(&str, u32, u32)> {
+        if format == SourceFormat::Csv {
+            let (row, col) = location.strip_prefix("csv/row/").and_then(|s| s.split_once("/cell/"))
+                .context("Invalid projected CSV location")?;
+            return Ok(("csv", row.parse()?, col.parse()?));
+        }
+        let (sheet, reference) = location.rsplit_once("/cell/").context("Invalid worksheet location")?;
+        let (column, row) = reference.split_at(reference.find(|c: char| c.is_ascii_digit()).context("Worksheet row missing")?);
+        ensure!(!column.is_empty() && column.len() <= 3 && column.bytes().all(|b| b.is_ascii_uppercase()), "Invalid worksheet column");
+        let col = column.bytes().fold(0u32, |value, byte| value * 26 + u32::from(byte - b'A' + 1));
+        Ok((sheet, row.parse()?, col))
+    }
+
+    #[derive(Default)]
+    struct Summary {
+        findings: u64,
+        redactions: u64,
+        retentions: u64,
+        categories: BTreeSet<FindingCategory>,
+    }
+
+    type Retentions = BTreeMap<(estate_scan::Entity, String), usize>;
+
+    fn redact(
+        generation: uuid::Uuid,
+        candidate: &EstateCandidate,
+        units: Vec<Unit>,
+        scope: Option<&str>,
+        sample: bool,
+        summary: &mut Summary,
+    ) -> Result<(Vec<Unit>, Retentions)> {
+        let mut findings: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for finding in &candidate.scan.findings {
+            findings.entry(finding.location.as_str()).or_default().push(finding);
+        }
+        let decisions: BTreeMap<_, _> = candidate.decisions.iter().map(|d| (&d.finding, d)).collect();
+        let mut retained = BTreeMap::new();
+        let mut output = Vec::new();
+        for mut unit in units {
+            let Some(found) = findings.remove(unit.location.as_str()) else {
+                output.push(unit);
+                continue;
+            };
+            let normalized = estate_scan::normalize(&unit.value);
+            let mut spans = Vec::<(usize, usize)>::new();
+            let mut approved = Vec::new();
+            for finding in found {
+                let original = normalized.get(finding.start..finding.end).context("Scan span does not match the projected text")?;
+                ensure!(estate_scan::hash(original.as_bytes()) == finding.value_sha256, "Scan span changed");
+                summary.findings += 1;
+                summary.categories.extend(FindingCategory::from_entity(finding.entity));
+                match decisions.get(finding).map(|d| &d.disposition) {
+                    Some(EstateDisposition::Omit) => bail!("A selected source has a recorded omission. Remove it from the selection."),
+                    Some(EstateDisposition::Retain { .. }) if !sample => {
+                        let decision = decisions[finding];
+                        approved.push(decision);
+                        summary.retentions += 1;
+                        *retained.entry((finding.entity, finding.value_sha256.clone())).or_default() += 1;
+                    }
+                    _ => {
+                        if finding.start < finding.end { spans.push((finding.start, finding.end)); }
+                        summary.redactions += 1;
+                    }
+                }
+            }
+            spans.sort_unstable();
+            let mut merged = Vec::<(usize, usize)>::new();
+            for span in spans {
+                if let Some(last) = merged.last_mut().filter(|last| span.0 <= last.1) {
+                    last.1 = last.1.max(span.1);
+                } else {
+                    merged.push(span);
+                }
+            }
+            let mut value = if merged.is_empty() { unit.value.clone() } else { normalized };
+            for &(start, end) in merged.iter().rev() {
+                value.replace_range(start..end, "[redacted]");
+            }
+            for decision in approved {
+                ensure!(
+                    !merged.iter().any(|&(start, end)| start < decision.finding.end && decision.finding.start < end),
+                    "A retention overlaps a required redaction"
+                );
+                decision.check(generation, candidate.scan.run, &candidate.scan.revision, &unit, Some(&value), scope)?;
+            }
+            for d in candidate.decisions.iter().filter(|d| {
+                !sample && d.finding.location == unit.location && matches!(d.disposition, EstateDisposition::Redact)
+            }) {
+                ensure!(d.surface == EstateSurface::DerivedPackage, "Recorded redaction is for another surface");
+                d.check(generation, candidate.scan.run, &candidate.scan.revision, &unit, Some(&value), scope)?;
+            }
+            unit.value = value;
+            output.push(unit);
+        }
+        ensure!(findings.is_empty(), "A scanned location is missing from the projection");
+        Ok((output, retained))
+    }
+
+    fn build_member(
+        generation: uuid::Uuid,
+        candidate: &EstateCandidate,
+        derived: Derived,
+        entry: IndexEntry,
+    ) -> Result<(MemberLedger, Vec<u8>, u64)> {
+        let (bytes, transforms, count) = if derived.kind == MemberKind::Table {
+            raw::table_bytes(generation, &derived.rows)?
+        } else {
+            let value = derived.text.join("\n");
+            raw::check_text(&value)?;
+            (value.into_bytes(), BTreeMap::new(), 0)
+        };
+        ensure!(!bytes.is_empty(), "Selected item has no derived output");
+        Ok((MemberLedger {
+            item_id: candidate.row.item_id,
+            source_path: candidate.source.clone(),
+            entry,
+            size: bytes.len() as u64,
+            sha256: raw::hash(&bytes)?,
+            transforms,
+        }, bytes, count))
+    }
+
+    fn scan_units(context: &EstateBuildContext, revision: &ScanRevision, units: Vec<Unit>, check: &dyn Fn() -> Result<()>) -> Result<Vec<Finding>> {
+        let mut batch = Vec::new();
+        let mut output = Vec::new();
+        let mut scanned = 0usize;
+        for mut unit in units {
+            if unit.value.len() > estate_scan::MAX_UNIT_BYTES && unit.location == "text" {
+                // A finding could straddle arbitrarily sized disjoint splits.
+                // Refuse rather than claim coverage the C2 worker cannot prove.
+                bail!("Derived text exceeds the single-unit readback scan limit");
+            }
+            unit.value.shrink_to_fit();
+            scanned += unit.location.len() + unit.value.len();
+            ensure!(scanned <= 8 * 1024 * 1024, "Readback exceeds the offline scan budget");
+            batch.push(unit);
+        }
+        if !batch.is_empty() {
+            let job = estate_scan::EstateScanJob::new(context.scanner_resource.clone(), revision.clone(), batch)?;
+            output.extend(vz_core::worker::run_estate_scan(&context.worker, job, check)?.findings);
+        }
+        Ok(output)
+    }
+
+    fn verify_findings(findings: &[Finding], mut allowed: Retentions) -> Result<()> {
+        for finding in findings {
+            // C2 records an empty whole-column cell as a zero-length finding.
+            // There are no bytes to retain or redact in that cell.
+            if finding.start == finding.end { continue }
+            let count = allowed.get_mut(&(finding.entity, finding.value_sha256.clone())).filter(|count| **count > 0)
+                .context("Decoded estate output has a finding without a matching package retention")?;
+            *count -= 1;
+        }
+        Ok(())
+    }
+
+    fn readback(
+        context: &EstateBuildContext,
+        generation: uuid::Uuid,
+        revision: &ScanRevision,
+        member: &MemberLedger,
+        units: Vec<Unit>,
+        allowed: &Retentions,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        let csv = (member.entry.kind == MemberKind::Table).then_some(&member.transforms);
+        let scans = sanitize::scan_estate_readback(&context.worker, &context.scanner_resource, generation, revision, units, csv, check)?;
+        if let Some(underlying) = scans.underlying {
+            verify_findings(&underlying.findings, allowed.clone())?;
+        }
+        verify_findings(&scans.delivered.findings, allowed.clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stage(
+        store: &ReviewStore,
+        policy: &crate::listing_policy::ListingPolicy,
+        generation: uuid::Uuid,
+        selection: EstateSelection,
+        edits: CardEdits,
+        sample_choice: SampleChoice,
+        context: EstateBuildContext,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<(CurrentReview, ListingReview)> {
+        crate::listing_commands::require_estate(policy)?;
+        ensure!(!selection.item_ids.is_empty() && selection.item_ids.len() <= MAX_ITEMS, "Choose at least one eligible item within the review limit");
+        ensure!(selection.item_ids.iter().all(|id| *id > 0), "Invalid inventory item");
+        ensure!(edits.description.len() <= 3072 && edits.source_description.len() <= 1024, "Data card text exceeds its UTF-8 byte limit");
+        ensure!(
+            [edits.date_from, edits.date_until].into_iter().flatten().all(|date| date.to_string().len() == 10)
+                && edits.date_from.zip(edits.date_until).is_none_or(|(from, until)| from <= until),
+            "Invalid reviewed date range"
+        );
+        let authority = AuthorityStamp::fixture()?;
+        let selection_sha256 = digest(&selection)?;
+        let pack_id = uuid::Uuid::new_v4();
+        let pack = store.lock(policy, pack_id)?;
+        let check = || { check()?; pack.check_policy() };
+        let (candidates, exclusions) = store.estate_candidates(generation, &selection.item_ids, &context.scanner_resource, &check)?;
+        let first = &candidates[0].scan;
+        let mut ledger = EstateLedger { pack_id, members: Vec::new(), sample: None, sample_transform_count: 0 };
+        let mut allowed = BTreeMap::new();
+        let mut formats = BTreeSet::new();
+        let mut summary = Summary::default();
+        let mut derived_bytes = 0u64;
+        let mut transform_count = 0;
+        let work = store.work_directory()?;
+        let output = work.path().join("payload");
+        crate::review_store::private_directory(&output)?;
+        for candidate in &candidates {
+            check()?;
+            ensure!(candidate.scan.run == first.run, "Scan changed while preparing the review");
+            let format = SourceFormat::parse(&candidate.row.format)?;
+            let project = || store.estate_item_projection(generation, candidate.row.item_id,
+                &candidate.scan.revision.source_revision, context.worker.clone(), context.pdfium.clone(), &check);
+            let projection = project()?;
+            ensure!(projection.status == Status::Extracted && !projection.units.is_empty(), "Selected item has no complete projection");
+            let (units, retained) = redact(generation, candidate, projection.units, selection.destination_scope.as_deref(), false, &mut summary)?;
+            let delivered = derive(candidate.row.kind, format, units)?;
+            // A multi-sheet item with retention needs a per-sheet approval
+            // binding. Keep the existing C2 scope closed until it can express it.
+            ensure!(retained.is_empty() || delivered.len() == 1, "Retention on a multi-sheet source requires a sheet-specific review");
+            for member in delivered {
+                let content_date = candidate.row.content_date.and_then(|ts| chrono::DateTime::from_timestamp(ts, 0)).map(|d| d.date_naive())
+                    .filter(|date| {
+                        (edits.date_from.is_some() || edits.date_until.is_some())
+                            && edits.date_from.is_none_or(|from| *date >= from)
+                            && edits.date_until.is_none_or(|until| *date <= until)
+                    });
+                let entry = IndexEntry { name: member_name(ledger.members.len(), member.kind), kind: member.kind, content_date, parent_message: None };
+                let (record, bytes, count) = build_member(generation, candidate, member, entry)?;
+                derived_bytes += record.size;
+                ensure!(derived_bytes <= MAX_DERIVED_BYTES && ledger.members.len() < MAX_ITEMS, "Estate output exceeds the staging limit");
+                transform_count += count;
+                put(work.path(), &record.entry.name, &bytes)?;
+                allowed.insert(record.entry.name.clone(), retained.clone());
+                ledger.members.push(record);
+            }
+            formats.insert(format);
+            if let SampleChoice::Standalone { item_id, table } = sample_choice {
+                if candidate.row.item_id == item_id {
+                    let projection = project()?;
+                    ensure!(projection.status == Status::Extracted, "Sample projection changed");
+                    let (units, _) = redact(generation, candidate, projection.units, None, true, &mut Summary::default())?;
+                    let mut derived = derive(candidate.row.kind, format, units)?;
+                    let chosen = match table {
+                        Some(table) if table > 0 && table <= derived.len() && derived[table - 1].kind == MemberKind::Table => derived.remove(table - 1),
+                        None if derived.len() == 1 => derived.remove(0),
+                        _ => bail!("Choose one derived table for the standalone sample"),
+                    };
+                    let name = if chosen.kind == MemberKind::Table { SampleName::Csv } else { SampleName::Text };
+                    let entry = IndexEntry { name: name.as_str().into(), kind: chosen.kind, content_date: None, parent_message: None };
+                    let (member, bytes, transforms) = build_member(generation, candidate, chosen, entry)?;
+                    ensure!(bytes.len() <= MAX_SAMPLE_BYTES, "Standalone sample exceeds the byte limit");
+                    put(&output, name.as_str(), &bytes)?;
+                    ledger.sample = Some(member);
+                    ledger.sample_transform_count = transforms;
+                }
+            }
+        }
+        ensure!(!ledger.members.is_empty() && formats.len() <= 16, "Estate review has no output or exceeds the card format limit");
+        let messages: BTreeMap<_, _> = ledger.members.iter().filter(|m| m.entry.kind == MemberKind::Message).map(|m| (m.item_id, m.entry.name.clone())).collect();
+        let by_id: BTreeMap<_, _> = candidates.iter().map(|candidate| (candidate.row.item_id, candidate)).collect();
+        for member in &mut ledger.members {
+            member.entry.parent_message = by_id[&member.item_id].row.parent_id.and_then(|parent| messages.get(&parent).cloned());
+        }
+        let sample = match (&sample_choice, &ledger.sample) {
+            (SampleChoice::None, None) => SampleCommitment::None,
+            (SampleChoice::Standalone { .. }, Some(sample)) => SampleCommitment::Standalone {
+                name: if sample.entry.kind == MemberKind::Table { SampleName::Csv } else { SampleName::Text },
+                size: sample.size, sha256: sample.sha256.clone(),
+            },
+            _ => bail!("The standalone sample must come from an included eligible item"),
+        };
+        let table_count = ledger.members.iter().filter(|m| m.entry.kind == MemberKind::Table).count() as u64;
+        let card = DataCard {
+            version: 1, description: edits.description, source_description: edits.source_description,
+            document_count: ledger.members.len() as u64 - table_count, table_count, derived_bytes,
+            date_from: edits.date_from, date_until: edits.date_until, formats,
+            scan_outcome: if summary.findings + exclusions == 0 { ScanOutcome::NoFindings } else { ScanOutcome::FindingsReviewed },
+            finding_categories: summary.categories, findings: summary.findings, redactions: summary.redactions,
+            exclusions, retentions: summary.retentions, csv_transform_rule: estate_csv::RULE.into(),
+            csv_transform_count: transform_count, role: authority.role, authority_statement: authority.authority_statement,
+            authority_document_sha256: authority.authority_document_sha256,
+        };
+        let mut public = Vec::new();
+        for (location, value) in [
+            ("description", &card.description), ("source_description", &card.source_description),
+            ("authority_statement", &card.authority_statement),
+        ] {
+            raw::check_text(value)?;
+            public.push(Unit { location: format!("card/{location}"), value: value.clone() });
+        }
+        ensure!(serde_json::to_vec(&card)?.len() <= 10 * 1024, "Data card exceeds the serialized byte limit");
+        verify_findings(&scan_units(&context, &first.revision, public, &check)?, BTreeMap::new())?;
+        let index = MemberIndex { version: 1, members: ledger.members.iter().map(|m| m.entry.clone()).collect() };
+        let zip_path = output.join(ZIP_NAME);
+        raw::write_zip(crate::review_store::private_file(&zip_path)?, work.path(), &card, &index, &check)?;
+        raw::verify_zip(&zip_path, &card, &ledger, generation, &check, |member, units, _| {
+            let revision = &by_id[&member.item_id].scan.revision;
+            readback(&context, generation, revision, member, units, &allowed[&member.entry.name], &check)
+        })?;
+        if let Some(sample) = &ledger.sample {
+            let bytes = fs::read(output.join(&sample.entry.name))?;
+            ensure!(raw::hash(&bytes)? == sample.sha256, "Sample changed during staging");
+            raw::inspect_member(sample, &bytes, generation, EstateSurface::Sample, &mut |member, units, _| {
+                readback(&context, generation, &by_id[&member.item_id].scan.revision, member, units, &BTreeMap::new(), &check)
+            })?;
+        }
+        let profile = EstateProfile {
+            inventory_generation: generation, scan_run: first.run, projection_version: first.revision.projection_version,
+            authority_revision: authority.revision, selection_sha256, local_manifest_sha256: digest(&ledger)?,
+            zip: raw::artifact(&zip_path, ZIP_NAME, &check)?, card, sample,
+        };
+        let binding = EstateBinding {
+            inventory_generation: generation, scan_run: first.run,
+            scanner_resource: context.scanner_resource,
+            items: candidates.into_iter().map(|c| (c.row.item_id, c.binding)).collect(),
+            destination_scope: selection.destination_scope,
+        };
+        let review = ListingReview {
+            schema_version: ReviewVersion::V1, pack_id, estate: Some(profile),
+            staged_artifacts: Vec::new(), metadata_inventory_schema_version: 1, metadata_inventory: Vec::new(),
+            projection_inventory: Vec::new(), source_revision: String::from(digest(&binding.items)?),
+            index_revision: binding.scan_run.to_string(),
+            embedding_recipe_sha256: raw::hash(b"estate-raw-no-embedding")?,
+            warnings: Vec::new(), exclusions: Vec::new(), accepted_review_hash: None, completed_transfer_fingerprint: None,
+        };
+        let current = pack.freeze_estate(binding, review, &output, &ledger)?;
+        let (review, _, _, _) = pack.estate_payload(&current, false)?;
+        Ok((current, review))
     }
 }

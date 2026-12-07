@@ -58,6 +58,8 @@ pub struct ListingReview {
     /// Canonical lowercase hyphenated UUID, also used by the manifest and
     /// handoff pack_id string. New C1 packs replace the Phase 0 pack-<24 hex> id.
     pub pack_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estate: Option<crate::estate_pack::EstateProfile>,
     pub staged_artifacts: Vec<StagedArtifact>,
     pub metadata_inventory_schema_version: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

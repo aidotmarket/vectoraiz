@@ -950,3 +950,84 @@ mod sftp_regressions;
 #[cfg(test)]
 #[path = "export_tests/common/mod.rs"]
 mod regression_common;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn estate_folder(
+    guard: &crate::review_store::PackReview<'_>,
+    current: &crate::review_store::CurrentReview,
+    artifact: &Path,
+    expected: &crate::review::StagedArtifact,
+    root: &Path,
+    gateway: bool,
+    scope: Option<&str>,
+) -> Result<Value> {
+    use crate::review_transfer::{estate_destination, estate_readback, uncertain};
+    use std::io::{Read, Write};
+
+    vz_core::estate_inventory::validate_root_path(root)?;
+    let root = root.canonicalize()?;
+    guard.estate_destination_root(current, &root)?;
+    let destination = estate_destination(&root, current.pack_id);
+    let route = if gateway { "gateway" } else { "package" };
+    let destination_key = format!("{route}:{}", destination.to_str().context("Destination path must be UTF-8")?);
+    ensure!(scope.is_none_or(|scope| scope == format!("{route}:{}", root.display())), "Destination differs from the recorded disclosure scope");
+    let (intent, complete) = guard.estate_intent(current, &destination_key)?;
+    let parent = destination.parent().context("Estate destination parent")?;
+    let vz = parent.parent().context("Estate layout parent")?;
+    let check = || guard.check_policy();
+    let result = (|| {
+        for directory in [vz, parent] {
+            check()?;
+            if !directory.try_exists()? {
+                ensure!(!complete, "Previously verified estate destination is missing");
+                match fs::create_dir(directory) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            ensure!(
+                fs::symlink_metadata(directory)?.is_dir(),
+                "Estate destination directories must not be symbolic links"
+            );
+        }
+        vz_core::estate_inventory::validate_root_path(parent)?;
+        if !destination.try_exists()? {
+            ensure!(!complete, "Previously verified estate ZIP is missing");
+            let mut stage = tempfile::Builder::new().prefix(".estate-").tempfile_in(&root)?;
+            let mut input = fs::File::open(artifact)?;
+            let mut buffer = [0; 65536];
+            loop {
+                check()?;
+                let count = input.read(&mut buffer)?;
+                if count == 0 { break; }
+                stage.write_all(&buffer[..count])?;
+            }
+            stage.as_file().sync_all()?;
+            estate_readback(stage.path(), expected, &check)?;
+            guard.check_accepted(current)?;
+            vz_core::estate_inventory::validate_root_path(parent)?;
+            // Exclusive rename keeps temporary bytes outside the selected
+            // pack directory and never replaces an existing paid artifact.
+            match publish_folder(stage.path(), &destination) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        #[cfg(unix)]
+        for directory in [parent, vz, root.as_path()] {
+            fs::File::open(directory)?.sync_all()?;
+        }
+        vz_core::estate_inventory::validate_root_path(parent)?;
+        estate_readback(&destination, expected, &check)?;
+        let receipt = serde_json::json!({
+            "destination": destination_key,
+            "pack_id": current.pack_id,
+            "files": [expected],
+        });
+        guard.estate_completed(&intent, &receipt)?;
+        Ok(receipt)
+    })();
+    result.map_err(|error| uncertain(&destination_key, error))
+}

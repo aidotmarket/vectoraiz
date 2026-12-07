@@ -24,7 +24,7 @@ struct S3<'a> {
 }
 
 struct UploadBody {
-    bytes: std::io::Cursor<Vec<u8>>,
+    bytes: Box<dyn Read + Send>,
     cancel: tokio_util::sync::CancellationToken,
 }
 impl Read for UploadBody {
@@ -41,6 +41,20 @@ impl Read for UploadBody {
 }
 impl S3<'_> {
     fn request(&self, method: Method, name: &str, body: &[u8]) -> Result<Response> {
+        let hash = vz_core::pipeline::sha256(body);
+        let upload = (method == Method::PUT)
+            .then(|| (Box::new(std::io::Cursor::new(body.to_vec())) as Box<dyn Read + Send>, body.len() as u64));
+        self.request_bound(method, name, &hash, upload, BTreeMap::new())
+    }
+
+    fn request_bound(
+        &self,
+        method: Method,
+        name: &str,
+        hash: &str,
+        upload: Option<(Box<dyn Read + Send>, u64)>,
+        extra_headers: BTreeMap<&str, String>,
+    ) -> Result<Response> {
         let mut url = url::Url::parse(self.endpoint)?;
         ensure!(
             matches!(url.scheme(), "http" | "https")
@@ -63,10 +77,9 @@ impl S3<'_> {
         let date = chrono::Utc::now();
         let day = date.format("%Y%m%d").to_string();
         let timestamp = date.format("%Y%m%dT%H%M%SZ").to_string();
-        let hash = vz_core::pipeline::sha256(body);
         let mut headers = BTreeMap::from([
             ("host", host),
-            ("x-amz-content-sha256", hash.clone()),
+            ("x-amz-content-sha256", hash.to_string()),
             ("x-amz-date", timestamp.clone()),
         ]);
         if method == Method::PUT {
@@ -75,6 +88,7 @@ impl S3<'_> {
         if let Some(token) = &self.session {
             headers.insert("x-amz-security-token", token.clone());
         }
+        headers.extend(extra_headers);
         let signed = headers.keys().copied().collect::<Vec<_>>().join(";");
         let canonical_headers = headers
             .iter()
@@ -102,15 +116,10 @@ impl S3<'_> {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
-        let is_put = method == Method::PUT;
         let mut request = self.client.request(method, url).header("authorization", format!("AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed}, Signature={signature}", self.access));
-        if is_put {
+        if let Some((bytes, size)) = upload {
             request = request.body(reqwest::blocking::Body::sized(
-                UploadBody {
-                    bytes: std::io::Cursor::new(body.to_vec()),
-                    cancel: self.cancel.clone(),
-                },
-                body.len() as u64,
+                UploadBody { bytes, cancel: self.cancel.clone() }, size,
             ));
         }
         for (key, value) in headers {
@@ -265,4 +274,107 @@ pub(crate) fn upload(
             error
         }
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn upload_estate(
+    guard: &crate::review_store::PackReview<'_>,
+    current: &CurrentReview,
+    artifact: &Path,
+    expected: &crate::review::StagedArtifact,
+    endpoint: &str,
+    bucket: &str,
+    region: &str,
+    scope: Option<&str>,
+) -> Result<serde_json::Value> {
+    use crate::{estate_pack::ZIP_NAME, review_transfer::uncertain};
+    use reqwest::StatusCode;
+
+    let origin = url::Url::parse(endpoint)?;
+    ensure!(
+        matches!(origin.scheme(), "http" | "https")
+            && origin.username().is_empty() && origin.password().is_none()
+            && origin.query().is_none() && origin.fragment().is_none()
+            && origin.path() == "/",
+        "Bucket endpoint must be an HTTP(S) origin"
+    );
+    ensure!(origin.scheme() == "https" || matches!(origin.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+        "Bucket credentials require HTTPS outside loopback");
+    ensure!(
+        !bucket.is_empty() && bucket.len() <= 255 && !matches!(bucket, "." | "..")
+            && bucket.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
+            && !region.is_empty() && region.len() <= 80
+            && region.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+        "Invalid bucket or region"
+    );
+    let prefix = format!("vz/{}", current.pack_id);
+    let key = format!("{prefix}/{ZIP_NAME}");
+    let endpoint = origin.as_str().trim_end_matches('/');
+    let destination = format!("bucket:{endpoint}/{bucket}/{key}");
+    ensure!(scope.is_none_or(|scope| scope == format!("bucket:{endpoint}/{bucket}")), "Destination differs from the recorded disclosure scope");
+    let s3 = S3 {
+        client: Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(120))
+            .build()?,
+        endpoint, bucket, region, prefix,
+        access: std::env::var("AWS_ACCESS_KEY_ID").context("AWS_ACCESS_KEY_ID required")?,
+        secret: std::env::var("AWS_SECRET_ACCESS_KEY").context("AWS_SECRET_ACCESS_KEY required")?,
+        session: std::env::var("AWS_SESSION_TOKEN").ok(),
+        cancel: guard.cancellation_token(),
+    };
+    let (intent, complete) = guard.estate_intent(current, &destination)?;
+    let result = (|| {
+        guard.check_accepted(current)?;
+        let mut metadata = s3.request(Method::HEAD, ZIP_NAME, &[])?;
+        if matches!(metadata.status(), StatusCode::NOT_FOUND | StatusCode::FORBIDDEN) {
+            ensure!(!complete, "Previously verified bucket object is unavailable");
+            let hash = String::from(expected.sha256.clone());
+            crate::review_transfer::estate_readback(artifact, expected, &|| guard.check_policy())?;
+            guard.check_accepted(current)?;
+            let response = s3.request_bound(
+                Method::PUT, ZIP_NAME, &hash,
+                Some((Box::new(std::fs::File::open(artifact)?), expected.size)),
+                BTreeMap::from([("x-amz-meta-sha256", hash.clone())]),
+            )?;
+            ensure!(
+                response.status().is_success() || response.status() == StatusCode::PRECONDITION_FAILED,
+                "Bucket conditional create failed: HTTP {}", response.status()
+            );
+            metadata = s3.request(Method::HEAD, ZIP_NAME, &[])?;
+        }
+        ensure!(metadata.status().is_success(), "Bucket HEAD failed: HTTP {}", metadata.status());
+        let hash = String::from(expected.sha256.clone());
+        let header = |name| -> Result<_> { Ok(metadata.headers().get(name).context("Bucket verification header missing")?.to_str()?) };
+        let etag = header("etag")?;
+        let version = metadata.headers().get("x-amz-version-id").map(|v| v.to_str()).transpose()?;
+        ensure!(
+            !etag.is_empty() && header("x-amz-meta-sha256")? == hash
+                && header("content-length")?.parse::<u64>()? == expected.size,
+            "Bucket metadata differs from the accepted ZIP"
+        );
+        guard.check_accepted(current)?;
+        let body = s3.request_bound(
+            Method::GET, ZIP_NAME, &vz_core::pipeline::sha256(&[]), None,
+            BTreeMap::from([("if-match", etag.to_owned())]),
+        )?;
+        ensure!(
+            body.status().is_success()
+                && body.headers().get("etag").and_then(|v| v.to_str().ok()) == Some(etag)
+                && body.headers().get("x-amz-version-id").map(|v| v.to_str()).transpose()? == version
+                && body.headers().get("x-amz-meta-sha256").and_then(|v| v.to_str().ok()) == Some(hash.as_str()),
+            "Conditional bucket readback could not verify the committed ZIP"
+        );
+        let (size, readback_hash) = crate::hash_reader(body.take(expected.size + 1), &|| guard.check_policy())?;
+        ensure!(size == expected.size && readback_hash == hash, "Bucket readback SHA-256 differs from the accepted ZIP");
+        let selection = crate::handoff::bucket_selection_digest(&current.pack_id.to_string(), &[(key.as_str(), etag, size)])?;
+        let receipt = serde_json::json!({
+            "destination": destination, "pack_id": current.pack_id, "key": key,
+            "etag": etag, "version_id": version, "size": size, "sha256": hash,
+            "selection_sha256": selection,
+        });
+        guard.estate_completed(&intent, &receipt)?;
+        Ok(receipt)
+    })();
+    result.map_err(|error| uncertain(&destination, error))
 }
