@@ -46,6 +46,9 @@
     "allow-listing-review",
     "allow-listing-sources",
     "allow-listing-rebuild",
-    "allow-listing-invalidate"
+    "allow-listing-invalidate",
+    "allow-estate-inventory-start",
+    "allow-estate-inventory-page",
+    "allow-estate-inventory-cancel"
   ]
 }

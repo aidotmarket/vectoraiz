@@ -300,7 +300,7 @@ pub(crate) async fn scan(
         });
     }
     let mut files = Vec::new();
-    for entry in walkdir::WalkDir::new(&folder).follow_links(false) {
+    for entry in walk_entries(&folder, true) {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
@@ -609,6 +609,15 @@ pub(crate) async fn scan(
     state.retain(&keep_staged)?;
     outcome.stats = stats;
     Ok(outcome)
+}
+
+/// Both consumers see the same entries and walk errors before applying their
+/// own format policy. Search retains its historical handling of a root link.
+pub(crate) fn walk_entries(root: &Path, follow_root_link: bool) -> walkdir::IntoIter {
+    walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .follow_root_links(follow_root_link)
+        .into_iter()
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Citation {

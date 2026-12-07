@@ -2,13 +2,22 @@
 use super::*;
 use scraper::{Html, Node as HtmlNode};
 
-pub(super) fn extract(input: &[u8], out: &mut Projection) -> Result<()> {
+pub(super) fn extract(input: &[u8], out: &mut Projection, estate: bool) -> Result<()> {
     ensure!(
         input.len() as u64 <= PART_BYTES,
         "PROJECTION_PART_BYTES_EXCEEDED at html: {} / {PART_BYTES}",
         input.len()
     );
     let text = decode_html(input)?;
+    extract_text(&text, input, out, estate)
+}
+
+pub(super) fn extract_text(
+    text: &str,
+    input: &[u8],
+    out: &mut Projection,
+    estate: bool,
+) -> Result<()> {
     ensure!(
         !text
             .trim_start_matches('\u{feff}')
@@ -18,8 +27,13 @@ pub(super) fn extract(input: &[u8], out: &mut Projection) -> Result<()> {
             && !input.starts_with(&[0xd0, 0xcf, 0x11, 0xe0]),
         "PROJECTION_HTML_CONTAINER_MISMATCH: container disguised as HTML"
     );
+    ensure!(
+        input.len() as u64 <= PART_BYTES,
+        "PROJECTION_PART_BYTES_EXCEEDED at html: {} / {PART_BYTES}",
+        input.len()
+    );
     ensure!(!text.contains('\0'), "PROJECTION_HTML_MALFORMED: NUL byte");
-    let html = Html::parse_document(&text);
+    let html = Html::parse_document(text);
     out.parts = 1;
     out.expanded_bytes = input.len() as u64;
     let mut states = BTreeMap::new();
@@ -92,13 +106,21 @@ pub(super) fn extract(input: &[u8], out: &mut Projection) -> Result<()> {
                     block = index;
                 }
                 let style = element.attr("style");
-                styled |= style.is_some()
-                    || name == "style"
+                let stylesheet = name == "style"
                     || (name == "link"
-                        && element.attr("rel").is_some_and(|v| {
-                            v.split_whitespace()
+                        && element.attr("rel").is_some_and(|rel| {
+                            rel.split_whitespace()
                                 .any(|r| r.eq_ignore_ascii_case("stylesheet"))
                         }));
+                if estate {
+                    // A stylesheet can affect siblings outside its own container.
+                    ensure!(
+                        !stylesheet
+                            && (dropped || hidden || style.is_none_or(estate_inline_visibility)),
+                        "ESTATE_HTML_VISIBILITY_UNPROVEN"
+                    );
+                }
+                styled |= style.is_some() || stylesheet;
                 if !dropped {
                     // Form control state is never a supported content label.
                     let control =
@@ -116,6 +138,7 @@ pub(super) fn extract(input: &[u8], out: &mut Projection) -> Result<()> {
                     }
                     let category = match name {
                         _ if hidden_form => Some("hidden-form-data"),
+                        "button" if estate => Some("form-control-state"),
                         "input" | "textarea" | "select" | "output" => {
                             dropped = true;
                             None
@@ -161,6 +184,7 @@ pub(super) fn extract(input: &[u8], out: &mut Projection) -> Result<()> {
                                 | "meter"
                         )
                         || (name == "dialog" && element.attr("open").is_none())
+                        || (estate && name == "details" && element.attr("open").is_none())
                         || style.is_some_and(inline_hidden);
                 }
                 if name == "br" && !dropped {
@@ -198,6 +222,39 @@ pub(super) fn extract(input: &[u8], out: &mut Projection) -> Result<()> {
         out.warnings.push("HTML visibility limitation: stylesheets, classes and CSS layout are not evaluated; only hidden, inline display:none, inline visibility:hidden and template contents are classified (inherited). No resources are fetched.".into());
     }
     Ok(())
+}
+
+// Other CSS can affect visibility through positioning, clipping or opacity.
+// Only admit inline declarations whose visibility we classify here.
+fn estate_inline_visibility(style: &str) -> bool {
+    use cssparser::{Delimiter, Parser, ParserInput};
+    let mut input = ParserInput::new(style);
+    let mut parser = Parser::new(&mut input);
+    while !parser.is_exhausted() {
+        if parser.try_parse(|p| p.expect_delim(';')).is_ok() {
+            continue;
+        }
+        let declaration: std::result::Result<bool, cssparser::ParseError<'_, ()>> = parser
+            .parse_until_before(Delimiter::Semicolon, |p| {
+                let name = p.expect_ident_cloned()?.to_ascii_lowercase();
+                p.expect_colon()?;
+                let value = p.expect_ident_cloned()?.to_ascii_lowercase();
+                if !p.is_exhausted() {
+                    p.expect_delim('!')?;
+                    p.expect_ident_matching("important")?;
+                }
+                p.expect_exhausted()?;
+                Ok(matches!(
+                    (name.as_str(), value.as_str()),
+                    ("display", "none" | "block" | "inline" | "inline-block")
+                        | ("visibility", "hidden" | "visible")
+                ))
+            });
+        if !matches!(declaration, Ok(true)) {
+            return false;
+        }
+    }
+    true
 }
 
 fn inline_hidden(style: &str) -> bool {

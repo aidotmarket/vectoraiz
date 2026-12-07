@@ -11,9 +11,16 @@ pub(super) fn extract(
     input: &[u8],
     library: Option<&std::path::Path>,
     out: &mut Projection,
-) -> Result<()> {
+    estate: bool,
+) -> Result<bool> {
     let (doc, expected_pages, actual_pages) = metadata_document(input, out)?;
     let boxes = inherited_boxes(&doc)?;
+    // Image streams anywhere in the guarded document require coverage proof
+    // from C5. This intentionally allows conservative false positives.
+    let has_raster = estate && doc.objects.values().any(|object| {
+        matches!(object, Object::Stream(stream)
+            if stream.dict.get(b"Subtype").and_then(Object::as_name).is_ok_and(|name| name == b"Image"))
+    });
     drop(doc);
     // PDFium's process-global initialization/destruction cannot overlap when
     // this API is exercised directly by concurrent tests. Workers do one job.
@@ -87,7 +94,8 @@ pub(super) fn extract(
                     "PROJECTION_PDF_CLASSIFICATION_UNKNOWN at {at}/char[{j}]: nonfinite geometry"
                 );
                 (
-                    mode == PdfPageTextRenderMode::Invisible,
+                    mode == PdfPageTextRenderMode::Invisible
+                        || estate && mode == PdfPageTextRenderMode::InvisibleClipping,
                     bounds.left().value < page_bounds[0]
                         || bounds.bottom().value < page_bounds[1]
                         || bounds.right().value > page_bounds[2]
@@ -126,11 +134,11 @@ pub(super) fn extract(
         }
     }
     ensure!(
-        out.nodes.iter().any(|n| !n.text.trim().is_empty()),
+        estate || out.nodes.iter().any(|n| !n.text.trim().is_empty()),
         "PROJECTION_PDF_NEEDS_OCR: needs OCR; no sale projection available"
     );
     out.warnings.push(format!("PDF: {} omitted no-text pages; no rendering or OCR. Invisible and off-page text remain included content.", out.drops["no-text-pages"]));
-    Ok(())
+    Ok(has_raster || out.drops["no-text-pages"] > 0)
 }
 
 #[cfg(test)]

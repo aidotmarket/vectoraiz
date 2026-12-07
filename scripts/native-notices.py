@@ -33,3 +33,7 @@ print((root / 'docs/phase0/model-licenses/inventory.json').read_text())
 print('\ntauri-plugin-opener 2.7.2: MIT OR Apache-2.0; Rust dependency licence text is included by cargo-about above.\nhttps://github.com/tauri-apps/plugins-workspace/tree/opener-v2.7.2/plugins/opener')
 
 print("\ncore-foundation-sys 0.8.7: MIT OR Apache-2.0; macOS system date formatter bindings; Rust dependency licence text is included by cargo-about above.\nhttps://github.com/servo/core-foundation-rs")
+
+print("\nEstate mail header and transfer decoding:")
+print("mailparse 0.16.1 and quoted_printable 0.5.1: 0BSD. charset 0.1.5: Apache-2.0 OR MIT. data-encoding 2.11.1: MIT.")
+print("Full licence text is included in the Rust dependency notices above.")

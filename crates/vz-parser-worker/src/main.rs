@@ -1,8 +1,24 @@
 //! One request per process. stdout is reserved for the bounded worker protocol.
 fn main() {
     let result = vz_core::worker::apply_memory_limit().and_then(|_| {
-        let request: vz_core::worker::Request =
-            vz_core::worker::read_frame(std::io::stdin().lock())?;
+        use vz_core::worker::IncomingRequest;
+        let mut input = std::io::stdin().lock();
+        let request = match vz_core::worker::read_frame(&mut input)? {
+            IncomingRequest::Estate(request) => {
+                anyhow::ensure!(
+                    cfg!(debug_assertions),
+                    "Estate inventory is unavailable in this worker build"
+                );
+                let message = if request.estate.expects_message() {
+                    Some(vz_core::worker::read_estate_message(&mut input)?)
+                } else {
+                    None
+                };
+                return request.estate.extract(message).map(|()| Vec::new());
+            }
+            IncomingRequest::SearchOrSale(request) => request,
+        };
+        drop(input);
         if request.memory_bytes() == vz_core::worker::OFFICE_MEMORY_BYTES {
             vz_core::worker::apply_office_memory_limit()?;
         }

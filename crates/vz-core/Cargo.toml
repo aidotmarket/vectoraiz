@@ -12,8 +12,8 @@ anyhow = "1"
 fs2 = "0.4"
 same-file = "1"
 unicode-normalization = "0.1"
-tempfile = "3"
-rusqlite = { version = "0.32", features = ["bundled"] }
+tempfile.workspace = true
+rusqlite.workspace = true
 sha2 = "0.10"
 walkdir = "2"
 uuid = { version = "1", features = ["v4"] }
@@ -31,6 +31,10 @@ libc = "0.2"
 llama-cpp-2 = { version = "=0.1.142", default-features = false }
 llama-cpp-sys-2 = { version = "=0.1.142", default-features = false }
 encoding_rs = "0.8"
+data-encoding.workspace = true
+chrono.workspace = true
+mailparse.workspace = true
+quoted_printable.workspace = true
 lancedb = { version = "=0.22.2", default-features = false }
 lance-index = "=0.38.2"
 arrow-array = "56.2"
