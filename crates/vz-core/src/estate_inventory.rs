@@ -324,6 +324,7 @@ pub(crate) fn document_projection(format: &str, input: &[u8], pdfium: Option<&Pa
         Extraction::with_status(
             if error.contains("VISIBILITY_UNPROVEN")
                 || error.contains("UNPROVEN")
+                || error.contains("VISIBILITY_UNKNOWN")
                 || error.contains("CLASSIFICATION_UNKNOWN")
             {
                 Status::VisibilityUnproven
@@ -331,6 +332,8 @@ pub(crate) fn document_projection(format: &str, input: &[u8], pdfium: Option<&Pa
                 Status::Limit
             } else if error.contains("INLINE_IMAGE") {
                 Status::NeedsOcr
+            } else if error.contains("_UNSUPPORTED") || error.contains("PROJECTION_PDF_ENCRYPTED") {
+                Status::Unsupported
             } else if error.contains("PDFIUM_UNAVAILABLE") {
                 Status::WorkerFailed
             } else {
@@ -556,8 +559,16 @@ pub fn validate_root_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 fn open_nofollow(path: &Path, directory: bool) -> io::Result<File> {
+    open_components(path, directory, |_| Ok(()))
+}
+
+#[cfg(unix)]
+fn open_components(
+    path: &Path,
+    directory: bool,
+    mut visit_directory: impl FnMut(&File) -> io::Result<()>,
+) -> io::Result<File> {
     use std::{
         ffi::CString,
         os::{
@@ -566,6 +577,7 @@ fn open_nofollow(path: &Path, directory: bool) -> io::Result<File> {
         },
     };
     let mut file = File::open("/")?;
+    visit_directory(&file)?;
     let mut components = path.components().peekable();
     while let Some(component) = components.next() {
         let name = match component {
@@ -588,6 +600,9 @@ fn open_nofollow(path: &Path, directory: bool) -> io::Result<File> {
             return Err(io::Error::last_os_error());
         }
         file = unsafe { File::from_raw_fd(fd) };
+        if flags & libc::O_DIRECTORY != 0 {
+            visit_directory(&file)?;
+        }
     }
     if directory == file.metadata()?.is_dir() && (directory || file.metadata()?.is_file()) {
         Ok(file)
@@ -600,11 +615,109 @@ fn open_nofollow(path: &Path, directory: bool) -> io::Result<File> {
 }
 
 #[cfg(not(unix))]
-fn open_nofollow(_path: &Path, _directory: bool) -> io::Result<File> {
+fn open_components(
+    _path: &Path,
+    _directory: bool,
+    _visit_directory: impl FnMut(&File) -> io::Result<()>,
+) -> io::Result<File> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Estate inventory requires Unix source handles",
     ))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DirectoryId(u64, u64);
+
+fn directory_id(file: &File) -> io::Result<DirectoryId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        Ok(DirectoryId(metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+#[derive(Debug)]
+struct PrivateStorage;
+
+impl std::fmt::Display for PrivateStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Choose a scope outside private review storage")
+    }
+}
+
+impl std::error::Error for PrivateStorage {}
+
+fn is_private_storage(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<PrivateStorage>())
+}
+
+fn open_source(path: &Path, directory: bool, excluded: Option<DirectoryId>) -> io::Result<File> {
+    open_components(path, directory, |file| {
+        if let Some(excluded) = excluded {
+            if directory_id(file)? == excluded {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    PrivateStorage,
+                ));
+            }
+        }
+        Ok(())
+    })
+}
+
+fn excluded_id(path: Option<&Path>) -> Result<Option<DirectoryId>> {
+    path.map(|path| Ok(directory_id(&open_nofollow(path, true)?)?))
+        .transpose()
+}
+
+pub fn validate_inventory_roots(roots: &[PathBuf], excluded: Option<&Path>) -> Result<()> {
+    check_inventory_roots(roots, excluded_id(excluded)?)
+}
+
+fn check_inventory_roots(roots: &[PathBuf], excluded: Option<DirectoryId>) -> Result<()> {
+    ensure!(
+        !roots.is_empty() && roots.len() <= 32,
+        "Select between 1 and 32 folders"
+    );
+    let mut lineages: Vec<(Vec<DirectoryId>, Option<DirectoryId>)> = Vec::new();
+    for (index, root) in roots.iter().enumerate() {
+        validate_root_path(root)?;
+        ensure!(
+            root.to_str().is_some(),
+            "Inventory root must be a Unicode path"
+        );
+        let mut lineage = Vec::new();
+        let opened = open_components(root, true, |file| {
+            lineage.push(directory_id(file)?);
+            Ok(())
+        });
+        // A missing root is still an inventory scope. Its openable ancestors
+        // can establish containment, but the missing directory has no identity.
+        let identity = opened.ok().and_then(|_| lineage.last().copied());
+        ensure!(
+            excluded.is_none_or(|private| !lineage.contains(&private)),
+            PrivateStorage
+        );
+        ensure!(
+            !roots[..index]
+                .iter()
+                .any(|other| other.starts_with(root) || root.starts_with(other))
+                && !lineages.iter().any(|(ancestors, previous)| {
+                    previous.is_some_and(|id| lineage.contains(&id))
+                        || identity.is_some_and(|id| ancestors.contains(&id))
+                }),
+            "Choose distinct folders without overlapping scopes"
+        );
+        lineages.push((lineage, identity));
+    }
+    Ok(())
 }
 
 fn revision(meta: &Metadata) -> String {
@@ -706,6 +819,7 @@ pub fn read_projection(
     physical: &Row,
     item: &Row,
     projector: &Projector,
+    excluded: Option<&Path>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Extraction> {
     check()?;
@@ -714,7 +828,7 @@ pub fn read_projection(
         "Invalid inventory source"
     );
     let path = row_path(root, physical)?;
-    let mut source = open_nofollow(&path, false)?;
+    let mut source = open_source(&path, false, excluded_id(excluded)?)?;
     let expected = physical
         .source_revision
         .as_deref()
@@ -762,6 +876,8 @@ pub fn scan(
     check: &dyn Fn() -> Result<()>,
     emit: &mut dyn FnMut(Event) -> Result<()>,
 ) -> Result<()> {
+    let excluded = excluded_id(excluded)?;
+    check_inventory_roots(roots, excluded)?;
     let mut scan = Scan {
         projector,
         excluded,
@@ -778,7 +894,7 @@ pub fn scan(
 
 struct Scan<'a> {
     projector: &'a Projector,
-    excluded: Option<&'a Path>,
+    excluded: Option<DirectoryId>,
     check: &'a dyn Fn() -> Result<()>,
     emit: &'a mut dyn FnMut(Event) -> Result<()>,
     next_id: i64,
@@ -791,15 +907,15 @@ impl Scan<'_> {
     }
 
     fn root(&mut self, root_id: i64, root: &Path) -> Result<()> {
-        validate_root_path(root)?;
-        let identity = root_revision(root);
+        let identity = open_source(root, true, self.excluded)
+            .and_then(|file| file.metadata())
+            .map(|meta| revision(&meta));
         if let Err(error) = &identity {
-            let status = if fs::symlink_metadata(root).is_ok_and(|m| m.is_symlink()) {
+            let status = if is_private_storage(error) {
+                Status::PrivateStorage
+            } else if fs::symlink_metadata(root).is_ok_and(|m| m.is_symlink()) {
                 Status::Symlink
-            } else if error
-                .downcast_ref::<io::Error>()
-                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
-            {
+            } else if error.kind() == io::ErrorKind::NotFound {
                 Status::RootUnavailable
             } else {
                 Status::Unreadable
@@ -829,7 +945,7 @@ impl Scan<'_> {
         let identity = identity.ok();
         let mut directories = Vec::new();
         let mut walk_issue = None;
-        let mut extraction_issue = None;
+        let mut scope_issue = None;
         let mut walk = index::walk_entries(root, false);
         while let Some(entry) = walk.next() {
             (self.check)()?;
@@ -882,19 +998,20 @@ impl Scan<'_> {
                 },
                 format(relative),
             );
-            if self.excluded == Some(entry.path()) {
-                walk.skip_current_dir();
-                row.set_status(Status::PrivateStorage);
-                (self.emit)(Event::Row(row))?;
-                continue;
-            }
             if kind.is_dir() {
                 row.format = "directory".into();
-                match root_revision(entry.path()) {
-                    Ok(revision) => {
+                match open_source(entry.path(), true, self.excluded)
+                    .and_then(|file| file.metadata())
+                {
+                    Ok(meta) => {
+                        let revision = revision(&meta);
                         directories.push((relative.to_owned(), row.item_id, revision.clone()));
                         row.source_revision = Some(revision);
                         row.set_status(Status::Directory);
+                    }
+                    Err(error) if is_private_storage(&error) => {
+                        walk.skip_current_dir();
+                        row.set_status(Status::PrivateStorage);
                     }
                     Err(_) => {
                         walk.skip_current_dir();
@@ -905,7 +1022,7 @@ impl Scan<'_> {
                 (self.emit)(Event::Row(row))?;
             } else if kind.is_file() {
                 if let Some(issue) = self.file(entry.path(), row)? {
-                    extraction_issue = Some(issue);
+                    scope_issue = Some(issue);
                 }
             } else {
                 row.set_status(if kind.is_symlink() {
@@ -930,7 +1047,7 @@ impl Scan<'_> {
             walk: completeness(walk_issue),
             reason: walk_issue,
         }))?;
-        let reason = walk_issue.or(extraction_issue);
+        let reason = walk_issue.or(scope_issue);
         (self.emit)(Event::Root {
             root_id,
             root_revision: identity,
@@ -974,15 +1091,16 @@ impl Scan<'_> {
     }
 
     fn file(&mut self, path: &Path, mut row: Row) -> Result<Option<Status>> {
-        // Stat the entry even when file permissions prevent decoding it.
-        if let Ok(meta) = fs::symlink_metadata(path) {
-            if meta.is_file() {
-                file_stats(&mut row, &meta);
-            }
-        }
-        let mut source = match open_nofollow(path, false) {
+        let mut source = match open_source(path, false, self.excluded) {
             Ok(file) => file,
+            Err(error) if is_private_storage(&error) => return Ok(Some(Status::SourceChanged)),
             Err(_) => {
+                // Stat the entry even when file permissions prevent decoding it.
+                if let Ok(meta) = fs::symlink_metadata(path) {
+                    if meta.is_file() {
+                        file_stats(&mut row, &meta);
+                    }
+                }
                 row.set_status(Status::Unreadable);
                 let unreadable_mail = (row.format == "eml").then(|| Row {
                     item_id: self.id(),
@@ -1006,6 +1124,7 @@ impl Scan<'_> {
                 });
                 let mail_container =
                     matches!(row.format.as_str(), "eml" | "mbox").then_some(row.item_id);
+                let archive = row.format == "mbox";
                 let root_id = row.root_id;
                 (self.emit)(Event::Row(row))?;
                 let message_id = unreadable_mail.as_ref().map(|message| message.item_id);
@@ -1020,7 +1139,7 @@ impl Scan<'_> {
                         reason: Some(Status::Unreadable),
                     }))?;
                 }
-                return Ok(Some(Status::Unreadable));
+                return Ok(archive.then_some(Status::Unreadable));
             }
         };
         let meta = source.metadata()?;
@@ -1040,11 +1159,7 @@ impl Scan<'_> {
             };
             row.set_status(status);
             (self.emit)(Event::Row(row))?;
-            return Ok(matches!(
-                status,
-                Status::SourceChanged | Status::Unreadable | Status::WorkerFailed
-            )
-            .then_some(status));
+            return Ok((status == Status::SourceChanged).then_some(status));
         }
 
         row.set_status(Status::Container);
@@ -1061,7 +1176,6 @@ impl Scan<'_> {
             (self.check)()?;
             attest(path, &pinned, &source_revision)
         };
-        let mut message_issue = None;
         let mut emit_message = |frame: estate_mail::FramedMessage| -> Result<()> {
             check_source()?;
             ordinal = ordinal
@@ -1075,7 +1189,7 @@ impl Scan<'_> {
                 None => Err(Status::Limit),
             };
             check_source()?;
-            if let Some(status) = self.message_rows(
+            self.message_rows(
                 root_id,
                 item_id,
                 &folder,
@@ -1083,10 +1197,7 @@ impl Scan<'_> {
                 &source_revision,
                 frame.span,
                 result,
-            )? {
-                message_issue = Some(status);
-            }
-            Ok(())
+            )
         };
         let result = if mbox {
             estate_mail::stream_mbox(BufReader::new(&mut source), &check_source, emit_message)
@@ -1124,8 +1235,10 @@ impl Scan<'_> {
         (self.check)()?;
         let issue = if check_source().is_err() {
             Some(Status::SourceChanged)
-        } else if result.is_err() {
+        } else if result.is_err() && mbox {
             Some(Status::Interrupted)
+        } else if result.is_err() {
+            Some(Status::Unreadable)
         } else {
             None
         };
@@ -1135,7 +1248,7 @@ impl Scan<'_> {
             walk: completeness(issue),
             reason: issue,
         }))?;
-        Ok(issue.or(message_issue))
+        Ok(issue.filter(|status| mbox || *status == Status::SourceChanged))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1148,7 +1261,7 @@ impl Scan<'_> {
         physical_revision: &str,
         span: MessageSpan,
         items: Result<Vec<MailItem>, Status>,
-    ) -> Result<Option<Status>> {
+    ) -> Result<()> {
         let items = items.unwrap_or_else(|status| {
             vec![MailItem {
                 part: vec![],
@@ -1161,7 +1274,6 @@ impl Scan<'_> {
             }]
         });
         let mut parents: Vec<(i64, u32)> = Vec::new();
-        let mut incomplete = None;
         for item in items {
             let (parent, ordinal) = if let Some(index) = item.parent {
                 let (parent, counter) = parents.get_mut(index).context("Invalid MIME parent")?;
@@ -1218,12 +1330,9 @@ impl Scan<'_> {
                     walk: completeness(reason),
                     reason,
                 }))?;
-                // Recovery gives subsequent messages a stable boundary. The
-                // oversized message itself remains a separately incomplete scope.
-                incomplete = incomplete.or(reason);
             }
         }
-        Ok(incomplete)
+        Ok(())
     }
 }
 
@@ -1333,10 +1442,11 @@ mod tests {
             .any(|t| t.root_id == 2 && t.walk == Completeness::Incomplete));
 
         let container = physical.iter().find(|row| row.format == "eml").unwrap();
-        let sale = read_projection(&root, container, message, &projector, &|| Ok(())).unwrap();
+        let sale =
+            read_projection(&root, container, message, &projector, None, &|| Ok(())).unwrap();
         assert!(sale.units.iter().any(|unit| unit.value == "Estate fixture"));
         fs::write(root.join("message.EML"), "changed source").unwrap();
-        assert!(read_projection(&root, container, message, &projector, &|| Ok(())).is_err());
+        assert!(read_projection(&root, container, message, &projector, None, &|| Ok(())).is_err());
     }
 
     #[test]
@@ -1407,5 +1517,45 @@ mod tests {
             .status,
             Status::VisibilityUnproven
         );
+    }
+
+    #[test]
+    fn estate_refuses_stylesheets_in_hidden_containers_in_both_html_paths() {
+        let html = br#"<div hidden><style>.quiet{display:none}</style></div><p class="quiet">outside the container</p>"#;
+        assert_eq!(
+            document_projection("html", html, None).status,
+            Status::VisibilityUnproven
+        );
+        let mut eml =
+            b"Subject: HTML fixture\r\nContent-Type: text/html; charset=utf-8\r\n\r\n".to_vec();
+        eml.extend_from_slice(html);
+        assert_eq!(
+            estate_mail::project(&eml, None)[0].extraction.status,
+            Status::VisibilityUnproven
+        );
+    }
+
+    #[test]
+    fn estate_html_mail_uses_the_mime_charset_without_decoding_again() {
+        let html = b"<meta charset=windows-1252><p>Ren\xe9e pays \x8010</p>";
+        let mut eml =
+            b"Subject: HTML fixture\r\nContent-Type: text/html; charset=windows-1252\r\n\r\n"
+                .to_vec();
+        eml.extend_from_slice(html);
+        let items = estate_mail::project(&eml, None);
+        let message = &items[0].extraction;
+        assert_eq!(message.status, Status::Extracted);
+        assert_eq!(
+            message
+                .units
+                .iter()
+                .find(|unit| unit.location == "mail/body")
+                .unwrap()
+                .value,
+            "Renée pays €10"
+        );
+        let standalone = document_projection("html", html, None);
+        assert_eq!(standalone.status, Status::Extracted);
+        assert_eq!(standalone.units[0].value, "Renée pays €10");
     }
 }

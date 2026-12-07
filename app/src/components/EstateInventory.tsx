@@ -98,7 +98,8 @@ export function EstateInventory() {
   const [starting, setStarting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState("");
-  const pending = !!page?.roots.some(root => root.state === "pending");
+  const [pageFailed, setPageFailed] = useState(false);
+  const busy = starting || (!pageFailed && (!!job || !!page?.roots.some(root => root.state === "pending")));
 
   useEffect(() => {
     if (!generation) return;
@@ -115,6 +116,7 @@ export function EstateInventory() {
           },
         });
         if (!active) return;
+        setPageFailed(false);
         setPage(view);
         if (view.roots.some(root => root.state === "pending")) timer = window.setTimeout(load, 750);
         else {
@@ -123,7 +125,10 @@ export function EstateInventory() {
           localStorage.removeItem(savedJob);
         }
       } catch (cause) {
-        if (active) setError(failure(cause));
+        if (active) {
+          setPageFailed(true);
+          setError(failure(cause));
+        }
       }
     }
     void load();
@@ -137,6 +142,7 @@ export function EstateInventory() {
       const result = await invoke<{ job: string; generation: string }>("estate_inventory_start", {
         roots: roots.filter(path => path.trim().length > 0),
       });
+      setPageFailed(false);
       setJob(result.job);
       localStorage.setItem(savedJob, result.job);
       setPage(undefined);
@@ -170,14 +176,14 @@ export function EstateInventory() {
     <p>Enter the full paths of the folders or mounted drives to inventory.</p>
     <form className="stack" onSubmit={event => { event.preventDefault(); void start(); }}>
       {roots.map((root, index) => <div key={index} className="stack">
-        <label>Folder {index + 1} <input value={root} disabled={starting || pending || !!job}
+        <label>Folder {index + 1} <input value={root} disabled={busy}
           onChange={event => setRoots(values => values.map((value, i) => i === index ? event.target.value : value))} /></label>
-        {roots.length > 1 && <button type="button" disabled={starting || pending || !!job}
+        {roots.length > 1 && <button type="button" disabled={busy}
           onClick={() => setRoots(values => values.filter((_, i) => i !== index))}>Remove folder {index + 1}</button>}
       </div>)}
-      <button type="button" disabled={roots.length >= 32 || starting || pending || !!job}
+      <button type="button" disabled={roots.length >= 32 || busy}
         onClick={() => setRoots(values => [...values, ""])}>Add a folder</button>
-      <button type="submit" disabled={!roots.some(root => root.trim()) || starting || pending || !!job}>{starting ? "Starting…" : "Start inventory"}</button>
+      <button type="submit" disabled={!roots.some(root => root.trim()) || busy}>{starting ? "Starting…" : "Start inventory"}</button>
     </form>
     {job && <button disabled={cancelling} onClick={() => void cancel()}>{cancelling ? "Cancelling…" : "Cancel inventory"}</button>}
     {error && <p role="alert">{error}</p>}

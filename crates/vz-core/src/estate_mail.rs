@@ -426,11 +426,8 @@ impl Mime<'_> {
                     let bytes = decode_transfer(content, &transfer)?;
                     let text = decode_text(&bytes, mime.params.get("charset").map(String::as_str))?;
                     let text = if mime.mimetype == "text/html" {
-                        let (projection, _) = crate::office::projection::extract_estate(
-                            "html",
-                            text.as_bytes(),
-                            None,
-                        )?;
+                        let projection =
+                            crate::office::projection::extract_estate_html_text(&text)?;
                         html_body(projection)
                     } else {
                         text.into_owned()
@@ -742,9 +739,9 @@ fn attachment_format(media: &str, filename: Option<&str>) -> String {
 
 fn classify(error: &anyhow::Error) -> Status {
     let text = error.to_string();
-    if text.contains("resource limit") {
+    if text.contains("resource limit") || text.contains("_EXCEEDED") {
         Status::Limit
-    } else if text.contains("VISIBILITY_UNPROVEN") {
+    } else if text.contains("VISIBILITY_UNPROVEN") || text.contains("VISIBILITY_UNKNOWN") {
         Status::VisibilityUnproven
     } else if text.contains("unsupported MIME") {
         Status::Unsupported

@@ -1878,23 +1878,8 @@ fn estate_inventory_start<R: tauri::Runtime>(
 ) -> Result<EstateStart, vz_pack::listing_commands::ListingFailure> {
     let policy = vz_pack::listing_policy::system();
     let lease = estate_policy(policy).map_err(|error| estate_failure(error.into()))?;
-    let validation = (|| -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !roots.is_empty() && roots.len() <= 32,
-            "Select between 1 and 32 folders"
-        );
-        for (index, root) in roots.iter().enumerate() {
-            vz_core::estate_inventory::validate_root_path(root)?;
-            anyhow::ensure!(
-                !roots[..index]
-                    .iter()
-                    .any(|other| other.starts_with(root) || root.starts_with(other)),
-                "Choose distinct folders without overlapping scopes"
-            );
-        }
-        Ok(())
-    })();
-    validation.map_err(vz_pack::listing_commands::ListingFailure::from)?;
+    vz_core::estate_inventory::validate_inventory_roots(&roots, None)
+        .map_err(vz_pack::listing_commands::ListingFailure::from)?;
     let run = || -> anyhow::Result<EstateStart> {
         use tauri::Manager;
         let worker = vz_core::worker::executable()?;
@@ -1917,13 +1902,16 @@ fn estate_inventory_start<R: tauri::Runtime>(
             cancel: cancel.clone(),
         });
         drop(current);
-        tauri::async_runtime::spawn_blocking(move || {
-            let check = || -> anyhow::Result<()> {
-                lease.check(policy)?;
-                anyhow::ensure!(!cancel.is_cancelled(), "Estate inventory cancelled");
-                Ok(())
-            };
-            let _ = store.run_estate_inventory(generation, &roots, worker, pdfium, &check);
+        tauri::async_runtime::spawn(async move {
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                let check = || -> anyhow::Result<()> {
+                    lease.check(policy)?;
+                    anyhow::ensure!(!cancel.is_cancelled(), "Estate inventory cancelled");
+                    Ok(())
+                };
+                store.run_estate_inventory(generation, &roots, worker, pdfium, &check)
+            })
+            .await;
             *app.state::<EstateJobs>().current.lock().unwrap() = None;
         });
         Ok(EstateStart {
@@ -2169,6 +2157,8 @@ mod estate_tests {
     };
     use vz_pack::listing_policy::{ListingError, ListingPolicy, ManagedPolicy, PolicySource};
 
+    include!("../../../crates/vz-core/tests/support/image_only_pdf.rs");
+
     fn invoke(
         window: &WebviewWindow<MockRuntime>,
         command: &str,
@@ -2205,6 +2195,76 @@ mod estate_tests {
             let policy = ListingPolicy::new(std::sync::Arc::new(Managed(policy)));
             assert_eq!(estate_policy(&policy).err(), Some(expected));
         }
+    }
+
+    fn assert_estate_pdf_ocr_readback(
+        base: &std::path::Path,
+        store: &vz_pack::review_store::ReviewStore,
+        worker: std::path::PathBuf,
+    ) {
+        use vz_core::{estate_inventory::Status, office::projection};
+
+        let library = std::env::var_os("VZ_TEST_PDFIUM")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../.assets/pdfium/lib/libpdfium.dylib")
+            });
+        let library = library
+            .canonicalize()
+            .expect("PDFium for the estate PDF regression");
+        let image_only = image_only_pdf();
+        let error = projection::extract_with_pdfium("pdf", &image_only, Some(&library))
+            .err()
+            .expect("vector projection refuses an image-only PDF");
+        assert!(error.to_string().contains("PROJECTION_PDF_NEEDS_OCR"));
+
+        let root = base.join("pdf-fixture");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("image-only.pdf"), image_only).unwrap();
+        std::fs::write(root.join("malformed.pdf"), b"%PDF-1.4\nbroken").unwrap();
+        let generation = uuid::Uuid::new_v4();
+        let roots = [root];
+        store.begin_estate_inventory(generation, &roots).unwrap();
+        store
+            .run_estate_inventory(
+                generation,
+                &roots,
+                worker.clone(),
+                Some(library.clone()),
+                &|| Ok(()),
+            )
+            .unwrap();
+        let page = serde_json::to_value(
+            store
+                .estate_inventory_page(generation, None, Default::default(), false)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(page["roots"][0]["state"], "complete");
+        let rows = page["rows"].as_array().unwrap();
+        let scanned = rows
+            .iter()
+            .find(|row| row["relative_path"] == "image-only.pdf")
+            .unwrap();
+        assert_eq!(scanned["status"], "needs_ocr");
+        let readback = store
+            .estate_item_projection(
+                generation,
+                scanned["item_id"].as_i64().unwrap(),
+                scanned["source_revision"].as_str().unwrap(),
+                worker,
+                Some(library),
+                &|| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(readback.status, Status::NeedsOcr);
+        assert!(readback.units.is_empty());
+        let malformed = rows
+            .iter()
+            .find(|row| row["relative_path"] == "malformed.pdf")
+            .unwrap();
+        assert_eq!(malformed["status"], "malformed");
     }
 
     #[test]
@@ -2339,6 +2399,12 @@ mod estate_tests {
         assert_eq!(changed["roots"][0]["reason"], "source_changed");
         let archive_root = base.join("archive-fixture");
         std::fs::create_dir(&archive_root).unwrap();
+        std::fs::write(archive_root.join("note.txt"), "Unrelated note").unwrap();
+        std::fs::write(
+            archive_root.join("malformed.mbox"),
+            b"From a@example.test Sat Dec  5 10:00:00 2026\nSubject: First\n\nBody\n\nFrom a@example.test Sat Dec  5 11:00:00 2026\nSubject: Invalid UTF-8\n\n\xff\n\nFrom a@example.test Sat Dec  5 12:00:00 2026\nSubject: Last\n\nBody\n",
+        )
+        .unwrap();
         {
             use std::io::Write;
             let mut archive = std::fs::File::create(archive_root.join("mail.MBOX")).unwrap();
@@ -2359,35 +2425,99 @@ mod estate_tests {
             local,
         )
         .unwrap();
-        loop {
-            let page = invoke(&main, "estate_inventory_page", json!({
-                "generation": archive["generation"], "cursor": null, "filters": { "kind": "message" },
-            }), local).unwrap();
+        let archive_page = loop {
+            let page = invoke(
+                &main,
+                "estate_inventory_page",
+                json!({
+                    "generation": archive["generation"], "cursor": null, "filters": {},
+                }),
+                local,
+            )
+            .unwrap();
             if page["roots"][0]["state"] != "pending"
                 && app.state::<EstateJobs>().current.lock().unwrap().is_none()
             {
-                assert_eq!(page["roots"][0]["state"], "incomplete");
+                assert_eq!(page["roots"][0]["state"], "complete");
                 assert_eq!(page["roots"][0]["walk"], "complete");
-                assert_eq!(page["totals"]["physical_files"], 1);
+                assert_eq!(page["totals"]["physical_files"], 3);
                 assert_eq!(
                     page["totals"]["physical_bytes"],
-                    std::fs::metadata(archive_root.join("mail.MBOX"))
+                    std::fs::read_dir(&archive_root)
                         .unwrap()
-                        .len()
+                        .map(|entry| entry.unwrap().metadata().unwrap().len())
+                        .sum::<u64>()
                 );
-                assert_eq!(page["totals"]["messages"], 3);
-                let statuses = page["rows"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|row| row["status"].as_str().unwrap())
-                    .collect::<Vec<_>>();
-                assert_eq!(statuses, ["extracted", "limit", "extracted"]);
-                break;
+                assert_eq!(page["totals"]["messages"], 6);
+                break page;
             }
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let store = vz_pack::review_store::ReviewStore::open_estate(&review_root, false).unwrap();
+        let worker = vz_core::worker::executable().unwrap();
+        let generation = archive["generation"].as_str().unwrap().parse().unwrap();
+        let project = |row: &Value| {
+            store.estate_item_projection(
+                generation,
+                row["item_id"].as_i64().unwrap(),
+                row["source_revision"].as_str().unwrap(),
+                worker.clone(),
+                None,
+                &|| Ok(()),
+            )
+        };
+        let rows = archive_page["rows"].as_array().unwrap();
+        for (file, excluded_status) in [("mail.MBOX", "limit"), ("malformed.mbox", "malformed")] {
+            let messages: Vec<_> = rows
+                .iter()
+                .filter(|row| row["kind"] == "message" && row["source_path"] == file)
+                .collect();
+            assert_eq!(messages.len(), 3);
+            assert_eq!(messages[0]["status"], "extracted");
+            assert_eq!(messages[1]["status"], excluded_status);
+            assert_eq!(messages[2]["status"], "extracted");
+            for (index, subject) in [(0, "First"), (2, "Last")] {
+                assert!(project(messages[index]).unwrap().units.iter().any(|unit| {
+                    unit.location == "mail/header/Subject/1" && unit.value == subject
+                }));
+            }
+            assert_eq!(
+                project(messages[1]).unwrap_err().to_string(),
+                "Inventory item is excluded"
+            );
+            assert!(archive_page["traversals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|part| {
+                    part["item_id"] == messages[1]["item_id"] && part["walk"] == "incomplete"
+                }));
         }
+        let note = rows
+            .iter()
+            .find(|row| row["relative_path"] == "note.txt")
+            .unwrap();
+        assert_eq!(project(note).unwrap().units[0].value, "Unrelated note");
+        std::fs::write(
+            archive_root.join("note.txt"),
+            "Replaced note in the same root",
+        )
+        .unwrap();
+        assert_eq!(
+            project(note).unwrap_err().downcast_ref::<ListingError>(),
+            Some(&ListingError::StaleGeneration)
+        );
+        let message = rows
+            .iter()
+            .find(|row| row["kind"] == "message" && row["status"] == "extracted")
+            .unwrap();
+        assert_eq!(
+            project(message).unwrap_err().downcast_ref::<ListingError>(),
+            Some(&ListingError::StaleGeneration)
+        );
+
+        assert_estate_pdf_ocr_readback(&base, &store, worker);
         let more = base.join("cancel-fixture");
         std::fs::create_dir(&more).unwrap();
         for index in 0..64 {

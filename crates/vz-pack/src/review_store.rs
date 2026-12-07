@@ -2754,6 +2754,7 @@ impl ReviewStore {
     }
 
     pub fn begin_estate_inventory(&self, generation: Uuid, roots: &[PathBuf]) -> Result<()> {
+        estate::validate_inventory_roots(roots, Some(&self.root))?;
         let path = self.estate_directory(generation);
         private_directory(path.parent().context("Inventory storage path")?)?;
         ensure!(!path.try_exists()?, "Inventory already exists");
@@ -2784,10 +2785,6 @@ impl ReviewStore {
              );",
         )?;
         for (index, root) in roots.iter().enumerate() {
-            ensure!(
-                !root.starts_with(&self.root),
-                "Choose a scope outside private review storage"
-            );
             let id = index as i64 + 1;
             tx.execute(
                 "INSERT INTO inventory_roots VALUES (?1,?2,NULL,'pending',NULL)",
@@ -3095,7 +3092,8 @@ impl ReviewStore {
         );
         let scratch = tempfile::tempdir_in(self.estate_directory(generation))?;
         let projector = estate::Projector::new(worker, pdfium, scratch.path().to_owned());
-        let result = estate::read_projection(&root, &physical, &item, &projector, check);
+        let result =
+            estate::read_projection(&root, &physical, &item, &projector, Some(&self.root), check);
         if estate::check_physical_revision(&root, &physical).is_err() {
             Self::stale_estate_scope(&db, item.root_id, Some(physical.item_id))?;
             return Err(ListingError::StaleGeneration.into());
@@ -3247,4 +3245,177 @@ fn estate_inventory_review_store_keeps_disk_and_logical_totals_and_recovers_pend
         .iter()
         .all(|root| root.walk == Completeness::Incomplete
             && root.reason == Some(Status::Interrupted)));
+}
+
+#[cfg(unix)]
+#[test]
+fn estate_inventory_rejects_private_and_overlapping_root_aliases() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let source = base.join("Source");
+    let files = source.join("Files");
+    fs::create_dir_all(&files).unwrap();
+    fs::write(files.join("item.bin"), "inventory").unwrap();
+    let store = ReviewStore::open(&source.join("Reviews")).unwrap();
+    fs::create_dir(store.root.join("nested")).unwrap();
+    fs::write(store.root.join("nested/secret.txt"), "private").unwrap();
+
+    let alias = base.join("SOURCE");
+    let case_insensitive = alias.is_dir();
+    let scan_root = if case_insensitive { &alias } else { &source };
+    let private = if case_insensitive {
+        alias.join("REVIEWS")
+    } else {
+        store.root.clone()
+    };
+    for rejected in [private.clone(), private.join("nested")] {
+        let generation = Uuid::new_v4();
+        let error = store
+            .begin_estate_inventory(generation, &[rejected])
+            .unwrap_err();
+        assert!(error.to_string().contains("outside private review storage"));
+        assert!(!store.estate_directory(generation).exists());
+    }
+
+    let generation = Uuid::new_v4();
+    let duplicate = if case_insensitive {
+        alias.join("FILES")
+    } else {
+        files.clone()
+    };
+    for overlapping in [
+        vec![files, duplicate.clone()],
+        vec![source.clone(), duplicate],
+    ] {
+        let error = store
+            .begin_estate_inventory(generation, &overlapping)
+            .unwrap_err();
+        assert!(error.to_string().contains("overlapping scopes"));
+        assert!(!store.estate_directory(generation).exists());
+    }
+
+    let roots = [scan_root.clone()];
+    store.begin_estate_inventory(generation, &roots).unwrap();
+    store
+        .run_estate_inventory(generation, &roots, PathBuf::new(), None, &|| Ok(()))
+        .unwrap();
+    let page = store
+        .estate_inventory_page(generation, None, EstateFilters::default(), false)
+        .unwrap();
+    assert_eq!(page.roots[0].state, Completeness::Complete);
+    assert_eq!(
+        (page.totals.physical_files, page.totals.physical_bytes),
+        (1, 9)
+    );
+    let mut paths: Vec<_> = page
+        .rows
+        .iter()
+        .map(|entry| entry.row.relative_path.as_deref().unwrap())
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(paths, ["", "Files", "Files/item.bin", "Reviews"]);
+    assert_eq!(
+        page.rows
+            .iter()
+            .filter(|row| row.row.status == Status::PrivateStorage)
+            .count(),
+        1
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn estate_inventory_fences_lost_traversal_and_disconnected_roots() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let store = ReviewStore::open(&base.join("reviews")).unwrap();
+    let archive_root = base.join("archive");
+    let walk_root = base.join("walk");
+    let clean_root = base.join("clean");
+    let disconnected = base.join("disconnected");
+    let subtree = walk_root.join("unreadable");
+    fs::create_dir_all(&subtree).unwrap();
+    for root in [&archive_root, &clean_root] {
+        fs::create_dir(root).unwrap();
+    }
+    for root in [&archive_root, &walk_root, &clean_root] {
+        fs::write(
+            root.join("eligible.png"),
+            "C1 records image coverage for C5",
+        )
+        .unwrap();
+    }
+    fs::write(
+        clean_root.join("worker-failure.txt"),
+        "The worker path is missing",
+    )
+    .unwrap();
+    let unreadable_file = clean_root.join("unreadable.txt");
+    fs::write(&unreadable_file, "Unreadable item").unwrap();
+    fs::set_permissions(&unreadable_file, fs::Permissions::from_mode(0o000)).unwrap();
+    let file_unreadable = File::open(&unreadable_file).is_err();
+    fs::write(
+        archive_root.join("interrupted.mbox"),
+        b"Subject: Unproven boundary\n\nBody",
+    )
+    .unwrap();
+    fs::set_permissions(&subtree, fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = fs::read_dir(&subtree).is_err();
+    let roots = [archive_root, walk_root, clean_root, disconnected];
+    let generation = Uuid::new_v4();
+    store.begin_estate_inventory(generation, &roots).unwrap();
+    let result = store.run_estate_inventory(generation, &roots, PathBuf::new(), None, &|| Ok(()));
+    result.unwrap();
+
+    let page = store
+        .estate_inventory_page(generation, None, EstateFilters::default(), false)
+        .unwrap();
+    fs::set_permissions(&subtree, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(page.roots[0].walk, Completeness::Complete);
+    assert_eq!(page.roots[0].reason, Some(Status::Interrupted));
+    assert_eq!(page.roots[2].state, Completeness::Complete);
+    assert_eq!(page.roots[3].reason, Some(Status::RootUnavailable));
+    assert_eq!(page.roots[3].walk, Completeness::Incomplete);
+    assert!(page
+        .rows
+        .iter()
+        .any(|entry| entry.row.status == Status::WorkerFailed
+            && entry.row.relative_path.as_deref() == Some("worker-failure.txt")));
+    if file_unreadable {
+        assert!(page
+            .rows
+            .iter()
+            .any(|entry| entry.row.status == Status::Unreadable
+                && entry.row.relative_path.as_deref() == Some("unreadable.txt")));
+    }
+    if unreadable {
+        assert_eq!(page.roots[1].reason, Some(Status::Unreadable));
+        assert_eq!(page.roots[1].walk, Completeness::Incomplete);
+    }
+
+    for entry in page
+        .rows
+        .iter()
+        .filter(|entry| entry.row.status == Status::NeedsOcr)
+    {
+        let row = &entry.row;
+        let result = store.estate_item_projection(
+            generation,
+            row.item_id,
+            row.source_revision.as_deref().unwrap(),
+            PathBuf::new(),
+            None,
+            &|| Ok(()),
+        );
+        if row.root_id == 1 || (row.root_id == 2 && unreadable) {
+            assert_eq!(
+                result.unwrap_err().downcast_ref::<ListingError>(),
+                Some(&ListingError::StaleGeneration)
+            );
+        } else {
+            assert_eq!(result.unwrap().status, Status::NeedsOcr);
+        }
+    }
 }

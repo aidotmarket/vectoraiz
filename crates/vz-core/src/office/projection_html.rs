@@ -9,6 +9,15 @@ pub(super) fn extract(input: &[u8], out: &mut Projection, estate: bool) -> Resul
         input.len()
     );
     let text = decode_html(input)?;
+    extract_text(&text, input, out, estate)
+}
+
+pub(super) fn extract_text(
+    text: &str,
+    input: &[u8],
+    out: &mut Projection,
+    estate: bool,
+) -> Result<()> {
     ensure!(
         !text
             .trim_start_matches('\u{feff}')
@@ -18,8 +27,13 @@ pub(super) fn extract(input: &[u8], out: &mut Projection, estate: bool) -> Resul
             && !input.starts_with(&[0xd0, 0xcf, 0x11, 0xe0]),
         "PROJECTION_HTML_CONTAINER_MISMATCH: container disguised as HTML"
     );
+    ensure!(
+        input.len() as u64 <= PART_BYTES,
+        "PROJECTION_PART_BYTES_EXCEEDED at html: {} / {PART_BYTES}",
+        input.len()
+    );
     ensure!(!text.contains('\0'), "PROJECTION_HTML_MALFORMED: NUL byte");
-    let html = Html::parse_document(&text);
+    let html = Html::parse_document(text);
     out.parts = 1;
     out.expanded_bytes = input.len() as u64;
     let mut states = BTreeMap::new();
@@ -92,25 +106,21 @@ pub(super) fn extract(input: &[u8], out: &mut Projection, estate: bool) -> Resul
                     block = index;
                 }
                 let style = element.attr("style");
-                if estate && !dropped && !hidden {
-                    let external_style = name == "style"
-                        || (name == "link"
-                            && element.attr("rel").is_some_and(|rel| {
-                                rel.split_whitespace()
-                                    .any(|r| r.eq_ignore_ascii_case("stylesheet"))
-                            }));
+                let stylesheet = name == "style"
+                    || (name == "link"
+                        && element.attr("rel").is_some_and(|rel| {
+                            rel.split_whitespace()
+                                .any(|r| r.eq_ignore_ascii_case("stylesheet"))
+                        }));
+                if estate {
+                    // A stylesheet can affect siblings outside its own container.
                     ensure!(
-                        !external_style && style.is_none_or(estate_inline_visibility),
+                        !stylesheet
+                            && (dropped || hidden || style.is_none_or(estate_inline_visibility)),
                         "ESTATE_HTML_VISIBILITY_UNPROVEN"
                     );
                 }
-                styled |= style.is_some()
-                    || name == "style"
-                    || (name == "link"
-                        && element.attr("rel").is_some_and(|v| {
-                            v.split_whitespace()
-                                .any(|r| r.eq_ignore_ascii_case("stylesheet"))
-                        }));
+                styled |= style.is_some() || stylesheet;
                 if !dropped {
                     // Form control state is never a supported content label.
                     let control =

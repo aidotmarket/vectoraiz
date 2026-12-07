@@ -127,6 +127,23 @@ pub(crate) fn extract_estate(
     Ok((projection, needs_ocr))
 }
 
+/// MIME decoding has already resolved the character encoding.
+pub(crate) fn extract_estate_html_text(text: &str) -> Result<Projection> {
+    let mut projection = Projection::new();
+    html::extract_text(text, text.as_bytes(), &mut projection, true)?;
+    require_text(&projection)?;
+    projection.nodes.retain(|node| !node.hidden);
+    Ok(projection)
+}
+
+fn require_text(projection: &Projection) -> Result<()> {
+    ensure!(
+        projection.nodes.iter().any(|n| !n.text.trim().is_empty()),
+        "no sale projection text available; exclude document"
+    );
+    Ok(())
+}
+
 fn extract_profile(
     kind: &str,
     input: &[u8],
@@ -259,10 +276,9 @@ fn extract_profile(
             _ => slides(&trees, &mut out)?,
         }
     }
-    ensure!(
-        out.nodes.iter().any(|n| !n.text.trim().is_empty()),
-        "no sale projection text available; exclude document"
-    );
+    if !(estate && kind == "pdf" && needs_ocr) {
+        require_text(&out)?;
+    }
     if estate
         && kind == "pdf"
         && out.nodes.iter().all(|node| {
