@@ -293,6 +293,19 @@ pub(crate) struct EstateLedger {
     pub identity_terms: Vec<String>,
 }
 
+impl EstateLedger {
+    pub(crate) fn index(&self) -> MemberIndex {
+        MemberIndex {
+            version: 1,
+            members: self
+                .members
+                .iter()
+                .map(|member| member.entry.clone())
+                .collect(),
+        }
+    }
+}
+
 pub(crate) fn hash(bytes: &[u8]) -> Result<Sha256> {
     estate_scan::hash(bytes)
         .try_into()
@@ -443,14 +456,20 @@ pub(crate) fn verify_zip(
     check: &dyn Fn() -> Result<()>,
     mut inspect: impl FnMut(&MemberLedger, Vec<Unit>, EstateSurface) -> Result<()>,
 ) -> Result<()> {
-    let index = MemberIndex {
-        version: 1,
-        members: ledger
-            .members
-            .iter()
-            .map(|member| member.entry.clone())
-            .collect(),
-    };
+    let table_count = ledger
+        .members
+        .iter()
+        .filter(|member| member.entry.kind == MemberKind::Table)
+        .count() as u64;
+    ensure!(
+        card.version == 1
+            && card.csv_transform_rule == estate_csv::RULE
+            && card.table_count == table_count
+            && card.document_count == ledger.members.len() as u64 - table_count
+            && card.derived_bytes == ledger.members.iter().map(|member| member.size).sum::<u64>(),
+        "Estate data card differs from the reviewed member ledger"
+    );
+    let index = ledger.index();
     let mut messages = BTreeSet::new();
     let mut expected = BTreeMap::new();
     for (i, member) in ledger.members.iter().enumerate() {

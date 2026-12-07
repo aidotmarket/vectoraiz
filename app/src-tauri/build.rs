@@ -29,6 +29,7 @@ const COMMANDS: &[&str] = &[
     "estate_stage_cancel",
     "estate_review_preview",
     "estate_review_accept",
+    "estate_review_load",
     "estate_review_invalidate",
     "estate_transfer",
     "app_status",

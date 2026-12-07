@@ -3419,6 +3419,7 @@ pub(crate) mod raw_estate {
 
     struct DeliveredLocation {
         name: String,
+        byte_offset: usize,
         prefixed_value: Option<String>,
     }
 
@@ -3441,11 +3442,28 @@ pub(crate) mod raw_estate {
             let mut locations = BTreeMap::new();
             let mut text = Vec::new();
             for unit in units {
-                let value = estate_scan::normalize(&unit.value);
+                let mut value = estate_scan::normalize(&unit.value);
+                let mut byte_offset = 0;
+                if row_kind == Kind::Message {
+                    if let Some((header, _)) = unit
+                        .location
+                        .strip_prefix("mail/header/")
+                        .and_then(|location| location.split_once('/'))
+                    {
+                        ensure!(
+                            matches!(header, "From" | "To" | "Cc" | "Bcc" | "Date" | "Subject"),
+                            "Unexpected projected mail header"
+                        );
+                        let label = format!("{header}: ");
+                        byte_offset = label.len();
+                        value.insert_str(0, &label);
+                    }
+                }
                 locations.insert(
                     unit.location,
                     DeliveredLocation {
                         name: raw::text_location(text.len()),
+                        byte_offset,
                         prefixed_value: None,
                     },
                 );
@@ -3499,6 +3517,7 @@ pub(crate) mod raw_estate {
                             unit.location,
                             DeliveredLocation {
                                 name: format!("csv/row/{}/cell/{}", rows.len() + 1, column + 1),
+                                byte_offset: 0,
                                 prefixed_value,
                             },
                         );
@@ -3523,6 +3542,41 @@ pub(crate) mod raw_estate {
             });
         }
         Ok(derived)
+    }
+
+    #[test]
+    fn estate_mail_labels_and_retentions_bind_the_released_location() {
+        let units = vec![
+            Unit {
+                location: "mail/header/From/1".into(),
+                value: "fixture@example.test".into(),
+            },
+            Unit {
+                location: "mail/body/1".into(),
+                value: "Résumé\r\n42".into(),
+            },
+        ];
+        let derived = derive(Kind::Message, SourceFormat::Eml, units)
+            .unwrap()
+            .remove(0);
+        assert_eq!(derived.text, ["From: fixture@example.test", "Résumé\n42"]);
+        let retained = Finding {
+            location: "mail/header/From/1".into(),
+            entity: estate_scan::Entity::Email,
+            start: 0,
+            end: 20,
+            value_sha256: estate_scan::hash(b"fixture@example.test"),
+        };
+        let allowed = mapped_retentions(&[retained], &derived.locations);
+        let exact = allowed.delivered.iter().next().unwrap();
+        assert_eq!(
+            (exact.location.as_str(), exact.start, exact.end),
+            ("text/1", 6, 26)
+        );
+        verify_findings(&[exact.clone()], &allowed.delivered).unwrap();
+        let mut moved = exact.clone();
+        moved.location = "text/2".into();
+        assert!(verify_findings(&[moved], &allowed.delivered).is_err());
     }
 
     fn coordinates(location: &str, format: SourceFormat) -> Result<(&str, u32, u32)> {
@@ -3578,6 +3632,8 @@ pub(crate) mod raw_estate {
             };
             let mut mapped = finding.clone();
             mapped.location.clone_from(&location.name);
+            mapped.start += location.byte_offset;
+            mapped.end += location.byte_offset;
             allowed.underlying.insert(mapped.clone());
             if let Some(value) = &location.prefixed_value {
                 if finding.entity == estate_scan::Entity::PersonalColumn {
@@ -3650,8 +3706,8 @@ pub(crate) mod raw_estate {
                     _ => {
                         if finding.start < finding.end {
                             spans.push((finding.start, finding.end));
+                            summary.redactions += 1;
                         }
-                        summary.redactions += 1;
                     }
                 }
             }
@@ -4079,34 +4135,54 @@ pub(crate) mod raw_estate {
             authority_statement: authority.authority_statement,
             authority_document_sha256: authority.authority_document_sha256,
         };
+        let index = ledger.index();
         let mut public = Vec::new();
-        for (location, value) in [
-            ("description", &card.description),
-            ("source_description", &card.source_description),
-            ("authority_statement", &card.authority_statement),
-        ] {
-            raw::check_text(value)?;
-            sanitize::check_identifier(value, &ledger.identity_terms)?;
-            public.push(Unit {
-                location: format!("card/{location}"),
-                value: value.clone(),
-            });
+        let card_json = serde_json::to_value(&card)?;
+        for (field, value) in card_json.as_object().context("Data card object")? {
+            // Presidio can classify the literal rule token as a person. The
+            // value is generated by C3 and verified against its exact constant.
+            if field == "csv_transform_rule" {
+                continue;
+            }
+            if let Some(value) = value.as_str() {
+                raw::check_text(value)?;
+                public.push(Unit {
+                    location: format!("card/{field}"),
+                    value: value.to_owned(),
+                });
+            }
         }
         ensure!(
             serde_json::to_vec(&card)?.len() <= 10 * 1024,
             "Data card exceeds the serialized byte limit"
         );
-        let card_job = estate_scan::EstateScanJob::new(
-            context.scanner_resource.clone(),
-            first.revision.clone(),
-            public,
-        )?;
-        let card_scan = vz_core::worker::run_estate_scan(&context.worker, card_job, &check)?;
-        verify_findings(&card_scan.findings, &BTreeSet::new())?;
-        let index = MemberIndex {
-            version: 1,
-            members: ledger.members.iter().map(|m| m.entry.clone()).collect(),
-        };
+        for (i, entry) in index.members.iter().enumerate() {
+            let object = serde_json::to_value(entry)?;
+            for (field, value) in object.as_object().context("Member index entry object")? {
+                if let Some(value) = value.as_str() {
+                    public.push(Unit {
+                        location: format!("index/{i}/{field}"),
+                        value: value.to_owned(),
+                    });
+                }
+            }
+        }
+        ensure_private_terms_absent(&public, &terms)?;
+        let mut public = public.into_iter();
+        loop {
+            let units: Vec<_> = public.by_ref().take(4096).collect();
+            if units.is_empty() {
+                break;
+            }
+            let job = estate_scan::EstateScanJob::new(
+                context.scanner_resource.clone(),
+                first.revision.clone(),
+                units,
+            )?;
+            let scan = vz_core::worker::run_estate_scan(&context.worker, job, &check)?;
+            verify_findings(&scan.findings, &BTreeSet::new())
+                .context("The data card or member index has an unresolved finding")?;
+        }
         let zip_path = output.join(ZIP_NAME);
         raw::write_zip(
             crate::review_store::private_file(&zip_path)?,
@@ -4198,7 +4274,7 @@ pub(crate) mod raw_estate {
             completed_transfer_fingerprint: None,
         };
         let current = pack
-            .freeze_estate(binding, review, &output, &ledger)
+            .freeze_estate(binding, review, &output, &ledger, &check)
             .context("Could not freeze the verified estate generation")?;
         let (review, _, _, _) = pack
             .estate_payload(&current, false)

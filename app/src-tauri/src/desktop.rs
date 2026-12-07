@@ -481,6 +481,7 @@ fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R>
         estate_stage_cancel,
         estate_review_preview,
         estate_review_accept,
+        estate_review_load,
         estate_review_invalidate,
         estate_transfer,
         app_status,
@@ -2432,7 +2433,7 @@ mod estate_tests {
         std::fs::write(source.join("empty.csv"), "").unwrap();
         std::fs::write(
             source.join("reviewed.csv"),
-            "label,count\r\n\"été, \"\"bleu\"\"\",0001\r\n\" @value\",\"\rtext\"\r\n",
+            "year,quantity\r\n\"42, \"\"7\"\"\",0001\r\n\" =2+2\",\"\r5\"\r\n",
         )
         .unwrap();
         std::fs::write(source.join("excluded.png"), b"requires image coverage").unwrap();
@@ -2461,6 +2462,7 @@ mod estate_tests {
                 estate_stage_cancel,
                 estate_review_preview,
                 estate_review_accept,
+                estate_review_load,
                 estate_review_invalidate,
                 estate_transfer,
             ])
@@ -2507,6 +2509,10 @@ mod estate_tests {
                     "current": {"pack_id": missing, "generation": missing, "review_hash": "0".repeat(64)},
                     "member": 0, "sample": false
                 }),
+            ),
+            (
+                "estate_review_load",
+                json!({"current": {"pack_id": missing, "generation": missing, "review_hash": "0".repeat(64)}}),
             ),
             (
                 "estate_review_accept",
@@ -2698,11 +2704,8 @@ mod estate_tests {
             .unwrap();
             assert_eq!(sample["sample_transform_count"], 2);
             assert!(sample["value"].as_str().unwrap().contains("0001"));
-            assert!(sample["value"].as_str().unwrap().contains("'\rtext"));
-            assert!(sample["value"]
-                .as_str()
-                .unwrap()
-                .contains(r#"été, ""bleu"""#));
+            assert!(sample["value"].as_str().unwrap().contains("'\r5"));
+            assert!(sample["value"].as_str().unwrap().contains(r#"42, ""7"""#));
             let gateway = base.join("gateway");
             let second_root = base.join("second-gateway");
             std::fs::create_dir(&gateway).unwrap();
@@ -2721,6 +2724,18 @@ mod estate_tests {
             )
             .unwrap();
             assert_eq!(accepted["accepted_review_hash"], current["review_hash"]);
+            let resumed = invoke(
+                &main,
+                "estate_review_load",
+                json!({"current":current}),
+                local,
+            )
+            .unwrap();
+            assert_eq!(
+                resumed["review"]["accepted_review_hash"],
+                current["review_hash"]
+            );
+            assert_eq!(resumed["member_index"], accepted_zip["member_index"]);
             let stored = invoke(&main, "estate_transfer", target(&gateway), local).unwrap();
             let pack_id = current["pack_id"].as_str().unwrap();
             let zip = gateway.join("vz").join(pack_id).join("estate.zip");
@@ -2792,6 +2807,40 @@ mod estate_tests {
                 .unwrap_err()["code"],
                 "STALE_GENERATION"
             );
+            if let Ok(endpoint) = std::env::var("VZ_ESTATE_BUCKET_TEST_ENDPOINT") {
+                assert!(endpoint.starts_with("http://127.0.0.1:"));
+                let mut args = stage(item("reviewed.csv"));
+                args["sampleChoice"] = json!({"mode":"none"});
+                let bucket_pack = invoke(&main, "estate_stage_review", args, local).unwrap();
+                let bucket_current = &bucket_pack["current"];
+                invoke(
+                    &main,
+                    "estate_review_accept",
+                    json!({"current":bucket_current}),
+                    local,
+                )
+                .unwrap();
+                let args = json!({
+                    "current":bucket_current,
+                    "target":{"kind":"bucket","endpoint":endpoint,"bucket":"estate-c3-fixture","region":"us-east-1"},
+                });
+                let receipt = invoke(&main, "estate_transfer", args.clone(), local).unwrap();
+                assert_eq!(
+                    receipt["key"].as_str().unwrap(),
+                    format!(
+                        "vz/{}/estate.zip",
+                        bucket_current["pack_id"].as_str().unwrap()
+                    )
+                );
+                assert_eq!(
+                    receipt["sha256"],
+                    bucket_pack["review"]["estate"]["zip"]["sha256"]
+                );
+                assert_eq!(
+                    invoke(&main, "estate_transfer", args, local).unwrap(),
+                    receipt
+                );
+            }
         }
         assert_eq!(
             invoke(
@@ -3114,6 +3163,20 @@ async fn estate_review_preview<R: tauri::Runtime>(
 }
 
 #[tauri::command]
+async fn estate_review_load<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    current: vz_pack::review_store::CurrentReview,
+) -> Result<
+    vz_pack::listing_commands::EstateReviewReference,
+    vz_pack::listing_commands::ListingFailure,
+> {
+    with_estate_review(app, move |policy, store| {
+        vz_pack::listing_commands::estate_load(policy, store, &current)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn estate_review_accept<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     current: vz_pack::review_store::CurrentReview,
@@ -3164,7 +3227,7 @@ async fn with_estate_review<R: tauri::Runtime, T: Send + 'static>(
             let store = estate_store(&app, false)?;
             run(policy, &store)
         };
-        use_review().map_err(estate_failure)
+        use_review().map_err(vz_pack::listing_commands::ListingFailure::from)
     })
     .await
     .map_err(|error| estate_failure(error.into()))?

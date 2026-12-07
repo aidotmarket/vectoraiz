@@ -57,6 +57,7 @@
     "allow-estate-stage-cancel",
     "allow-estate-review-preview",
     "allow-estate-review-accept",
+    "allow-estate-review-load",
     "allow-estate-review-invalidate",
     "allow-estate-transfer"
   ]

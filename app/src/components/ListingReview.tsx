@@ -256,7 +256,7 @@ export function EstateScanReview({ generation }: { generation: string }) {
         <td>{row.reason ?? estateEntities[row.entity ?? ""] ?? "Review required"}</td>
       </tr>)}</tbody>
     </table>}
-    {page?.state === "complete" && page.run && <EstatePackageReview key={page.run} generation={generation} />}
+    {page?.state === "complete" && page.run && <EstatePackageReview key={page.run} generation={generation} scanRun={page.run} />}
     {cursor !== null && <button onClick={() => setCursor(null)}>First findings</button>}
     {page?.next_cursor != null && <button onClick={() => setCursor(page.next_cursor)}>More findings</button>}
   </section>;
@@ -274,7 +274,7 @@ type EstateInventoryChoice = {
   mime_part: number[];
 };
 type EstateChoices = { rows: EstateInventoryChoice[]; next_cursor: number | null };
-type EstateCard = Record<string, unknown> & { document_count: number; table_count: number; scan_outcome: string };
+type EstateCard = Record<string, unknown> & { document_count: number; table_count: number; scan_outcome: string; findings: number };
 type EstateReviewResult = {
   current: Current;
   review: Review & { estate: { card: EstateCard; zip: { size: number; sha256: string }; sample: { mode: "none" | "standalone"; name?: string; sha256?: string } } };
@@ -285,7 +285,9 @@ type EstateFilters = { root: string; folder: string; format: string; from: strin
 
 const blankEstateFilters: EstateFilters = { root: "", folder: "", format: "", from: "", until: "", findingIds: "" };
 
-function EstatePackageReview({generation}: {generation: string}) {
+const savedEstateReview = "vectoraiz.estate-review";
+
+function EstatePackageReview({generation, scanRun}: {generation: string; scanRun: string}) {
   const [filters, setFilters] = useState(blankEstateFilters);
   const [query, setQuery] = useState(blankEstateFilters);
   const [choices, setChoices] = useState<EstateChoices>();
@@ -302,7 +304,7 @@ function EstatePackageReview({generation}: {generation: string}) {
   const [member, setMember] = useState<EstateMember>();
   const [memberNumber, setMemberNumber] = useState(0);
   const [confirmed, setConfirmed] = useState(false);
-  const [working, setWorking] = useState<"stage" | "accept" | "transfer" | "preview" | "edit">();
+  const [working, setWorking] = useState<"stage" | "accept" | "transfer" | "preview" | "edit" | "load">();
   const [route, setRoute] = useState<"package" | "gateway" | "bucket">("package");
   const [destination, setDestination] = useState("");
   const [bucket, setBucket] = useState("");
@@ -325,6 +327,31 @@ function EstatePackageReview({generation}: {generation: string}) {
     return () => { active = false; };
   }, [generation, cursor, query]);
 
+  useEffect(() => {
+    let active = true;
+    const saved = localStorage.getItem(savedEstateReview);
+    if (!saved) return;
+    let reference: {generation: string; scanRun: string; current: Current};
+    try {
+      reference = JSON.parse(saved);
+    } catch {
+      localStorage.removeItem(savedEstateReview);
+      return;
+    }
+    if (reference?.generation !== generation || reference?.scanRun !== scanRun) return;
+    setWorking("load");
+    void invoke<EstateReviewResult>("estate_review_load", {current: reference.current})
+      .then(review => { if (active) setResult(review); })
+      .catch(cause => {
+        if (!active) return;
+        if (typeof cause === "object" && cause && "code" in cause && cause.code === "STALE_GENERATION") {
+          localStorage.removeItem(savedEstateReview);
+        }
+        setError(failure(cause));
+      }).finally(() => { if (active) setWorking(undefined); });
+    return () => { active = false; };
+  }, [generation, scanRun]);
+
   async function stage() {
     setWorking("stage"); setError(""); setReceipt("");
     try {
@@ -334,6 +361,7 @@ function EstatePackageReview({generation}: {generation: string}) {
         sampleChoice: sample ? {mode: "standalone", item_id: Number(sample), table: table ? Number(table) : null} : {mode: "none"},
       });
       setResult(staged); setMember(undefined); setMemberNumber(0); setConfirmed(false);
+      localStorage.setItem(savedEstateReview, JSON.stringify({generation, scanRun, current: staged.current}));
     } catch (cause) {
       setError(failure(cause));
     } finally { setWorking(undefined); }
@@ -344,9 +372,11 @@ function EstatePackageReview({generation}: {generation: string}) {
     setWorking("edit"); setError("");
     try {
       await invoke("estate_review_invalidate", {current: result.current});
+      localStorage.removeItem(savedEstateReview);
       setResult(undefined); setMember(undefined); setConfirmed(false); setReceipt("");
     } catch (cause) {
       if (typeof cause === "object" && cause && "code" in cause && cause.code === "STALE_GENERATION") {
+        localStorage.removeItem(savedEstateReview);
         setResult(undefined); setMember(undefined); setConfirmed(false); setReceipt("");
       } else {
         setError(failure(cause));
@@ -456,7 +486,7 @@ function EstatePackageReview({generation}: {generation: string}) {
       }}>Cancel preparation</button>}
     </>}
     {result && card && <>
-      <p>{card.document_count} documents and {card.table_count} tables. {card.scan_outcome === "no_findings" ? "No findings in scanned content." : "Scan findings were reviewed."}</p>
+      <p>{card.document_count} documents and {card.table_count} tables. {card.findings === 0 ? "No findings in scanned content." : "Scan findings were reviewed."}</p>
       <p>ZIP SHA-256 <code>{result.review.estate.zip.sha256}</code></p>
       <details open><summary>Exact data card</summary><pre style={{whiteSpace: "pre-wrap"}}>{JSON.stringify(card, null, 2)}</pre></details>
       <details><summary>Exact member index</summary><pre style={{whiteSpace: "pre-wrap"}}>{JSON.stringify(result.member_index, null, 2)}</pre></details>

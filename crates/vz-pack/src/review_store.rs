@@ -792,6 +792,7 @@ impl NativePackReview<'_> {
             review,
             payload,
             Some(private),
+            &|| Ok(()),
         )
     }
     /// Only a sanitizer rebuild may call freeze with this captured binding.
@@ -890,7 +891,13 @@ impl PackReview<'_> {
         review: ListingReview,
         payload: &Path,
     ) -> Result<CurrentReview> {
-        self.freeze_inner(GenerationBinding::Vector(binding), review, payload, None)
+        self.freeze_inner(
+            GenerationBinding::Vector(binding),
+            review,
+            payload,
+            None,
+            &|| Ok(()),
+        )
     }
 
     fn freeze_inner(
@@ -899,8 +906,13 @@ impl PackReview<'_> {
         mut review: ListingReview,
         payload: &Path,
         private: Option<serde_json::Value>,
+        progress: &dyn Fn() -> Result<()>,
     ) -> Result<CurrentReview> {
-        self.lease.check(self.policy)?;
+        let check = || {
+            progress()?;
+            self.check_policy()
+        };
+        check()?;
         if let GenerationBinding::Vector(vector) = &binding {
             ensure!(review.estate.is_none(), ListingError::ReviewRequired);
             for protected in [&vector.source, &vector.index] {
@@ -916,7 +928,6 @@ impl PackReview<'_> {
                 ListingError::ReviewRequired
             );
         }
-        let check = || self.check_policy();
         ensure!(
             review.pack_id == self.pack_id && review.pack_id.get_version_num() == 4,
             "new reviews require the pack's UUID v4"
@@ -933,7 +944,7 @@ impl PackReview<'_> {
         let result = (|| {
             let staged = partial.join("payload");
             private_directory(&staged)?;
-            let files = tree(payload)?;
+            let files = tree_checked(payload, progress)?;
             ensure!(!files.is_empty(), "empty reviewed payload");
             for (name, expected) in &files {
                 self.lease.check(self.policy)?;
@@ -945,6 +956,7 @@ impl PackReview<'_> {
                 let mut copied = 0;
                 let mut buffer = [0; 65536];
                 loop {
+                    progress()?;
                     ensure!(!cancel.is_cancelled(), ListingError::StaleGeneration);
                     let count = input.read(&mut buffer)?;
                     if count == 0 {
@@ -956,12 +968,13 @@ impl PackReview<'_> {
                 ensure!(copied == expected.size, "payload changed while staging");
                 output.sync_all()?;
                 ensure!(
-                    hash_file(&target)? == *expected,
+                    hash_file_checked(&target, progress)? == *expected,
                     "payload changed while staging"
                 );
             }
             ensure!(
-                tree(payload)? == files && tree(&staged)? == files,
+                tree_checked(payload, progress)? == files
+                    && tree_checked(&staged, progress)? == files,
                 "payload changed while staging"
             );
             review.staged_artifacts = files
@@ -990,7 +1003,6 @@ impl PackReview<'_> {
                 generation,
                 review_hash,
             };
-            binding.check(self.store, &check)?;
             let record = Generation {
                 current: current.clone(),
                 binding,
@@ -1008,6 +1020,7 @@ impl PackReview<'_> {
                     sync_directory(entry.path())?;
                 }
             }
+            check()?;
             fs::rename(&partial, self.path.join(generation.to_string()))?;
             sync_directory(&self.path)?;
             // Append a monotonically ordered head instead of overwriting a
@@ -1350,10 +1363,6 @@ fn check_regular(path: &Path) -> Result<fs::Metadata> {
     Ok(metadata)
 }
 
-fn hash_file(path: &Path) -> Result<FileHash> {
-    hash_file_checked(path, &|| Ok(()))
-}
-
 fn hash_file_checked(path: &Path, check: &dyn Fn() -> Result<()>) -> Result<FileHash> {
     check()?;
     let metadata = check_regular(path)?;
@@ -1457,6 +1466,7 @@ fn index_tree(
     })
 }
 
+#[cfg(test)]
 fn tree(root: &Path) -> Result<BTreeMap<String, FileHash>> {
     tree_checked(root, &|| Ok(()))
 }
@@ -5038,6 +5048,7 @@ impl PackReview<'_> {
         review: ListingReview,
         payload: &Path,
         ledger: &crate::estate_pack::EstateLedger,
+        progress: &dyn Fn() -> Result<()>,
     ) -> Result<CurrentReview> {
         crate::listing_commands::require_estate(self.policy)?;
         self.freeze_inner(
@@ -5045,6 +5056,7 @@ impl PackReview<'_> {
             review,
             payload,
             Some(serde_json::to_value(ledger)?),
+            progress,
         )
     }
 
@@ -5099,7 +5111,7 @@ impl PackReview<'_> {
             ListingError::StaleGeneration
         );
         let scope = binding.destination_scope.clone();
-        let review = if accepted {
+        let review = if accepted || path.join("accepted.json").try_exists()? {
             self.accepted_review(generation)?
         } else {
             generation.review

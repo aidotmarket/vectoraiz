@@ -160,6 +160,20 @@ pub fn estate_stage_review(
     })
 }
 
+pub fn estate_load(
+    policy: &ListingPolicy,
+    store: &ReviewStore,
+    current: &CurrentReview,
+) -> anyhow::Result<EstateReviewReference> {
+    let guard = store.lock_estate(policy, current)?;
+    let (review, _, ledger, _) = guard.estate_payload(current, false)?;
+    Ok(EstateReviewReference {
+        current: current.clone(),
+        review,
+        member_index: ledger.index(),
+    })
+}
+
 pub fn estate_accept(
     policy: &ListingPolicy,
     store: &ReviewStore,
