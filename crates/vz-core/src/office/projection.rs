@@ -33,6 +33,8 @@ pub struct Projection {
     /// Local diagnostic: indexed data-bar rules and membership probes.
     #[serde(skip)]
     pub validation_operations: usize,
+    #[serde(skip)]
+    pub(crate) estate_column_headers: BTreeSet<String>,
 }
 impl Projection {
     fn new() -> Self {
@@ -276,7 +278,7 @@ fn extract_profile(
                     }
                 }
             }
-            "xlsx" => sheets(&trees, &mut out)?,
+            "xlsx" => sheets(&trees, &mut out, estate)?,
             _ => slides(&trees, &mut out)?,
         }
     }
@@ -795,7 +797,7 @@ fn descendants<'a>(n: &'a Node, ns: &str, local: &str, out: &mut Vec<&'a Node>) 
         descendants(c, ns, local, out);
     }
 }
-fn sheets(trees: &BTreeMap<String, Node>, out: &mut Projection) -> Result<()> {
+fn sheets(trees: &BTreeMap<String, Node>, out: &mut Projection, estate: bool) -> Result<()> {
     let workbook = trees.get("xl/workbook.xml").context("missing workbook")?;
     let mut sheet_nodes = Vec::new();
     descendants(workbook, S, "sheet", &mut sheet_nodes);
@@ -955,6 +957,7 @@ fn sheets(trees: &BTreeMap<String, Node>, out: &mut Projection) -> Result<()> {
             .filter(|n| n.ns == S && n.local == "row")
             .collect();
         let mut hidden_rows = BTreeSet::new();
+        let first_cell = out.nodes.len();
         for row in rows {
             let row_hidden = hidden
                 || row
@@ -997,6 +1000,8 @@ fn sheets(trees: &BTreeMap<String, Node>, out: &mut Projection) -> Result<()> {
                 out.add(&loc, "cached cell value", text, cell_hidden)?;
             }
         }
+        let last_cell = out.nodes.len();
+        let mut estate_headers = BTreeMap::new();
         let mut table_refs = Vec::new();
         descendants(root, S, "tablePart", &mut table_refs);
         for table_ref in table_refs {
@@ -1019,27 +1024,61 @@ fn sheets(trees: &BTreeMap<String, Node>, out: &mut Projection) -> Result<()> {
                     .into(),
                 hidden,
             )?;
-            let start = table
-                .attr("ref")
-                .context("table reference")?
-                .split(':')
-                .next()
-                .context("table start")?;
+            let range = table.attr("ref").context("table reference")?;
+            let (start, end) = range.split_once(':').unwrap_or((range, range));
             let (first_col, first_row) = cell_ref(start)?;
             let mut headers = Vec::new();
             descendants(table, S, "tableColumn", &mut headers);
+            let prove_headers = estate && !hidden;
+            if prove_headers {
+                let (last_col, last_row) =
+                    cell_ref(end).context("PROJECTION_TABLE_HEADER_UNPROVEN")?;
+                ensure!(
+                    table.ns == S
+                        && table.local == "table"
+                        && table.attr("headerRowCount").unwrap_or("1").parse::<u32>() == Ok(1)
+                        && last_row >= first_row
+                        && last_col >= first_col
+                        && headers.len() == (last_col - first_col + 1) as usize,
+                    "PROJECTION_TABLE_HEADER_UNPROVEN at {target}"
+                );
+            }
             for (index, header) in headers.iter().enumerate() {
                 let col = first_col + index as i64;
-                let hidden = hidden
-                    || hidden_rows.contains(&first_row)
-                    || hidden_cols.iter().any(|(lo, hi)| col >= *lo && col <= *hi);
+                let col_hidden = hidden_cols.iter().any(|(lo, hi)| col >= *lo && col <= *hi);
+                let hidden = hidden || hidden_rows.contains(&first_row) || col_hidden;
+                let name = header.attr("name").context("table header name")?;
+                if prove_headers && !col_hidden {
+                    let location = format!("{target}/cell/{}{first_row}", column_name(col));
+                    ensure!(
+                        !hidden
+                            && !name.trim().is_empty()
+                            && estate_headers.insert(location, name).is_none(),
+                        "PROJECTION_TABLE_HEADER_UNPROVEN at {target}"
+                    );
+                }
                 out.add(
                     &format!("{part}/tableColumn[{}]/@name", index + 1),
                     "table header",
-                    header.attr("name").context("table header name")?.into(),
+                    name.into(),
                     hidden,
                 )?;
             }
+        }
+        if !estate_headers.is_empty() {
+            for node in &out.nodes[first_cell..last_cell] {
+                if let Some(name) = estate_headers.remove(&node.location) {
+                    ensure!(
+                        !node.hidden && node.text == name,
+                        "PROJECTION_TABLE_HEADER_UNPROVEN at {target}"
+                    );
+                    out.estate_column_headers.insert(node.location.clone());
+                }
+            }
+            ensure!(
+                estate_headers.is_empty(),
+                "PROJECTION_TABLE_HEADER_UNPROVEN at {target}"
+            );
         }
         let mut drawings = Vec::new();
         descendants(root, S, "drawing", &mut drawings);

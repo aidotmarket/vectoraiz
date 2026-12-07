@@ -9,6 +9,7 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fs::{self, File, Metadata},
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
@@ -145,13 +146,15 @@ pub struct Unit {
 pub struct Extraction {
     pub status: Status,
     pub units: Vec<Unit>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub column_headers: BTreeSet<String>,
 }
 
 impl Extraction {
     pub(crate) fn with_status(status: Status) -> Self {
         Self {
             status,
-            units: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -311,6 +314,7 @@ pub(crate) fn document_projection(format: &str, input: &[u8], pdfium: Option<&Pa
             } else {
                 Status::Extracted
             },
+            column_headers: projection.estate_column_headers,
             units: projection
                 .nodes
                 .into_iter()
