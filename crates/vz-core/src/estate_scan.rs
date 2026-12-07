@@ -14,6 +14,7 @@ use unicode_normalization::UnicodeNormalization;
 pub const MAX_UNITS: usize = 100_000;
 pub const MAX_UNIT_BYTES: usize = 256 * 1024;
 const NORMALIZATION_VERSION: &str = "nfc-lf-v1";
+const COLUMN_RULES_VERSION: &str = "table-columns-v2";
 const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -47,9 +48,11 @@ pub struct EstateScanJob {
     pub revision: ScanRevision,
     pub runtime: PathBuf,
     pub units: Vec<Unit>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    column_headers: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    table_columns: BTreeMap<String, u32>,
 }
+
+type TableColumns<'a> = BTreeMap<(&'a str, &'a str, u32), u32>;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -165,7 +168,11 @@ pub fn revision(
         projection_version: crate::estate_inventory::VERSION,
         analyzer_version: format!("presidio-2.2.366/{}", hash(LOCK)),
         model_version,
-        rules_version: format!("{NORMALIZATION_VERSION}/{}/{}", hash(SCANNER), hash(RULES)),
+        rules_version: format!(
+            "{NORMALIZATION_VERSION}/{COLUMN_RULES_VERSION}/{}/{}",
+            hash(SCANNER),
+            hash(RULES)
+        ),
         locale,
     })
 }
@@ -194,7 +201,7 @@ impl EstateScanJob {
             revision,
             runtime,
             units: projection.units,
-            column_headers: projection.column_headers,
+            table_columns: projection.table_columns,
         };
         job.validate()?;
         Ok(job)
@@ -219,12 +226,39 @@ impl EstateScanJob {
             ensure!(size <= MAX_INPUT_BYTES, "Scan input exceeds limit");
         }
         ensure!(
-            self.column_headers.iter().all(|location| {
-                locations.contains(location) && cell_location(location).is_some()
-            }),
+            self.table_columns
+                .keys()
+                .all(|location| locations.contains(location)),
             "Invalid scan column header location"
         );
+        self.table_ranges()?;
         Ok(())
+    }
+
+    fn table_ranges(&self) -> Result<TableColumns<'_>> {
+        let mut ranges = BTreeMap::new();
+        for (location, &last_row) in &self.table_columns {
+            let (sheet, first_row, column) =
+                cell_location(location).context("Invalid scan column header location")?;
+            ensure!(
+                sheet != "csv"
+                    && (1..=last_row).contains(&first_row)
+                    && last_row <= 1_048_576
+                    && ranges
+                        .insert((sheet, column, first_row), last_row)
+                        .is_none(),
+                "Invalid scan table range"
+            );
+        }
+        for ((&(sheet, column, _), &end), (&(next_sheet, next_column, start), _)) in
+            ranges.iter().zip(ranges.iter().skip(1))
+        {
+            ensure!(
+                (sheet, column) != (next_sheet, next_column) || end < start,
+                "Overlapping scan table ranges"
+            );
+        }
+        Ok(ranges)
     }
 
     pub(crate) fn checked_result(
@@ -243,7 +277,8 @@ impl EstateScanJob {
             "Incomplete scanner output"
         );
         let mut findings = BTreeSet::new();
-        let mut tables = BTreeMap::<(&str, &str), Vec<(bool, usize, bool, bool)>>::new();
+        let ranges = self.table_ranges()?;
+        let mut tables = BTreeMap::<_, Vec<_>>::new();
         for (index, (unit, result)) in self.units.iter().zip(results).enumerate() {
             ensure!(
                 result.unit_sha256 == hash(unit.value.as_bytes()),
@@ -276,16 +311,21 @@ impl EstateScanJob {
                 }
             }
             if let Some((sheet, row, column)) = cell_location(&unit.location) {
-                tables.entry((sheet, column)).or_default().push((
-                    row == 1 || self.column_headers.contains(&unit.location),
+                let first_row = ranges
+                    .range(..=(sheet, column, row))
+                    .next_back()
+                    .filter(|&(&(s, c, _), &end)| (s, c) == (sheet, column) && row <= end)
+                    .map(|(&(_, _, start), _)| start);
+                tables.entry((sheet, column, first_row)).or_default().push((
+                    row == first_row.unwrap_or(1),
                     index,
                     matched,
                     result.label,
                 ));
             }
         }
-        // Explicit XLSX table headers can occur anywhere in the worksheet.
-        // Row 1 remains the convention for CSV and unstructured sheet cells.
+        // XLSX table columns have their own scope. Row 1 remains the header
+        // convention for CSV and cells outside verified table ranges.
         for cells in tables.values() {
             let header = cells
                 .iter()
@@ -497,7 +537,7 @@ mod tests {
         use std::io::Cursor;
         use zip::{write::SimpleFileOptions, ZipWriter};
         let table = format!(
-            r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="FixtureTable" displayName="FixtureTable" ref="A5:B7" headerRowCount="{header_row_count}"><tableColumns count="2"><tableColumn id="1" name="Email"/><tableColumn id="2" name="Phone"/></tableColumns></table>"#
+            r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="FixtureTable" displayName="FixtureTable" ref="A5:B8" headerRowCount="{header_row_count}"><tableColumns count="2"><tableColumn id="1" name="Email"/><tableColumn id="2" name="Code"/></tableColumns></table>"#
         );
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
         for (path, xml) in [
@@ -522,16 +562,26 @@ mod tests {
                 r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData>
                 <row r="1" hidden="1"><c r="A1" t="str"><v>hidden@example.com</v></c></row>
                 <row r="4" hidden="1"><c r="A4" t="str"><v>caption</v></c></row>
-                <row r="5"><c r="A5" t="str"><v>Email</v></c><c r="B5" t="str"><v>Phone</v></c></row>
+                <row r="5"><c r="A5" t="str"><v>Email</v></c><c r="B5" t="str"><v>Code</v></c></row>
                 <row r="6"><c r="A6" t="str"><v>x</v></c><c r="B6" t="str"><v>+44 121 234 5678</v></c></row>
                 <row r="7"><c r="A7" t="str"><v>y</v></c><c r="B7" t="str"><v>+31 6 12345678</v></c></row>
-            </sheetData><tableParts count="1"><tablePart r:id="table"/></tableParts></worksheet>"#,
+                <row r="8"><c r="B8" t="str"><v>z</v></c></row>
+                <row r="10"><c r="B10" t="str"><v>Zone</v></c></row>
+                <row r="11"><c r="B11" t="str"><v>a</v></c></row>
+                <row r="12"><c r="B12" t="str"><v>b</v></c></row>
+                <row r="13"><c r="B13" t="str"><v>c</v></c></row>
+                <row r="14"><c r="B14" t="str"><v>d</v></c></row>
+            </sheetData><tableParts count="2"><tablePart r:id="table"/><tablePart r:id="other"/></tableParts></worksheet>"#,
             ),
             (
                 "xl/worksheets/_rels/sheet1.xml.rels",
-                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="table" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="table" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/><Relationship Id="other" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table2.xml"/></Relationships>"#,
             ),
             ("xl/tables/table1.xml", table.as_str()),
+            (
+                "xl/tables/table2.xml",
+                r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="2" name="OtherTable" displayName="OtherTable" ref="B10:B14"><tableColumns count="1"><tableColumn id="1" name="Zone"/></tableColumns></table>"#,
+            ),
         ] {
             zip.start_file(path, SimpleFileOptions::default()).unwrap();
             zip.write_all(xml.as_bytes()).unwrap();
@@ -540,12 +590,12 @@ mod tests {
     }
 
     #[test]
-    fn estate_scan_flags_shifted_xlsx_header_and_refuses_unproven_header() {
+    fn estate_scan_flags_shifted_xlsx_header_and_keeps_table_majorities_separate() {
         use crate::estate_inventory::{document_projection, Status};
         let workbook = shifted_table_workbook(1);
         let projection = document_projection("xlsx", &workbook, None);
         assert_eq!(projection.status, Status::Extracted);
-        assert_eq!(projection.column_headers.len(), 2);
+        assert_eq!(projection.table_columns.len(), 3);
         let revision = fixture_job(Vec::new()).revision;
         let job = EstateScanJob::from_projection(PathBuf::new(), revision, projection).unwrap();
         let email = job
@@ -553,7 +603,16 @@ mod tests {
             .iter()
             .position(|unit| unit.value == "Email")
             .unwrap();
-        let result = job.checked_result(output(&job, &[email], &[]), 0).unwrap();
+        let phones = job
+            .units
+            .iter()
+            .enumerate()
+            .filter_map(|(index, unit)| unit.value.starts_with('+').then_some(index))
+            .collect::<Vec<_>>();
+        assert_eq!(phones.len(), 2);
+        let result = job
+            .checked_result(output(&job, &[email], &phones), 0)
+            .unwrap();
         assert_eq!(
             result
                 .findings
@@ -565,6 +624,10 @@ mod tests {
                 "xl/worksheets/sheet1.xml/cell/A5",
                 "xl/worksheets/sheet1.xml/cell/A6",
                 "xl/worksheets/sheet1.xml/cell/A7",
+                "xl/worksheets/sheet1.xml/cell/B5",
+                "xl/worksheets/sheet1.xml/cell/B6",
+                "xl/worksheets/sheet1.xml/cell/B7",
+                "xl/worksheets/sheet1.xml/cell/B8",
             ]
         );
         let unproven = document_projection("xlsx", &shifted_table_workbook(0), None);

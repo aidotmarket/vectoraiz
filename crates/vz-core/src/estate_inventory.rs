@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     fs::{self, File, Metadata},
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
@@ -146,8 +146,9 @@ pub struct Unit {
 pub struct Extraction {
     pub status: Status,
     pub units: Vec<Unit>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub column_headers: BTreeSet<String>,
+    /// Verified XLSX header cell locations and the inclusive end row of each column.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub table_columns: BTreeMap<String, u32>,
 }
 
 impl Extraction {
@@ -314,7 +315,7 @@ pub(crate) fn document_projection(format: &str, input: &[u8], pdfium: Option<&Pa
             } else {
                 Status::Extracted
             },
-            column_headers: projection.estate_column_headers,
+            table_columns: projection.estate_table_columns,
             units: projection
                 .nodes
                 .into_iter()

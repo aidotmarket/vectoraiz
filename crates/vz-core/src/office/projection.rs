@@ -34,7 +34,7 @@ pub struct Projection {
     #[serde(skip)]
     pub validation_operations: usize,
     #[serde(skip)]
-    pub(crate) estate_column_headers: BTreeSet<String>,
+    pub(crate) estate_table_columns: BTreeMap<String, u32>,
 }
 impl Projection {
     fn new() -> Self {
@@ -1030,7 +1030,7 @@ fn sheets(trees: &BTreeMap<String, Node>, out: &mut Projection, estate: bool) ->
             let mut headers = Vec::new();
             descendants(table, S, "tableColumn", &mut headers);
             let prove_headers = estate && !hidden;
-            if prove_headers {
+            let table_end = if prove_headers {
                 let (last_col, last_row) =
                     cell_ref(end).context("PROJECTION_TABLE_HEADER_UNPROVEN")?;
                 ensure!(
@@ -1042,18 +1042,21 @@ fn sheets(trees: &BTreeMap<String, Node>, out: &mut Projection, estate: bool) ->
                         && headers.len() == (last_col - first_col + 1) as usize,
                     "PROJECTION_TABLE_HEADER_UNPROVEN at {target}"
                 );
-            }
+                Some(last_row as u32)
+            } else {
+                None
+            };
             for (index, header) in headers.iter().enumerate() {
                 let col = first_col + index as i64;
                 let col_hidden = hidden_cols.iter().any(|(lo, hi)| col >= *lo && col <= *hi);
                 let hidden = hidden || hidden_rows.contains(&first_row) || col_hidden;
                 let name = header.attr("name").context("table header name")?;
-                if prove_headers && !col_hidden {
+                if let Some(last_row) = table_end.filter(|_| !col_hidden) {
                     let location = format!("{target}/cell/{}{first_row}", column_name(col));
                     ensure!(
                         !hidden
                             && !name.trim().is_empty()
-                            && estate_headers.insert(location, name).is_none(),
+                            && estate_headers.insert(location, (name, last_row)).is_none(),
                         "PROJECTION_TABLE_HEADER_UNPROVEN at {target}"
                     );
                 }
@@ -1067,12 +1070,13 @@ fn sheets(trees: &BTreeMap<String, Node>, out: &mut Projection, estate: bool) ->
         }
         if !estate_headers.is_empty() {
             for node in &out.nodes[first_cell..last_cell] {
-                if let Some(name) = estate_headers.remove(&node.location) {
+                if let Some((name, last_row)) = estate_headers.remove(&node.location) {
                     ensure!(
                         !node.hidden && node.text == name,
                         "PROJECTION_TABLE_HEADER_UNPROVEN at {target}"
                     );
-                    out.estate_column_headers.insert(node.location.clone());
+                    out.estate_table_columns
+                        .insert(node.location.clone(), last_row);
                 }
             }
             ensure!(

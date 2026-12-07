@@ -1352,9 +1352,7 @@ pub fn needs_estate_csv_prefix(value: &str) -> bool {
             .starts_with(['=', '+', '-', '@'])
 }
 
-/// Scan the exact decoded release units. The C3 adapter supplies table records
-/// for every decoded CSV cell, including the header. Each variant is a bounded
-/// supervised request and retains its own span coordinate space.
+/// Bind decoded release findings to their review context.
 pub struct EstateReadbackContext<'a> {
     pub generation: uuid::Uuid,
     pub scan_run: uuid::Uuid,
@@ -1362,17 +1360,27 @@ pub struct EstateReadbackContext<'a> {
     pub revision: &'a vz_core::estate_scan::ScanRevision,
 }
 
+/// Scan the exact decoded release projection, including its verified XLSX
+/// table ranges. For CSV, supply the transform record for every decoded cell.
 pub fn scan_estate_readback(
     worker: &std::path::Path,
     runtime: &std::path::Path,
     context: EstateReadbackContext<'_>,
-    units: Vec<vz_core::estate_inventory::Unit>,
+    projection: vz_core::estate_inventory::Extraction,
     csv: Option<&BTreeMap<String, EstateCsvTransform>>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<EstateReadbackScans> {
-    use vz_core::{estate_inventory::Unit, estate_scan::EstateScanJob};
-    let scan = |units: Vec<Unit>| {
-        let unit_hashes = units
+    use vz_core::{
+        estate_inventory::{Extraction, Status, Unit},
+        estate_scan::EstateScanJob,
+    };
+    ensure!(
+        projection.status == Status::Extracted,
+        "Release projection is incomplete"
+    );
+    let scan = |projection: Extraction| {
+        let unit_hashes = projection
+            .units
             .iter()
             .map(|unit| {
                 (
@@ -1381,7 +1389,11 @@ pub fn scan_estate_readback(
                 )
             })
             .collect();
-        let request = EstateScanJob::new(runtime.to_owned(), context.revision.clone(), units)?;
+        let request = EstateScanJob::from_projection(
+            runtime.to_owned(),
+            context.revision.clone(),
+            projection,
+        )?;
         let result = vz_core::worker::run_estate_scan(worker, request, check)?;
         Ok::<_, anyhow::Error>(EstateReadbackScan {
             unit_hashes,
@@ -1391,10 +1403,11 @@ pub fn scan_estate_readback(
     let underlying = csv
         .map(|records| {
             ensure!(
-                records.len() == units.len(),
+                records.len() == projection.units.len(),
                 "CSV transformation records are incomplete"
             );
-            units
+            projection
+                .units
                 .iter()
                 .map(|unit| {
                     let record = records
@@ -1410,12 +1423,21 @@ pub fn scan_estate_readback(
                 .collect::<Result<Vec<_>>>()
         })
         .transpose()?;
+    let underlying = underlying
+        .map(|units| {
+            scan(Extraction {
+                status: projection.status,
+                units,
+                table_columns: projection.table_columns.clone(),
+            })
+        })
+        .transpose()?;
     Ok(EstateReadbackScans {
         generation: context.generation,
         scan_run: context.scan_run,
         target: context.target.clone(),
-        underlying: underlying.map(scan).transpose()?,
-        delivered: scan(units)?,
+        underlying,
+        delivered: scan(projection)?,
     })
 }
 
@@ -1433,8 +1455,9 @@ struct EstateReadbackScan {
 }
 
 impl EstateReadbackScans {
-    pub fn underlying(&self) -> Option<&vz_core::estate_scan::EstateScanResult> {
-        self.underlying.as_ref().map(|scan| &scan.result)
+    /// Without a CSV transformation, both views use the same verified scan.
+    pub fn underlying(&self) -> &vz_core::estate_scan::EstateScanResult {
+        &self.underlying.as_ref().unwrap_or(&self.delivered).result
     }
 
     pub fn delivered(&self) -> &vz_core::estate_scan::EstateScanResult {
@@ -1484,6 +1507,74 @@ impl EstateReadbackScans {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires a hash-locked packed scanner and built parser worker"]
+    fn estate_scan_readback_flags_shifted_xlsx_header_in_both_views() {
+        use std::path::PathBuf;
+        use vz_core::{
+            estate_inventory::{Extraction, Status, Unit},
+            estate_scan::{self, Entity},
+        };
+
+        let runtime = PathBuf::from(std::env::var_os("VZ_ESTATE_RUNTIME").unwrap());
+        let worker = PathBuf::from(std::env::var_os("VZ_ESTATE_WORKER").unwrap());
+        let revision =
+            estate_scan::revision(&runtime, 1, "fixture".into(), estate_scan::Locale::Gb).unwrap();
+        let target = EstateReleaseTarget {
+            surface: EstateSurface::DerivedPackage,
+            output_id: uuid::Uuid::new_v4(),
+            destination_scope: None,
+        };
+        let generation = uuid::Uuid::new_v4();
+        let scan_run = uuid::Uuid::new_v4();
+        let context = || EstateReadbackContext {
+            generation,
+            scan_run,
+            target: &target,
+            revision: &revision,
+        };
+        let location = |cell| format!("xl/worksheets/sheet1.xml/cell/{cell}");
+        let projection = Extraction {
+            status: Status::Extracted,
+            units: [
+                ("A1", "Title"),
+                ("A5", "Email"),
+                ("A6", "x"),
+                ("A7", "y"),
+                ("A8", "Note"),
+            ]
+            .into_iter()
+            .map(|(cell, value)| Unit {
+                location: location(cell),
+                value: value.into(),
+            })
+            .collect(),
+            table_columns: BTreeMap::from([(location("A5"), 7)]),
+        };
+        let scans =
+            scan_estate_readback(&worker, &runtime, context(), projection, None, &|| Ok(()))
+                .unwrap();
+        for result in [scans.underlying(), scans.delivered()] {
+            let cells: Vec<_> = result
+                .findings
+                .iter()
+                .filter(|finding| finding.entity == Entity::PersonalColumn)
+                .map(|finding| finding.location.clone())
+                .collect();
+            assert_eq!(cells, [location("A5"), location("A6"), location("A7")]);
+        }
+        let incomplete = Extraction {
+            status: Status::VisibilityUnproven,
+            ..Default::default()
+        };
+        assert!(
+            scan_estate_readback(&worker, &runtime, context(), incomplete, None, &|| Ok(()))
+                .is_err()
+        );
+    }
+
     #[test]
     fn required_format_columns_cannot_be_renamed_or_shadowed() {
         for column in [
