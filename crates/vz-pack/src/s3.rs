@@ -458,34 +458,46 @@ fn transfer_estate(
                 state != EstateTransferState::Complete,
                 "Previously verified bucket object is unavailable"
             );
-            if !s3.estate_prefix()?.is_empty() {
-                guard.estate_reject_collision(&intent)?;
+            let listed = s3.estate_prefix()?;
+            if listed.is_empty() {
+                let hash = String::from(expected.sha256.clone());
+                crate::review_transfer::estate_readback(artifact, expected, &|| {
+                    guard.check_policy()
+                })?;
+                guard.check_accepted(current)?;
+                let response = s3.request_bound(
+                    Method::PUT,
+                    Some(ZIP_NAME),
+                    &hash,
+                    Some((Box::new(std::fs::File::open(artifact)?), expected.size)),
+                    BTreeMap::from([
+                        ("x-amz-meta-sha256", hash.clone()),
+                        (OWNER_HEADER, transfer_id.clone()),
+                    ]),
+                )?;
+                if response.status() == StatusCode::PRECONDITION_FAILED
+                    && state == EstateTransferState::Fresh
+                {
+                    guard.estate_reject_collision(&intent)?;
+                }
+                // An earlier pending PUT can become visible between HEAD and PUT.
+                ensure!(
+                    response.status().is_success()
+                        || response.status() == StatusCode::PRECONDITION_FAILED,
+                    "Bucket conditional create failed: HTTP {}",
+                    response.status()
+                );
+            } else {
+                if state == EstateTransferState::Fresh {
+                    guard.estate_reject_collision(&intent)?;
+                }
+                // A pending PUT can become visible between HEAD and LIST. LIST
+                // omits the transfer ID, so verify ownership with a new HEAD.
+                ensure!(
+                    listed.iter().any(|entry| entry.key == key),
+                    "Estate bucket prefix contains objects but the expected ZIP is unavailable"
+                );
             }
-            let hash = String::from(expected.sha256.clone());
-            crate::review_transfer::estate_readback(artifact, expected, &|| guard.check_policy())?;
-            guard.check_accepted(current)?;
-            let response = s3.request_bound(
-                Method::PUT,
-                Some(ZIP_NAME),
-                &hash,
-                Some((Box::new(std::fs::File::open(artifact)?), expected.size)),
-                BTreeMap::from([
-                    ("x-amz-meta-sha256", hash.clone()),
-                    (OWNER_HEADER, transfer_id.clone()),
-                ]),
-            )?;
-            if response.status() == StatusCode::PRECONDITION_FAILED
-                && state == EstateTransferState::Fresh
-            {
-                guard.estate_reject_collision(&intent)?;
-            }
-            // An earlier pending PUT can become visible between HEAD and PUT.
-            ensure!(
-                response.status().is_success()
-                    || response.status() == StatusCode::PRECONDITION_FAILED,
-                "Bucket conditional create failed: HTTP {}",
-                response.status()
-            );
             s3.request(Method::HEAD, ZIP_NAME, &[])?
         };
         ensure!(
@@ -599,16 +611,26 @@ mod tests {
         time::Duration,
     };
 
+    #[derive(Clone, Copy)]
+    enum BucketWrite {
+        Immediate,
+        External,
+        PendingPut,
+        ForeignZipAfterPendingPut,
+    }
+    use BucketWrite::{External, ForeignZipAfterPendingPut, Immediate, PendingPut};
+
     fn serve_bucket(
         listener: TcpListener,
         stop: mpsc::Receiver<()>,
         prefix: &str,
         bytes: &[u8],
-        external_write: bool,
+        write: BucketWrite,
     ) -> Vec<String> {
         let mut requests = Vec::new();
         let mut owner = None;
         let mut occupied = false;
+        let mut pending_put = None;
         let hash = vz_core::pipeline::sha256(bytes);
         while stop.try_recv() == Err(mpsc::TryRecvError::Empty) {
             let (mut stream, _) = match listener.accept() {
@@ -619,6 +641,7 @@ mod tests {
                 }
                 Err(error) => panic!("Fixture listener: {error}"),
             };
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
@@ -654,7 +677,7 @@ mod tests {
                         String::new()
                     };
                     list_body = format!("<ListBucketResult><Prefix>{prefix}</Prefix><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>");
-                    occupied |= external_write;
+                    occupied |= matches!(write, External);
                     "200 OK"
                 }
                 "PUT" if occupied => "412 Precondition Failed",
@@ -665,6 +688,11 @@ mod tests {
                     reader.read_exact(&mut uploaded).unwrap();
                     assert_eq!(uploaded, bytes);
                     owner = headers.remove("x-amz-meta-vz-transfer-id");
+                    if matches!(write, PendingPut | ForeignZipAfterPendingPut) {
+                        // Keep the connection open without replying so the client times out.
+                        pending_put = Some(stream);
+                        continue;
+                    }
                     occupied = true;
                     "200 OK"
                 }
@@ -696,13 +724,20 @@ mod tests {
             )
             .unwrap();
             stream.write_all(body).unwrap();
+            if operation == "HEAD" && !occupied && pending_put.take().is_some() {
+                // The retry just received a miss. Its next LIST will see the ZIP.
+                occupied = true;
+                if matches!(write, ForeignZipAfterPendingPut) {
+                    owner = Some("foreign".into());
+                }
+            }
         }
         requests
     }
 
     fn with_bucket(
         lease_offset: u16,
-        external_write: bool,
+        write: BucketWrite,
         run: impl FnOnce(&ReviewStore, &ListingPolicy, &CurrentReview, &Path, &S3<'_>),
     ) -> Vec<String> {
         let port = std::env::var("KD_BRIDGE_PORT_BASE")
@@ -744,8 +779,8 @@ mod tests {
             let bytes = &bytes;
             thread::scope(|scope| {
                 let (stop, running) = mpsc::channel();
-                let server = scope
-                    .spawn(move || serve_bucket(listener, running, &prefix, bytes, external_write));
+                let server =
+                    scope.spawn(move || serve_bucket(listener, running, &prefix, bytes, write));
                 run(store, policy, current, directory, &s3);
                 drop(stop);
                 requests = server.join().unwrap();
@@ -770,7 +805,7 @@ mod tests {
 
     #[test]
     fn estate_bucket_second_listing_collision_is_durable() {
-        let requests = with_bucket(0, true, |store, policy, current, directory, s3| {
+        let requests = with_bucket(0, External, |store, policy, current, directory, s3| {
             for _ in 0..2 {
                 let error = attempt(store, policy, current, directory, s3).unwrap_err();
                 assert!(error.is::<EstateDestinationCollision>(), "{error:#}");
@@ -791,7 +826,7 @@ mod tests {
 
     #[test]
     fn estate_bucket_pending_intent_cannot_claim_an_unowned_zip() {
-        let requests = with_bucket(2, true, |store, policy, current, directory, s3| {
+        let requests = with_bucket(2, External, |store, policy, current, directory, s3| {
             let guard = store.lock(policy, current.pack_id).unwrap();
             let destination = format!(
                 "bucket:{}/{}/{}/{ZIP_NAME}",
@@ -815,7 +850,7 @@ mod tests {
 
     #[test]
     fn estate_bucket_recovers_lost_receipt_for_its_own_put() {
-        let requests = with_bucket(1, false, |store, policy, current, directory, s3| {
+        let requests = with_bucket(1, Immediate, |store, policy, current, directory, s3| {
             let receipt = attempt(store, policy, current, directory, s3).unwrap();
             for entry in fs::read_dir(directory).unwrap() {
                 let entry = entry.unwrap();
@@ -834,5 +869,67 @@ mod tests {
             requests,
             ["LIST", "LIST", "PUT", "HEAD", "GET", "LIST", "HEAD", "GET", "LIST"]
         );
+    }
+
+    fn assert_put_times_out(
+        store: &ReviewStore,
+        policy: &ListingPolicy,
+        current: &CurrentReview,
+        directory: &Path,
+        s3: &S3<'_>,
+    ) {
+        let short_timeout = S3 {
+            client: Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(1))
+                .build()
+                .unwrap(),
+            ..s3.clone()
+        };
+        let error = attempt(store, policy, current, directory, &short_timeout).unwrap_err();
+        assert!(
+            error.chain().any(|cause| cause
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout)),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn estate_bucket_recovers_put_that_becomes_visible_after_retry_head() {
+        let requests = with_bucket(3, PendingPut, |store, policy, current, directory, s3| {
+            assert_put_times_out(store, policy, current, directory, s3);
+            let receipt = attempt(store, policy, current, directory, s3).unwrap();
+            assert_eq!(receipt["key"], format!("{}/{ZIP_NAME}", s3.prefix));
+            assert_eq!(
+                attempt(store, policy, current, directory, s3).unwrap(),
+                receipt
+            );
+        });
+        assert_eq!(
+            requests,
+            ["LIST", "LIST", "PUT", "HEAD", "LIST", "HEAD", "GET", "LIST", "HEAD", "GET", "LIST"]
+        );
+    }
+
+    #[test]
+    fn estate_bucket_rejects_foreign_zip_that_becomes_visible_after_retry_head() {
+        let requests = with_bucket(
+            4,
+            ForeignZipAfterPendingPut,
+            |store, policy, current, directory, s3| {
+                assert_put_times_out(store, policy, current, directory, s3);
+                for _ in 0..2 {
+                    let error = attempt(store, policy, current, directory, s3).unwrap_err();
+                    assert!(error.is::<EstateDestinationCollision>(), "{error:#}");
+                }
+                assert!(!fs::read_dir(directory).unwrap().any(|entry| {
+                    let name = entry.unwrap().file_name();
+                    let name = name.to_string_lossy();
+                    name.starts_with("estate-receipt-") || name.starts_with("completed-")
+                }));
+            },
+        );
+        assert_eq!(requests, ["LIST", "LIST", "PUT", "HEAD", "LIST", "HEAD"]);
     }
 }
