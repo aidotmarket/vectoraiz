@@ -3405,7 +3405,9 @@ pub(crate) mod raw_estate {
         estate_csv,
         estate_pack::{self as raw, *},
         review_store::{digest, EstateBinding, EstateCandidate},
-        sanitize::{self, EstateDisposition, EstateSurface},
+        sanitize::{
+            self, EstateDisposition, EstateReadbackContext, EstateReleaseTarget, EstateSurface,
+        },
     };
     use anyhow::bail;
     use std::{
@@ -3413,8 +3415,8 @@ pub(crate) mod raw_estate {
         fs,
     };
     use vz_core::{
-        estate_inventory::{Kind, Status, Unit},
-        estate_scan::{self, Finding, ScanRevision},
+        estate_inventory::{Extraction, Kind, Status, Unit},
+        estate_scan::{self, Finding},
     };
 
     struct DeliveredLocation {
@@ -3428,11 +3430,17 @@ pub(crate) mod raw_estate {
         text: Vec<String>,
         rows: Vec<Vec<String>>,
         locations: BTreeMap<String, DeliveredLocation>,
+        table_columns: BTreeMap<String, u32>,
     }
 
     /// Convert only C1 projected cells. Compact omitted columns/rows without
     /// reading their cached values or manufacturing extra hidden-cell data.
-    fn derive(row_kind: Kind, format: SourceFormat, units: Vec<Unit>) -> Result<Vec<Derived>> {
+    fn derive(
+        row_kind: Kind,
+        format: SourceFormat,
+        units: Vec<Unit>,
+        source_table_columns: &BTreeMap<String, u32>,
+    ) -> Result<Vec<Derived>> {
         if !matches!(format, SourceFormat::Csv | SourceFormat::Xlsx) {
             let kind = if row_kind == Kind::Message {
                 MemberKind::Message
@@ -3474,6 +3482,7 @@ pub(crate) mod raw_estate {
                 text,
                 rows: Vec::new(),
                 locations,
+                table_columns: BTreeMap::new(),
             }]);
         }
         let mut sheets = Vec::<(String, BTreeMap<u32, BTreeMap<u32, Unit>>)>::new();
@@ -3502,9 +3511,11 @@ pub(crate) mod raw_estate {
         let mut derived = Vec::new();
         for (_, grid) in sheets {
             let columns: BTreeSet<_> = grid.values().flat_map(|row| row.keys().copied()).collect();
+            let source_rows: Vec<_> = grid.keys().copied().collect();
             let mut cells = 0usize;
             let mut rows = Vec::new();
             let mut locations = BTreeMap::new();
+            let mut table_columns = BTreeMap::new();
             for (_, mut row) in grid {
                 // Keep ragged CSV rows and alignment for sparse worksheet values.
                 let last = *row.last_key_value().context("Empty projected row")?.0;
@@ -3513,10 +3524,15 @@ pub(crate) mod raw_estate {
                     let value = if let Some(unit) = row.remove(coordinate) {
                         let prefixed_value = estate_csv::needs_estate_csv_prefix(&unit.value)
                             .then(|| format!("'{}", estate_scan::normalize(&unit.value)));
+                        let name = format!("csv/row/{}/cell/{}", rows.len() + 1, column + 1);
+                        if let Some(last_row) = source_table_columns.get(&unit.location) {
+                            let released_end = source_rows.partition_point(|row| row <= last_row);
+                            table_columns.insert(name.clone(), u32::try_from(released_end)?);
+                        }
                         locations.insert(
                             unit.location,
                             DeliveredLocation {
-                                name: format!("csv/row/{}/cell/{}", rows.len() + 1, column + 1),
+                                name,
                                 byte_offset: 0,
                                 prefixed_value,
                             },
@@ -3539,9 +3555,37 @@ pub(crate) mod raw_estate {
                 text: Vec::new(),
                 rows,
                 locations,
+                table_columns,
             });
         }
         Ok(derived)
+    }
+
+    #[test]
+    fn estate_xlsx_table_ranges_follow_compacted_csv_rows() {
+        let location = |cell| format!("xl/worksheets/sheet1.xml/cell/{cell}");
+        let units = [("A1", "Notes"), ("C5", "Email"), ("C7", "x"), ("C10", "y")]
+            .into_iter()
+            .map(|(cell, value)| Unit {
+                location: location(cell),
+                value: value.into(),
+            })
+            .collect();
+        let tables = derive(
+            Kind::PhysicalFile,
+            SourceFormat::Xlsx,
+            units,
+            &BTreeMap::from([(location("C5"), 8)]),
+        )
+        .unwrap();
+        assert_eq!(
+            tables[0].table_columns,
+            BTreeMap::from([("csv/row/2/cell/2".into(), 3)])
+        );
+        assert_eq!(
+            tables[0].locations[&location("C10")].name,
+            "csv/row/4/cell/2"
+        );
     }
 
     #[test]
@@ -3556,7 +3600,7 @@ pub(crate) mod raw_estate {
                 value: "Résumé\r\n42".into(),
             },
         ];
-        let derived = derive(Kind::Message, SourceFormat::Eml, units)
+        let derived = derive(Kind::Message, SourceFormat::Eml, units, &BTreeMap::new())
             .unwrap()
             .remove(0);
         assert_eq!(derived.text, ["From: fixture@example.test", "Résumé\n42"]);
@@ -3656,8 +3700,7 @@ pub(crate) mod raw_estate {
         generation: uuid::Uuid,
         candidate: &EstateCandidate,
         units: Vec<Unit>,
-        scope: Option<&str>,
-        sample: bool,
+        target: &EstateReleaseTarget,
         summary: &mut Summary,
     ) -> Result<(Vec<Unit>, Vec<Finding>)> {
         let mut findings: BTreeMap<_, Vec<_>> = BTreeMap::new();
@@ -3667,11 +3710,28 @@ pub(crate) mod raw_estate {
                 .or_default()
                 .push(finding);
         }
-        let decisions: BTreeMap<_, _> = candidate
+        let sample = target.surface == EstateSurface::Sample;
+        let mut decisions = BTreeMap::new();
+        for decision in candidate
             .decisions
             .iter()
-            .map(|d| (&d.finding, d))
-            .collect();
+            .filter(|decision| &decision.target == target)
+        {
+            ensure!(
+                decisions.insert(&decision.finding, decision).is_none(),
+                "Multiple release decisions for a finding"
+            );
+        }
+        if !sample {
+            ensure!(
+                candidate.decisions.iter().all(|decision| {
+                    decision.target.surface != EstateSurface::DerivedPackage
+                        || !matches!(decision.disposition, EstateDisposition::Retain { .. })
+                        || decisions.contains_key(&decision.finding)
+                }),
+                "A recorded retention requires its reviewed package destination scope"
+            );
+        }
         let mut retained = Vec::new();
         let mut output = Vec::new();
         for mut unit in units {
@@ -3696,7 +3756,8 @@ pub(crate) mod raw_estate {
                     .extend(FindingCategory::from_entity(finding.entity));
                 match decisions.get(finding).map(|d| &d.disposition) {
                     Some(EstateDisposition::Omit) => bail!(
-                        "A selected source has a recorded omission. Remove it from the selection."
+                        "Selected inventory item {} has a recorded omission. Remove it from the selection.",
+                    candidate.row.item_id
                     ),
                     Some(EstateDisposition::Retain { .. }) if !sample => {
                         let decision = decisions[finding];
@@ -3740,9 +3801,9 @@ pub(crate) mod raw_estate {
                     generation,
                     candidate.scan.run,
                     &candidate.scan.revision,
+                    target,
                     &unit,
                     Some(&value),
-                    scope,
                 )?;
                 let mut retained_span = decision.finding.clone();
                 let before = merged
@@ -3765,22 +3826,17 @@ pub(crate) mod raw_estate {
                 );
                 retained.push(retained_span);
             }
-            for d in candidate.decisions.iter().filter(|d| {
-                !sample
-                    && d.finding.location == unit.location
+            for d in decisions.values().filter(|d| {
+                d.finding.location == unit.location
                     && matches!(d.disposition, EstateDisposition::Redact)
             }) {
-                ensure!(
-                    d.surface == EstateSurface::DerivedPackage,
-                    "Recorded redaction is for another surface"
-                );
                 d.check(
                     generation,
                     candidate.scan.run,
                     &candidate.scan.revision,
+                    target,
                     &unit,
                     Some(&value),
-                    scope,
                 )?;
             }
             unit.value = value;
@@ -3817,6 +3873,8 @@ pub(crate) mod raw_estate {
                 sha256: raw::hash(&bytes)?,
                 transforms,
                 text_lengths,
+                column_headers: BTreeSet::new(),
+                table_columns: derived.table_columns,
             },
             bytes,
             count,
@@ -3847,8 +3905,7 @@ pub(crate) mod raw_estate {
 
     fn readback(
         context: &EstateBuildContext,
-        generation: uuid::Uuid,
-        revision: &ScanRevision,
+        scan_context: EstateReadbackContext<'_>,
         member: &MemberLedger,
         units: Vec<Unit>,
         allowed: &Retentions,
@@ -3858,16 +3915,19 @@ pub(crate) mod raw_estate {
         let scans = sanitize::scan_estate_readback(
             &context.worker,
             &context.scanner_resource,
-            generation,
-            revision,
-            units,
+            scan_context,
+            Extraction {
+                status: Status::Extracted,
+                units,
+                table_columns: member.table_columns.clone(),
+            },
             csv,
             check,
         )?;
-        if let Some(underlying) = scans.underlying {
+        if let Some(underlying) = scans.underlying() {
             verify_findings(&underlying.findings, &allowed.underlying)?;
         }
-        verify_findings(&scans.delivered.findings, &allowed.delivered)
+        verify_findings(&scans.delivered().findings, &allowed.delivered)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3913,15 +3973,36 @@ pub(crate) mod raw_estate {
             check()?;
             pack.check_policy()
         };
-        let (candidates, exclusions) = store
-            .estate_candidates(
-                generation,
-                &selection.item_ids,
-                &context.scanner_resource,
-                &check,
-            )
-            .context("A selected inventory item or its completed scan could not be verified")?;
+        let candidates = store.estate_candidates(
+            generation,
+            &selection.item_ids,
+            &context.scanner_resource,
+            &check,
+        )?;
         let first = &candidates[0].scan;
+        let mut output_ids = candidates
+            .iter()
+            .flat_map(|candidate| &candidate.decisions)
+            .filter(|decision| {
+                decision.target.surface == EstateSurface::DerivedPackage
+                    && decision.target.destination_scope == selection.destination_scope
+            })
+            .map(|decision| decision.target.output_id)
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            output_ids.len() <= 1,
+            "The selected items have decisions for multiple reviewed package outputs"
+        );
+        let target = EstateReleaseTarget {
+            surface: EstateSurface::DerivedPackage,
+            output_id: output_ids.pop_first().unwrap_or(pack_id),
+            destination_scope: selection.destination_scope.clone(),
+        };
+        let sample_target = EstateReleaseTarget {
+            surface: EstateSurface::Sample,
+            output_id: target.output_id,
+            destination_scope: None,
+        };
         ensure!(
             selection.identity_terms.len() <= 128
                 && selection
@@ -3977,20 +4058,22 @@ pub(crate) mod raw_estate {
                     &check,
                 )
             };
-            let projection = project()?;
+            let item_id = candidate.row.item_id;
+            let projection = project().with_context(|| EstateItemReviewError(item_id))?;
             ensure!(
                 projection.status == Status::Extracted && !projection.units.is_empty(),
-                "Selected item has no complete projection"
+                EstateItemReviewError(item_id)
             );
             let (units, retained) = redact(
                 generation,
                 candidate,
                 projection.units,
-                selection.destination_scope.as_deref(),
-                false,
+                &target,
                 &mut summary,
-            )?;
-            let delivered = derive(candidate.row.kind, format, units)?;
+            )
+            .with_context(|| EstateItemReviewError(item_id))?;
+            let delivered = derive(candidate.row.kind, format, units, &projection.table_columns)
+                .with_context(|| EstateItemReviewError(item_id))?;
             for member in delivered {
                 let member_retentions = mapped_retentions(&retained, &member.locations);
                 let content_date = candidate
@@ -4009,7 +4092,8 @@ pub(crate) mod raw_estate {
                     content_date,
                     parent_message: None,
                 };
-                let (record, bytes, count) = build_member(generation, candidate, member, entry)?;
+                let (record, bytes, count) = build_member(generation, candidate, member, entry)
+                    .with_context(|| EstateItemReviewError(item_id))?;
                 derived_bytes += record.size;
                 ensure!(
                     derived_bytes <= MAX_DERIVED_BYTES && ledger.members.len() < MAX_ITEMS,
@@ -4032,11 +4116,11 @@ pub(crate) mod raw_estate {
                         generation,
                         candidate,
                         projection.units,
-                        None,
-                        true,
+                        &sample_target,
                         &mut Summary::default(),
                     )?;
-                    let mut derived = derive(candidate.row.kind, format, units)?;
+                    let mut derived =
+                        derive(candidate.row.kind, format, units, &projection.table_columns)?;
                     let chosen = match table {
                         Some(table)
                             if table > 0
@@ -4119,7 +4203,7 @@ pub(crate) mod raw_estate {
             date_from: edits.date_from,
             date_until: edits.date_until,
             formats,
-            scan_outcome: if summary.findings + exclusions == 0 {
+            scan_outcome: if summary.findings == 0 {
                 ScanOutcome::NoFindings
             } else {
                 ScanOutcome::FindingsReviewed
@@ -4127,7 +4211,8 @@ pub(crate) mod raw_estate {
             finding_categories: summary.categories,
             findings: summary.findings,
             redactions: summary.redactions,
-            exclusions,
+            // Every selected item must pass review before the package is staged.
+            exclusions: 0,
             retentions: summary.retentions,
             csv_transform_rule: estate_csv::RULE.into(),
             csv_transform_count: transform_count,
@@ -4184,15 +4269,16 @@ pub(crate) mod raw_estate {
                 .context("The data card or member index has an unresolved finding")?;
         }
         let zip_path = output.join(ZIP_NAME);
-        raw::write_zip(
-            crate::review_store::private_file(&zip_path)?,
+        let mut snapshot = raw::write_zip(
+            tempfile::tempfile_in(work.path())?,
             work.path(),
             &card,
             &index,
             &check,
         )?;
+        let zip = raw::stage_zip(&mut snapshot, &zip_path, &check)?;
         raw::verify_zip(
-            &zip_path,
+            &snapshot,
             &card,
             &ledger,
             generation,
@@ -4202,8 +4288,12 @@ pub(crate) mod raw_estate {
                 ensure_private_terms_absent(&units, &terms)?;
                 readback(
                     &context,
-                    generation,
-                    revision,
+                    EstateReadbackContext {
+                        generation,
+                        scan_run: first.run,
+                        target: &target,
+                        revision,
+                    },
                     member,
                     units,
                     &allowed[&member.entry.name],
@@ -4226,15 +4316,20 @@ pub(crate) mod raw_estate {
                     ensure_private_terms_absent(&units, &terms)?;
                     readback(
                         &context,
-                        generation,
-                        &by_id[&member.item_id].scan.revision,
+                        EstateReadbackContext {
+                            generation,
+                            scan_run: first.run,
+                            target: &sample_target,
+                            revision: &by_id[&member.item_id].scan.revision,
+                        },
                         member,
                         units,
                         &Retentions::default(),
                         &check,
                     )
                 },
-            )?;
+            )
+            .with_context(|| EstateItemReviewError(sample.item_id))?;
         }
         let profile = EstateProfile {
             inventory_generation: generation,
@@ -4243,7 +4338,7 @@ pub(crate) mod raw_estate {
             authority_revision: authority.revision,
             selection_sha256,
             local_manifest_sha256: digest(&ledger)?,
-            zip: raw::artifact(&zip_path, ZIP_NAME, &check)?.into(),
+            zip: zip.into(),
             card,
             sample,
         };

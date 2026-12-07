@@ -988,6 +988,8 @@ impl PackReview<'_> {
             if let GenerationBinding::Vector(vector) = &binding {
                 (review.source_revision, review.index_revision) = vector.revisions()?;
                 review.embedding_recipe_sha256 = vector.recipe_sha256.clone();
+            } else if let Some(profile) = &review.estate {
+                profile.check_artifacts(&review.staged_artifacts)?;
             }
             let sanitizer = private
                 .as_ref()
@@ -4188,11 +4190,13 @@ fn estate_scan_decisions_round_trip_independent_targets_and_authored_fields() {
     store
         .record_estate_scan_decision(&omission, &sample_target, &unit, None, None, &runtime)
         .unwrap();
+    let column_headers = BTreeSet::new();
     let binding = |target| EstateReadbackContext {
         generation,
         scan_run: run,
         revision: &revision,
         target,
+        column_headers: &column_headers,
     };
     let saved = store
         .estate_scan_decision(
@@ -4261,6 +4265,7 @@ fn estate_scan_decisions_round_trip_independent_targets_and_authored_fields() {
         scan_run: authored_run,
         revision: &authored_revision,
         target: &authored_target,
+        column_headers: &column_headers,
     };
     let evidence = EstateReadbackScans::fixture(
         binding(),
@@ -4931,28 +4936,31 @@ impl ReviewStore {
         ids: &BTreeSet<i64>,
         runtime: &Path,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<(Vec<EstateCandidate>, u64)> {
+    ) -> Result<Vec<EstateCandidate>> {
         let db = self.open_estate_database(generation)?;
         self.refresh_estate_roots(&db)?;
         Self::check_estate_scope_complete(&db)?;
         let mut candidates = Vec::with_capacity(ids.len());
         for &id in ids {
             check()?;
-            self.check_estate_scan_source(&db, id)?;
-            let candidate = Self::load_estate_candidate(&db, id, runtime)?;
+            let candidate = (|| {
+                self.check_estate_scan_source(&db, id)?;
+                Self::load_estate_candidate(&db, generation, id, runtime)
+            })()
+            .with_context(|| crate::estate_pack::EstateItemReviewError(id))?;
             candidates.push(candidate);
         }
-        let exclusions = db.query_row(
-            "SELECT COUNT(DISTINCT item_id) FROM estate_scan_report_v1 WHERE reason IS NOT NULL",
-            [],
-            |row| row.get(0),
-        )?;
-        Ok((candidates, exclusions))
+        Ok(candidates)
     }
 
-    fn load_estate_candidate(db: &Connection, id: i64, runtime: &Path) -> Result<EstateCandidate> {
+    fn load_estate_candidate(
+        db: &Connection,
+        generation: Uuid,
+        id: i64,
+        runtime: &Path,
+    ) -> Result<EstateCandidate> {
         let tx = db.unchecked_transaction()?;
-        let (run, revision) = Self::current_estate_scan(&tx, id, runtime)?;
+        let (run, revision) = Self::current_estate_scan(&tx, generation, id, runtime)?;
         let (root, physical) =
             Self::estate_physical_source(&tx, id)?.ok_or(ListingError::StaleGeneration)?;
         let row: Row = tx.query_row(
@@ -4985,7 +4993,7 @@ impl ReviewStore {
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         let decisions = tx
             .prepare(
-                "SELECT decision FROM estate_scan_decisions_v1 WHERE item_id=?1 ORDER BY finding",
+                "SELECT decision FROM estate_scan_decisions_v2 WHERE item_id=?1 ORDER BY finding,target,source_sha256,output_sha256",
             )?
             .query_map([id], |r| {
                 serde_json::from_str::<crate::sanitize::EstateReviewDecision>(
@@ -5027,7 +5035,12 @@ impl ReviewStore {
             check()?;
             let id = expected.revision.item_id;
             self.check_estate_scan_source(&db, id)?;
-            let candidate = Self::load_estate_candidate(&db, id, &binding.scanner_resource)?;
+            let candidate = Self::load_estate_candidate(
+                &db,
+                binding.inventory_generation,
+                id,
+                &binding.scanner_resource,
+            )?;
             ensure!(
                 candidate.scan.run == binding.scan_run && candidate.binding == *expected,
                 ListingError::StaleGeneration
@@ -5082,7 +5095,6 @@ impl PackReview<'_> {
             .context("Missing estate profile")?;
         let path = self.generation_path(current);
         let ledger: crate::estate_pack::EstateLedger = read_json(&path.join("private.json"))?;
-        let mut expected = vec![profile.zip.staged()];
         match (&profile.sample, &ledger.sample) {
             (crate::estate_pack::SampleCommitment::None, None) => {}
             (
@@ -5095,19 +5107,14 @@ impl PackReview<'_> {
                         && *sha256 == sample.sha256,
                     ListingError::StaleGeneration
                 );
-                expected.push(StagedArtifact {
-                    artifact: sample.entry.name.clone(),
-                    size: *size,
-                    sha256: sha256.clone(),
-                });
             }
             _ => return Err(ListingError::StaleGeneration.into()),
         }
+        profile
+            .check_artifacts(&generation.review.staged_artifacts)
+            .context(ListingError::StaleGeneration)?;
         ensure!(
-            digest(&ledger)? == profile.local_manifest_sha256
-                && ledger.pack_id == current.pack_id
-                && generation.review.staged_artifacts == expected
-                && profile.zip.name == crate::estate_pack::ZIP_NAME,
+            digest(&ledger)? == profile.local_manifest_sha256 && ledger.pack_id == current.pack_id,
             ListingError::StaleGeneration
         );
         let scope = binding.destination_scope.clone();
@@ -5131,10 +5138,21 @@ impl ReviewStore {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EstateTransferState {
+    Fresh,
+    Pending,
+    Complete,
+}
+
 impl PackReview<'_> {
     pub(crate) fn invalidate_estate(&self, current: &CurrentReview) -> Result<()> {
         self.estate_payload(current, false)?;
         self.invalidate(current, "seller requested estate rebuild")
+    }
+
+    pub(crate) fn estate_staging_root(&self) -> &Path {
+        &self.store.root
     }
 
     pub(crate) fn estate_destination_root(
@@ -5169,7 +5187,8 @@ impl PackReview<'_> {
         &self,
         current: &CurrentReview,
         destination: &str,
-    ) -> Result<(TransferIntent, bool)> {
+        before_create: impl FnOnce() -> Result<()>,
+    ) -> Result<(TransferIntent, EstateTransferState)> {
         self.check_accepted(current)?;
         let path = self.generation_path(current);
         let mut found = None;
@@ -5191,10 +5210,21 @@ impl PackReview<'_> {
             );
             if stored == destination {
                 ensure!(found.is_none(), "Duplicate estate transfer intent");
-                let complete = path
+                ensure!(
+                    !path
+                        .join(format!("estate-collision-{}.json", intent.job_id))
+                        .try_exists()?,
+                    "Estate destination was occupied during exclusive creation"
+                );
+                let state = if path
                     .join(format!("completed-{}.json", intent.job_id))
-                    .try_exists()?;
-                found = Some((intent, complete));
+                    .try_exists()?
+                {
+                    EstateTransferState::Complete
+                } else {
+                    EstateTransferState::Pending
+                };
+                found = Some((intent, state));
             } else if !stored.starts_with("package:") && !destination.starts_with("package:") {
                 anyhow::bail!("This pack is already bound to another seller-storage destination");
             }
@@ -5202,15 +5232,26 @@ impl PackReview<'_> {
         if let Some(found) = found {
             Ok(found)
         } else {
+            before_create()?;
             Ok((
                 self.record_transfer_intent_at(
                     current,
                     digest(&destination)?,
                     Some(destination.into()),
                 )?,
-                false,
+                EstateTransferState::Fresh,
             ))
         }
+    }
+
+    pub(crate) fn estate_reject_collision(&self, intent: &TransferIntent) -> Result<()> {
+        write_json(
+            &self
+                .generation_path(&intent.current)
+                .join(format!("estate-collision-{}.json", intent.job_id)),
+            &intent.destination_commitment,
+        )?;
+        anyhow::bail!("Estate destination was occupied during exclusive creation")
     }
 
     pub(crate) fn estate_completed(

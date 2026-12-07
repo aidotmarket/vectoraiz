@@ -24,6 +24,21 @@ pub(crate) const MAX_ITEMS: usize = crate::review_store::MAX_FILES - 2;
 pub(crate) const MAX_SAMPLE_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_DERIVED_BYTES: u64 = crate::review_store::MAX_BYTES;
 
+#[derive(Debug)]
+pub(crate) struct EstateItemReviewError(pub i64);
+
+impl std::fmt::Display for EstateItemReviewError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "Could not verify selected inventory item {}. Review its scan and release decisions.",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for EstateItemReviewError {}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EstateSelection {
@@ -271,6 +286,31 @@ pub struct EstateProfile {
     pub sample: SampleCommitment,
 }
 
+impl EstateProfile {
+    pub(crate) fn check_artifacts(&self, frozen: &[StagedArtifact]) -> Result<()> {
+        let zip = self.zip.staged();
+        let same = match &self.sample {
+            SampleCommitment::None => frozen == [zip],
+            SampleCommitment::Standalone { name, size, sha256 } => {
+                frozen
+                    == [
+                        zip,
+                        StagedArtifact {
+                            artifact: name.as_str().into(),
+                            size: *size,
+                            sha256: sha256.clone(),
+                        },
+                    ]
+            }
+        };
+        ensure!(
+            self.zip.name == ZIP_NAME && same,
+            "Frozen payload differs from the decoded review commitment"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MemberLedger {
@@ -281,6 +321,11 @@ pub(crate) struct MemberLedger {
     pub sha256: Sha256,
     pub transforms: BTreeMap<String, EstateCsvTransform>,
     pub text_lengths: Vec<usize>,
+    // Preserve the digest of ledgers written before table ranges were recorded.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub column_headers: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub table_columns: BTreeMap<String, u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -401,11 +446,11 @@ fn decoded_units(bytes: &[u8], member: &MemberLedger) -> Result<Vec<Unit>> {
 }
 
 pub(crate) fn artifact(
-    path: &Path,
+    reader: impl Read,
     name: &str,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<StagedArtifact> {
-    let (size, sha256) = crate::hash_reader(File::open(path)?, check)?;
+    let (size, sha256) = crate::hash_reader(reader, check)?;
     ensure!(size > 0, "Empty estate artifact");
     Ok(StagedArtifact {
         artifact: name.into(),
@@ -414,13 +459,35 @@ pub(crate) fn artifact(
     })
 }
 
+pub(crate) fn stage_zip(
+    snapshot: &mut File,
+    path: &Path,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<StagedArtifact> {
+    snapshot.rewind()?;
+    let commitment = artifact(&mut *snapshot, ZIP_NAME, check)?;
+    snapshot.rewind()?;
+    let mut output = crate::review_store::private_file(path)?;
+    let mut buffer = [0; 65536];
+    loop {
+        check()?;
+        let count = snapshot.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        output.write_all(&buffer[..count])?;
+    }
+    output.sync_all()?;
+    Ok(commitment)
+}
+
 pub(crate) fn write_zip(
     target: File,
     work: &Path,
     card: &DataCard,
     index: &MemberIndex,
     check: &dyn Fn() -> Result<()>,
-) -> Result<()> {
+) -> Result<File> {
     let mut writer = ZipWriter::new(target);
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     for (name, value) in [
@@ -444,12 +511,13 @@ pub(crate) fn write_zip(
             writer.write_all(&buf[..got])?;
         }
     }
-    writer.finish()?.sync_all()?;
-    Ok(())
+    let file = writer.finish()?;
+    file.sync_all()?;
+    Ok(file)
 }
 
 pub(crate) fn verify_zip(
-    path: &Path,
+    snapshot: &File,
     card: &DataCard,
     ledger: &EstateLedger,
     generation: Uuid,
@@ -487,8 +555,8 @@ pub(crate) fn verify_zip(
             messages.insert(entry.name.as_str());
         }
     }
-    let mut layout = File::open(path)?;
-    let mut archive = ZipArchive::new(File::open(path)?)?;
+    let mut layout = snapshot.try_clone()?;
+    let mut archive = ZipArchive::new(snapshot.try_clone()?)?;
     let count = expected.len() + 2;
     ensure!(
         archive.len() == count
@@ -516,31 +584,10 @@ pub(crate) fn verify_zip(
             entry.header_start() == next_local && entry.central_header_start() == next_central,
             "ZIP contains a hidden, duplicate or reordered entry"
         );
-        // ZIP's decoded index coalesces duplicate central names. Check the
-        // physical header layout and the name in both copies as well.
-        layout.seek(SeekFrom::Start(next_local))?;
-        let mut header = [0; 30];
-        layout.read_exact(&mut header)?;
-        let name_len = usize::from(u16::from_le_bytes([header[26], header[27]]));
-        ensure!(
-            header[..4] == *b"PK\x03\x04"
-                && name_len == name.len()
-                && header[28..30] == [0, 0]
-                && entry.data_start() == next_local + 30 + name_len as u64,
-            "Unexpected local ZIP header"
-        );
-        let mut local_name = vec![0; name_len];
-        layout.read_exact(&mut local_name)?;
-        ensure!(
-            local_name == name.as_bytes(),
-            "Local ZIP member name mismatch"
-        );
-        next_local = entry
-            .data_start()
-            .checked_add(entry.compressed_size())
-            .context("ZIP size overflow")?;
-        next_central += 46 + name_len as u64;
-        if let Some(value) = json.remove(name) {
+        let data_start = entry.data_start();
+        let compressed_size = entry.compressed_size();
+        let name = name.to_owned();
+        if let Some(value) = json.remove(name.as_str()) {
             let limit = serde_json::to_vec(&value)?.len() as u64;
             ensure!(entry.size() == limit, "Estate ZIP JSON length mismatch");
             let mut bytes = Vec::new();
@@ -551,26 +598,54 @@ pub(crate) fn verify_zip(
             );
         } else {
             let member = expected
-                .remove(name)
+                .remove(name.as_str())
                 .context("Unexpected or duplicate ZIP member")?;
-            ensure!(
-                entry.size() == member.size && member.size <= MAX_DERIVED_BYTES,
-                "Estate ZIP member size mismatch"
-            );
-            let mut bytes = Vec::new();
-            entry.take(member.size + 1).read_to_end(&mut bytes)?;
-            ensure!(
-                bytes.len() as u64 == member.size && hash(&bytes)? == member.sha256,
-                "Estate ZIP member digest mismatch"
-            );
-            inspect_member(
-                member,
-                &bytes,
-                generation,
-                EstateSurface::DerivedPackage,
-                &mut inspect,
-            )?;
+            (|| -> Result<()> {
+                ensure!(
+                    entry.size() == member.size && member.size <= MAX_DERIVED_BYTES,
+                    "Estate ZIP member size mismatch"
+                );
+                let mut bytes = Vec::new();
+                entry.take(member.size + 1).read_to_end(&mut bytes)?;
+                ensure!(
+                    bytes.len() as u64 == member.size && hash(&bytes)? == member.sha256,
+                    "Estate ZIP member digest mismatch"
+                );
+                inspect_member(
+                    member,
+                    &bytes,
+                    generation,
+                    EstateSurface::DerivedPackage,
+                    &mut inspect,
+                )
+            })()
+            .with_context(|| EstateItemReviewError(member.item_id))?;
         }
+        // Read the physical header after consuming the decoded entry. The
+        // cloned handles share a cursor, and by_index seeks to the next entry.
+        // ZIP's decoded index coalesces duplicate central names. Check the
+        // physical header layout and the name in both copies as well.
+        layout.seek(SeekFrom::Start(next_local))?;
+        let mut header = [0; 30];
+        layout.read_exact(&mut header)?;
+        let name_len = usize::from(u16::from_le_bytes([header[26], header[27]]));
+        ensure!(
+            header[..4] == *b"PK\x03\x04"
+                && name_len == name.len()
+                && header[28..30] == [0, 0]
+                && data_start == next_local + 30 + name_len as u64,
+            "Unexpected local ZIP header"
+        );
+        let mut local_name = vec![0; name_len];
+        layout.read_exact(&mut local_name)?;
+        ensure!(
+            local_name == name.as_bytes(),
+            "Local ZIP member name mismatch"
+        );
+        next_local = data_start
+            .checked_add(compressed_size)
+            .context("ZIP size overflow")?;
+        next_central += 46 + name_len as u64;
     }
     ensure!(
         json.is_empty()
@@ -709,6 +784,8 @@ mod tests {
                 sha256: hash(&bytes).unwrap(),
                 transforms,
                 text_lengths: Vec::new(),
+                column_headers: BTreeSet::new(),
+                table_columns: BTreeMap::new(),
             }],
             sample: None,
             sample_transform_count: 0,
@@ -727,7 +804,7 @@ mod tests {
         .unwrap();
         let verify = |path: &Path| {
             verify_zip(
-                path,
+                &File::open(path)?,
                 &card,
                 &ledger,
                 generation,
@@ -804,6 +881,121 @@ mod tests {
         assert!(verify(&zip).is_err());
     }
     #[test]
+    fn estate_zip_changed_after_decoded_review_is_refused_with_or_without_sample() {
+        let work = tempfile::tempdir().unwrap();
+        let generation = Uuid::new_v4();
+        let records = [vec!["year".into()], vec!["2024".into()]];
+        let (bytes, _, count) = table_bytes(generation, &records).unwrap();
+        let derived = IndexEntry {
+            name: member_name(0, MemberKind::Table),
+            kind: MemberKind::Table,
+            content_date: None,
+            parent_message: None,
+        };
+        fs::write(work.path().join(&derived.name), &bytes).unwrap();
+        let card = card(bytes.len() as u64, count);
+        let sample_member = |entry| MemberLedger {
+            item_id: 1,
+            source_path: work.path().join("input.csv"),
+            entry,
+            size: bytes.len() as u64,
+            sha256: hash(&bytes).unwrap(),
+            transforms: table_bytes(generation, &records).unwrap().1,
+            text_lengths: Vec::new(),
+            column_headers: BTreeSet::new(),
+            table_columns: BTreeMap::new(),
+        };
+        let ledger = EstateLedger {
+            pack_id: Uuid::new_v4(),
+            members: vec![sample_member(derived)],
+            sample: None,
+            sample_transform_count: 0,
+            identity_terms: Vec::new(),
+        };
+        let sample = sample_member(IndexEntry {
+            name: SampleName::Csv.as_str().into(),
+            ..ledger.members[0].entry.clone()
+        });
+        let check = || Ok(());
+        for include_sample in [false, true] {
+            let output = tempfile::tempdir_in(work.path()).unwrap();
+            let zip_path = output.path().join(ZIP_NAME);
+            let mut snapshot = write_zip(
+                tempfile::tempfile_in(work.path()).unwrap(),
+                work.path(),
+                &card,
+                &ledger.index(),
+                &check,
+            )
+            .unwrap();
+            let reviewed = stage_zip(&mut snapshot, &zip_path, &check).unwrap();
+            let mut decoded = false;
+            verify_zip(
+                &snapshot,
+                &card,
+                &ledger,
+                generation,
+                &check,
+                |_, units, _| {
+                    assert_eq!(units[1].value, "2024");
+                    decoded = true;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(decoded);
+            let mut frozen = vec![reviewed.clone()];
+            let sample_commitment = if include_sample {
+                let sample_path = output.path().join(SampleName::Csv.as_str());
+                fs::write(&sample_path, &bytes).unwrap();
+                // The ZIP pathname is replaced while standalone readback runs.
+                inspect_member(
+                    &sample,
+                    &fs::read(&sample_path).unwrap(),
+                    generation,
+                    EstateSurface::Sample,
+                    &mut |_, units, _| {
+                        assert_eq!(units[1].value, "2024");
+                        fs::write(&zip_path, b"unreviewed replacement")?;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                frozen.push(
+                    artifact(
+                        File::open(sample_path).unwrap(),
+                        SampleName::Csv.as_str(),
+                        &check,
+                    )
+                    .unwrap(),
+                );
+                SampleCommitment::Standalone {
+                    name: SampleName::Csv,
+                    size: sample.size,
+                    sha256: sample.sha256.clone(),
+                }
+            } else {
+                fs::write(&zip_path, b"unreviewed replacement").unwrap();
+                SampleCommitment::None
+            };
+            let profile = EstateProfile {
+                inventory_generation: generation,
+                scan_run: Uuid::new_v4(),
+                projection_version: vz_core::estate_inventory::VERSION,
+                authority_revision: hash(b"fixture").unwrap(),
+                selection_sha256: hash(b"fixture").unwrap(),
+                local_manifest_sha256: hash(b"fixture").unwrap(),
+                zip: reviewed.into(),
+                card: card.clone(),
+                sample: sample_commitment,
+            };
+            profile.check_artifacts(&frozen).unwrap();
+            frozen[0] = artifact(File::open(&zip_path).unwrap(), ZIP_NAME, &check).unwrap();
+            assert!(profile.check_artifacts(&frozen).is_err());
+        }
+    }
+
+    #[test]
     fn estate_message_and_attachment_read_back_as_linked_utf8_text() {
         let work = tempfile::tempdir().unwrap();
         let generation = Uuid::new_v4();
@@ -834,6 +1026,8 @@ mod tests {
                 sha256: hash(body.as_bytes()).unwrap(),
                 transforms: BTreeMap::new(),
                 text_lengths: units.iter().map(|value| value.len()).collect(),
+                column_headers: BTreeSet::new(),
+                table_columns: BTreeMap::new(),
             });
         }
         let mut card = card(members.iter().map(|m| m.size).sum(), 0);
@@ -857,7 +1051,7 @@ mod tests {
         )
         .unwrap();
         verify_zip(
-            &zip,
+            &File::open(&zip).unwrap(),
             &card,
             &ledger,
             generation,
@@ -872,11 +1066,14 @@ mod tests {
         )
         .unwrap();
         ledger.members[1].entry.parent_message = Some("missing.txt".into());
-        assert!(
-            verify_zip(&zip, &card, &ledger, generation, &|| Ok(()), |_, _, _| Ok(
-                ()
-            ))
-            .is_err()
-        );
+        assert!(verify_zip(
+            &File::open(&zip).unwrap(),
+            &card,
+            &ledger,
+            generation,
+            &|| Ok(()),
+            |_, _, _| Ok(())
+        )
+        .is_err());
     }
 }

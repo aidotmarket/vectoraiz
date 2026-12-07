@@ -176,7 +176,11 @@ pub(crate) fn estate_readback(
         "Estate destination size or file type changed"
     );
     ensure!(
-        crate::estate_pack::artifact(path, crate::estate_pack::ZIP_NAME, check)? == *expected,
+        crate::estate_pack::artifact(
+            std::fs::File::open(path)?,
+            crate::estate_pack::ZIP_NAME,
+            check
+        )? == *expected,
         "Estate destination SHA-256 differs from the accepted ZIP"
     );
     Ok(())

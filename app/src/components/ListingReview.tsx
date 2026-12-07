@@ -274,7 +274,7 @@ type EstateInventoryChoice = {
   mime_part: number[];
 };
 type EstateChoices = { rows: EstateInventoryChoice[]; next_cursor: number | null };
-type EstateCard = Record<string, unknown> & { document_count: number; table_count: number; scan_outcome: string; findings: number };
+type EstateCard = Record<string, unknown> & { document_count: number; table_count: number; scan_outcome: "no_findings" | "findings_reviewed" };
 type EstateReviewResult = {
   current: Current;
   review: Review & { estate: { card: EstateCard; zip: { size: number; sha256: string }; sample: { mode: "none" | "standalone"; name?: string; sha256?: string } } };
@@ -296,6 +296,7 @@ function EstatePackageReview({generation, scanRun}: {generation: string; scanRun
   const [description, setDescription] = useState("");
   const [sourceDescription, setSourceDescription] = useState("");
   const [identityTerms, setIdentityTerms] = useState("");
+  const [destinationScope, setDestinationScope] = useState("");
   const [dateFrom, setDateFrom] = useState("");
   const [dateUntil, setDateUntil] = useState("");
   const [sample, setSample] = useState("");
@@ -356,7 +357,11 @@ function EstatePackageReview({generation, scanRun}: {generation: string; scanRun
     setWorking("stage"); setError(""); setReceipt("");
     try {
       const staged = await invoke<EstateReviewResult>("estate_stage_review", {
-        generation, selection: {item_ids: selection.map(row => row.item_id), identity_terms: identityTerms.split(/\r?\n/).map(term => term.trim()).filter(Boolean)},
+        generation, selection: {
+          item_ids: selection.map(row => row.item_id),
+          identity_terms: identityTerms.split(/\r?\n/).map(term => term.trim()).filter(Boolean),
+          destination_scope: destinationScope.trim() || null,
+        },
         cardEdits: {description, source_description: sourceDescription, date_from: dateFrom || null, date_until: dateUntil || null},
         sampleChoice: sample ? {mode: "standalone", item_id: Number(sample), table: table ? Number(table) : null} : {mode: "none"},
       });
@@ -474,6 +479,9 @@ function EstatePackageReview({generation, scanRun}: {generation: string; scanRun
         <label>Private names to keep out of the release, one per line<textarea value={identityTerms} onChange={event => setIdentityTerms(event.target.value)} /></label>
         <label>Reviewed date range start<input type="date" value={dateFrom} onChange={event => setDateFrom(event.target.value)} /></label>
         <label>Reviewed date range end<input type="date" value={dateUntil} onChange={event => setDateUntil(event.target.value)} /></label>
+        <label>Reviewed destination scope <input value={destinationScope} onChange={event => setDestinationScope(event.target.value)} />
+          <small>For retained data, enter the exact scope from the retention decision.</small>
+        </label>
         <label>Standalone public sample<select value={sample} onChange={event => {setSample(event.target.value); setTable("");}}>
           <option value="">None</option>
           {selection.map(row => <option key={row.item_id} value={row.item_id}>{row.source_path ?? row.relative_path ?? row.kind} · item {row.item_id}</option>)}
@@ -486,7 +494,7 @@ function EstatePackageReview({generation, scanRun}: {generation: string; scanRun
       }}>Cancel preparation</button>}
     </>}
     {result && card && <>
-      <p>{card.document_count} documents and {card.table_count} tables. {card.findings === 0 ? "No findings in scanned content." : "Scan findings were reviewed."}</p>
+      <p>{card.document_count} documents and {card.table_count} tables. {card.scan_outcome === "no_findings" ? "No findings in scanned content." : "Scan findings were reviewed."}</p>
       <p>ZIP SHA-256 <code>{result.review.estate.zip.sha256}</code></p>
       <details open><summary>Exact data card</summary><pre style={{whiteSpace: "pre-wrap"}}>{JSON.stringify(card, null, 2)}</pre></details>
       <details><summary>Exact member index</summary><pre style={{whiteSpace: "pre-wrap"}}>{JSON.stringify(result.member_index, null, 2)}</pre></details>

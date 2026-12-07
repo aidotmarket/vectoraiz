@@ -26,6 +26,14 @@
       "accepted": false
     },
     {
+      "csv": "label\n\u200b=1\n",
+      "accepted": false
+    },
+    {
+      "csv": "label\n'\u200b=1\n",
+      "accepted": true
+    },
+    {
       "csv": "@header\nvalue\n",
       "accepted": false
     },

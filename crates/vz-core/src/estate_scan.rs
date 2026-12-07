@@ -241,8 +241,7 @@ impl EstateScanJob {
             let (sheet, first_row, column) =
                 cell_location(location).context("Invalid scan column header location")?;
             ensure!(
-                sheet != "csv"
-                    && (1..=last_row).contains(&first_row)
+                (1..=last_row).contains(&first_row)
                     && last_row <= 1_048_576
                     && ranges
                         .insert((sheet, column, first_row), last_row)
@@ -324,8 +323,8 @@ impl EstateScanJob {
                 ));
             }
         }
-        // XLSX table columns have their own scope. Row 1 remains the header
-        // convention for CSV and cells outside verified table ranges.
+        // Verified XLSX table ranges keep their own scope when projected to
+        // derived CSV. Outside those ranges, row 1 is the header convention.
         for cells in tables.values() {
             let header = cells
                 .iter()

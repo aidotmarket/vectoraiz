@@ -2427,7 +2427,7 @@ mod estate_tests {
         std::fs::create_dir(&source).unwrap();
         std::fs::write(
             source.join("message.EML"),
-            "From: fixture@example.com\nSubject: Fixture\n\nBody\n",
+            "From: fixture@example.com\nSubject: the box is empty.\n\nBody\n",
         )
         .unwrap();
         std::fs::write(source.join("empty.csv"), "").unwrap();
@@ -2652,7 +2652,7 @@ mod estate_tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
 
-        if fixture_runtime.is_some() {
+        if let Some(runtime) = &fixture_runtime {
             let generation = &start["generation"];
             let inventory = invoke(
                 &main,
@@ -2676,13 +2676,14 @@ mod estate_tests {
                     "sampleChoice": {"mode": "standalone", "item_id": id}
                 })
             };
-            assert!(invoke(
-                &main,
-                "estate_stage_review",
-                stage(item("excluded.png")),
-                local
-            )
-            .is_err());
+            let excluded = item("excluded.png");
+            let mut mixed = stage(item("reviewed.csv"));
+            mixed["selection"]["item_ids"] = json!([item("reviewed.csv"), excluded]);
+            let failure = invoke(&main, "estate_stage_review", mixed, local).unwrap_err();
+            assert!(failure["reason"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("item {excluded}")));
             let accepted_zip = invoke(
                 &main,
                 "estate_stage_review",
@@ -2693,6 +2694,8 @@ mod estate_tests {
             let current = &accepted_zip["current"];
             let profile = &accepted_zip["review"]["estate"];
             assert_eq!(profile["card"]["table_count"], 1);
+            assert_eq!(profile["card"]["exclusions"], 0);
+            assert_eq!(profile["card"]["scan_outcome"], "no_findings");
             assert_eq!(profile["card"]["csv_transform_count"], 2);
             assert_eq!(profile["sample"]["name"], "sample.csv");
             let sample = invoke(
@@ -2710,6 +2713,108 @@ mod estate_tests {
             let second_root = base.join("second-gateway");
             std::fs::create_dir(&gateway).unwrap();
             std::fs::create_dir(&second_root).unwrap();
+            let store =
+                vz_pack::review_store::ReviewStore::open_estate(&review_root, false).unwrap();
+            let inventory_id = generation.as_str().unwrap().parse().unwrap();
+            let mail_id = rows.iter().find(|row| row["kind"] == "message").unwrap()["item_id"]
+                .as_i64()
+                .unwrap();
+            let scan = store
+                .estate_item_scan(inventory_id, mail_id, runtime)
+                .unwrap();
+            let projection = store
+                .estate_item_projection(
+                    inventory_id,
+                    mail_id,
+                    &scan.revision.source_revision,
+                    vz_core::worker::executable().unwrap(),
+                    None,
+                    &|| Ok(()),
+                )
+                .unwrap();
+            let finding = scan
+                .findings
+                .iter()
+                .find(|finding| {
+                    finding.location == "mail/header/From/1"
+                        && finding.entity == vz_core::estate_scan::Entity::Email
+                })
+                .unwrap();
+            let unit = projection
+                .units
+                .iter()
+                .find(|unit| unit.location == finding.location)
+                .unwrap();
+            let scope = format!("gateway:{}", gateway.display());
+            let release_target = vz_pack::sanitize::EstateReleaseTarget {
+                surface: vz_pack::sanitize::EstateSurface::DerivedPackage,
+                output_id: uuid::Uuid::new_v4(),
+                destination_scope: Some(scope.clone()),
+            };
+            let decision = vz_pack::sanitize::EstateReviewDecision {
+                generation: inventory_id,
+                scan_run: scan.run,
+                revision: scan.revision,
+                target: release_target.clone(),
+                finding: finding.clone(),
+                expected_output_sha256: Some(vz_core::estate_scan::hash(unit.value.as_bytes())),
+                disposition: vz_pack::sanitize::EstateDisposition::Retain {
+                    actor: "Fixture reviewer".into(),
+                    approved_at: chrono::Utc::now(),
+                    exact_value: "fixture@example.com".into(),
+                    destination_scope: scope.clone(),
+                    disclosure_basis: "Fixture consent".into(),
+                },
+            };
+            store
+                .record_estate_scan_decision(
+                    &decision,
+                    &release_target,
+                    unit,
+                    Some(&unit.value),
+                    None,
+                    runtime,
+                )
+                .unwrap();
+            let mut retained_args = stage(json!(mail_id));
+            retained_args["selection"]["destination_scope"] =
+                json!(format!("gateway:{}", second_root.display()));
+            assert!(invoke(&main, "estate_stage_review", retained_args.clone(), local).is_err());
+            retained_args["selection"]["destination_scope"] = json!(scope);
+            let retained = invoke(&main, "estate_stage_review", retained_args, local).unwrap();
+            let retained_current = &retained["current"];
+            assert_eq!(retained["review"]["estate"]["card"]["retentions"], 1);
+            let preview = |sample| {
+                invoke(
+                    &main,
+                    "estate_review_preview",
+                    json!({"current":retained_current, "member":0,"sample":sample}),
+                    local,
+                )
+                .unwrap()["value"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            };
+            assert!(preview(false).contains("fixture@example.com"));
+            assert!(preview(true).contains("[redacted]"));
+            assert!(!preview(true).contains("fixture@example.com"));
+            invoke(
+                &main,
+                "estate_review_accept",
+                json!({"current":retained_current}),
+                local,
+            )
+            .unwrap();
+            let retained_transfer = |root| json!({"current":retained_current,"target":{"kind":"gateway","gateway_source":root}});
+            assert!(invoke(
+                &main,
+                "estate_transfer",
+                retained_transfer(&second_root),
+                local
+            )
+            .is_err());
+            invoke(&main, "estate_transfer", retained_transfer(&gateway), local).unwrap();
             let target =
                 |root| json!({"current":current,"target":{"kind":"gateway","gateway_source":root}});
             assert_eq!(
@@ -2778,14 +2883,26 @@ mod estate_tests {
                 local,
             )
             .unwrap();
-            invoke(&main, "estate_transfer", json!({
+            let pack2_target = json!({
                 "current":pack2["current"], "target":{"kind":"gateway","gateway_source":&gateway}
-            }), local).unwrap();
-            assert!(gateway
+            });
+            let pack2_private = review_root
+                .join(pack2["current"]["pack_id"].as_str().unwrap())
+                .join(pack2["current"]["generation"].as_str().unwrap());
+            let pack2_zip = gateway
                 .join("vz")
                 .join(pack2["current"]["pack_id"].as_str().unwrap())
-                .join("estate.zip")
-                .is_file());
+                .join("estate.zip");
+            std::fs::create_dir(pack2_zip.parent().unwrap()).unwrap();
+            let pack2_bytes = std::fs::read(pack2_private.join("payload/estate.zip")).unwrap();
+            std::fs::write(&pack2_zip, &pack2_bytes).unwrap();
+            for _ in 0..2 {
+                assert!(invoke(&main, "estate_transfer", pack2_target.clone(), local).is_err());
+                assert_eq!(std::fs::read(&pack2_zip).unwrap(), pack2_bytes);
+            }
+            std::fs::remove_file(&pack2_zip).unwrap();
+            invoke(&main, "estate_transfer", pack2_target, local).unwrap();
+            assert!(pack2_zip.is_file());
             assert_eq!(std::fs::read(&zip).unwrap(), original);
             std::fs::write(&zip, b"tampered seller destination").unwrap();
             assert!(invoke(&main, "estate_transfer", target(&gateway), local).is_err());
@@ -2824,6 +2941,29 @@ mod estate_tests {
                     "current":bucket_current,
                     "target":{"kind":"bucket","endpoint":endpoint,"bucket":"estate-c3-fixture","region":"us-east-1"},
                 });
+                let pack_id = bucket_current["pack_id"].as_str().unwrap();
+                let private = review_root
+                    .join(pack_id)
+                    .join(bucket_current["generation"].as_str().unwrap());
+                if std::env::var_os("VZ_ESTATE_BUCKET_PRESEED_FIXTURE").is_some() {
+                    let key = format!("{endpoint}/estate-c3-fixture/vz/{pack_id}/estate.zip");
+                    let bytes = std::fs::read(private.join("payload/estate.zip")).unwrap();
+                    let hash = bucket_pack["review"]["estate"]["zip"]["sha256"]
+                        .as_str()
+                        .unwrap();
+                    let fixture_request = |request: reqwest::RequestBuilder| {
+                        tauri::async_runtime::block_on(request.send())
+                            .unwrap()
+                            .error_for_status()
+                            .unwrap();
+                    };
+                    let http = reqwest::Client::new();
+                    fixture_request(http.put(&key).header("x-amz-meta-sha256", hash).body(bytes));
+                    for _ in 0..2 {
+                        assert!(invoke(&main, "estate_transfer", args.clone(), local).is_err());
+                    }
+                    fixture_request(http.delete(&key));
+                }
                 let receipt = invoke(&main, "estate_transfer", args.clone(), local).unwrap();
                 assert_eq!(
                     receipt["key"].as_str().unwrap(),
@@ -2836,6 +2976,16 @@ mod estate_tests {
                     receipt["sha256"],
                     bucket_pack["review"]["estate"]["zip"]["sha256"]
                 );
+                for entry in std::fs::read_dir(&private)
+                    .unwrap()
+                    .map(|entry| entry.unwrap())
+                {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if name.starts_with("completed-") || name.starts_with("estate-receipt-") {
+                        std::fs::remove_file(entry.path()).unwrap();
+                    }
+                }
                 assert_eq!(
                     invoke(&main, "estate_transfer", args, local).unwrap(),
                     receipt

@@ -350,7 +350,9 @@ pub(crate) fn upload_estate(
     region: &str,
     scope: Option<&str>,
 ) -> Result<serde_json::Value> {
-    use crate::{estate_pack::ZIP_NAME, review_transfer::uncertain};
+    use crate::{
+        estate_pack::ZIP_NAME, review_store::EstateTransferState, review_transfer::uncertain,
+    };
     use reqwest::StatusCode;
 
     let origin = url::Url::parse(endpoint)?;
@@ -393,7 +395,10 @@ pub(crate) fn upload_estate(
     let s3 = S3 {
         client: Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(120))
+            .connect_timeout(std::time::Duration::from_secs(20))
+            .timeout(std::time::Duration::from_secs(
+                120 + expected.size.div_ceil(1024 * 1024),
+            ))
             .build()?,
         endpoint,
         bucket,
@@ -404,21 +409,34 @@ pub(crate) fn upload_estate(
         session: std::env::var("AWS_SESSION_TOKEN").ok(),
         cancel: guard.cancellation_token(),
     };
-    let (intent, complete) = guard.estate_intent(current, &destination)?;
+    let (intent, state) = guard.estate_intent(current, &destination, || {
+        ensure!(
+            s3.estate_prefix()?.is_empty(),
+            "Estate bucket prefix already contains objects"
+        );
+        Ok(())
+    })?;
     let result = (|| {
         guard.check_accepted(current)?;
-        let mut metadata = s3.request(Method::HEAD, ZIP_NAME, &[])?;
-        if matches!(
-            metadata.status(),
-            StatusCode::NOT_FOUND | StatusCode::FORBIDDEN
-        ) {
+        let previous = if state == EstateTransferState::Fresh {
+            None
+        } else {
+            Some(s3.request(Method::HEAD, ZIP_NAME, &[])?)
+        };
+        let metadata = if let Some(response) = previous.filter(|response| {
+            !matches!(
+                response.status(),
+                StatusCode::NOT_FOUND | StatusCode::FORBIDDEN
+            )
+        }) {
+            response
+        } else {
             ensure!(
-                !complete,
+                state != EstateTransferState::Complete,
                 "Previously verified bucket object is unavailable"
             );
-            let listed = s3.estate_prefix()?;
             ensure!(
-                listed.iter().all(|member| member.key == key),
+                s3.estate_prefix()?.is_empty(),
                 "Estate bucket prefix contains unexpected objects"
             );
             let hash = String::from(expected.sha256.clone());
@@ -431,14 +449,20 @@ pub(crate) fn upload_estate(
                 Some((Box::new(std::fs::File::open(artifact)?), expected.size)),
                 BTreeMap::from([("x-amz-meta-sha256", hash.clone())]),
             )?;
+            if response.status() == StatusCode::PRECONDITION_FAILED
+                && state == EstateTransferState::Fresh
+            {
+                guard.estate_reject_collision(&intent)?;
+            }
+            // An earlier pending PUT can become visible between HEAD and PUT.
             ensure!(
                 response.status().is_success()
                     || response.status() == StatusCode::PRECONDITION_FAILED,
                 "Bucket conditional create failed: HTTP {}",
                 response.status()
             );
-            metadata = s3.request(Method::HEAD, ZIP_NAME, &[])?;
-        }
+            s3.request(Method::HEAD, ZIP_NAME, &[])?
+        };
         ensure!(
             metadata.status().is_success(),
             "Bucket HEAD failed: HTTP {}",
