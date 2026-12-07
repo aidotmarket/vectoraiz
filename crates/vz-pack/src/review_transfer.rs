@@ -159,11 +159,10 @@ pub(crate) fn uncertain(destination: &str, cause: anyhow::Error) -> anyhow::Erro
     .into()
 }
 
-pub(crate) fn estate_destination(
-    root: &Path,
-    pack_id: uuid::Uuid,
-) -> PathBuf {
-    root.join("vz").join(pack_id.to_string()).join(crate::estate_pack::ZIP_NAME)
+pub(crate) fn estate_destination(root: &Path, pack_id: uuid::Uuid) -> PathBuf {
+    root.join("vz")
+        .join(pack_id.to_string())
+        .join(crate::estate_pack::ZIP_NAME)
 }
 
 pub(crate) fn estate_readback(
@@ -172,7 +171,10 @@ pub(crate) fn estate_readback(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
-    ensure!(metadata.is_file() && metadata.len() == expected.size, "Estate destination size or file type changed");
+    ensure!(
+        metadata.is_file() && metadata.len() == expected.size,
+        "Estate destination size or file type changed"
+    );
     ensure!(
         crate::estate_pack::artifact(path, crate::estate_pack::ZIP_NAME, check)? == *expected,
         "Estate destination SHA-256 differs from the accepted ZIP"

@@ -22,7 +22,7 @@ csv.workspace = true
 regex.workspace = true
 uuid = { version = "1", features = ["serde", "v4"] }
 anyhow = "1"
-quick-xml = "=0.38.4"
+quick-xml = { version = "=0.38.4", features = ["serialize"] }
 arrow-array = "56.2"
 arrow-schema = "56.2"
 arrow-cast = "56.2"

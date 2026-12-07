@@ -969,8 +969,16 @@ pub(crate) fn estate_folder(
     guard.estate_destination_root(current, &root)?;
     let destination = estate_destination(&root, current.pack_id);
     let route = if gateway { "gateway" } else { "package" };
-    let destination_key = format!("{route}:{}", destination.to_str().context("Destination path must be UTF-8")?);
-    ensure!(scope.is_none_or(|scope| scope == format!("{route}:{}", root.display())), "Destination differs from the recorded disclosure scope");
+    let destination_key = format!(
+        "{route}:{}",
+        destination
+            .to_str()
+            .context("Destination path must be UTF-8")?
+    );
+    ensure!(
+        scope.is_none_or(|scope| scope == format!("{route}:{}", root.display())),
+        "Destination differs from the recorded disclosure scope"
+    );
     let (intent, complete) = guard.estate_intent(current, &destination_key)?;
     let parent = destination.parent().context("Estate destination parent")?;
     let vz = parent.parent().context("Estate layout parent")?;
@@ -979,7 +987,10 @@ pub(crate) fn estate_folder(
         for directory in [vz, parent] {
             check()?;
             if !directory.try_exists()? {
-                ensure!(!complete, "Previously verified estate destination is missing");
+                ensure!(
+                    !complete,
+                    "Previously verified estate destination is missing"
+                );
                 match fs::create_dir(directory) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -994,13 +1005,21 @@ pub(crate) fn estate_folder(
         vz_core::estate_inventory::validate_root_path(parent)?;
         if !destination.try_exists()? {
             ensure!(!complete, "Previously verified estate ZIP is missing");
-            let mut stage = tempfile::Builder::new().prefix(".estate-").tempfile_in(&root)?;
+            ensure!(
+                fs::read_dir(parent)?.next().is_none(),
+                "Estate destination contains unexpected members"
+            );
+            let mut stage = tempfile::Builder::new()
+                .prefix(".estate-")
+                .tempfile_in(&root)?;
             let mut input = fs::File::open(artifact)?;
             let mut buffer = [0; 65536];
             loop {
                 check()?;
                 let count = input.read(&mut buffer)?;
-                if count == 0 { break; }
+                if count == 0 {
+                    break;
+                }
                 stage.write_all(&buffer[..count])?;
             }
             stage.as_file().sync_all()?;
@@ -1020,6 +1039,11 @@ pub(crate) fn estate_folder(
             fs::File::open(directory)?.sync_all()?;
         }
         vz_core::estate_inventory::validate_root_path(parent)?;
+        let entries = fs::read_dir(parent)?.collect::<std::io::Result<Vec<_>>>()?;
+        ensure!(
+            entries.len() == 1 && entries[0].file_name() == crate::estate_pack::ZIP_NAME,
+            "Estate destination contains unexpected members"
+        );
         estate_readback(&destination, expected, &check)?;
         let receipt = serde_json::json!({
             "destination": destination_key,

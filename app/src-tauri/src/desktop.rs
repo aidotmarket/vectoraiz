@@ -1965,12 +1965,9 @@ async fn estate_inventory_page<R: tauri::Runtime>(
         let result = (|| -> anyhow::Result<_> {
             let generation = generation.parse()?;
             let jobs = app.state::<EstateJobs>();
-            let active = jobs
-                .current
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|job| job.generation == generation && job.kind == EstateJobKind::Inventory);
+            let active = jobs.current.lock().unwrap().as_ref().is_some_and(|job| {
+                job.generation == generation && job.kind == EstateJobKind::Inventory
+            });
             let page = estate_store(&app, false)?.estate_inventory_page(
                 generation,
                 cursor,
@@ -2001,7 +1998,7 @@ fn estate_inventory_cancel(
         .check(policy)
         .map_err(|error| estate_failure(error.into()))?;
     Ok(current.as_ref().is_some_and(|current| {
-        if current.id != job || current.scan {
+        if current.id != job || current.kind != EstateJobKind::Inventory {
             return false;
         }
         current.cancel.cancel();
@@ -2126,7 +2123,7 @@ fn estate_scan_cancel(
         .check(policy)
         .map_err(|error| estate_failure(error.into()))?;
     Ok(current.as_ref().is_some_and(|current| {
-        if current.id != job || !current.scan {
+        if current.id != job || current.kind != EstateJobKind::Scan {
             return false;
         }
         current.cancel.cancel();
@@ -2433,6 +2430,12 @@ mod estate_tests {
         )
         .unwrap();
         std::fs::write(source.join("empty.csv"), "").unwrap();
+        std::fs::write(
+            source.join("reviewed.csv"),
+            "label,count\r\n\"été, \"\"bleu\"\"\",0001\r\n\" @value\",\"\rtext\"\r\n",
+        )
+        .unwrap();
+        std::fs::write(source.join("excluded.png"), b"requires image coverage").unwrap();
         let review_root = base.join("reviews");
         let fixture_runtime = std::env::var_os("VZ_ESTATE_RUNTIME").map(std::path::PathBuf::from);
         let context = crate::test_context();
@@ -2489,26 +2492,41 @@ mod estate_tests {
             ),
             ("estate_scan_page", json!({ "generation": missing })),
             ("estate_scan_cancel", json!({ "job": missing })),
-            ("estate_stage_review", json!({
-                "generation": missing, "selection": {"item_ids": [1]},
-                "cardEdits": {"description": "", "source_description": ""},
-                "sampleChoice": {"mode": "none"}
-            })),
+            (
+                "estate_stage_review",
+                json!({
+                    "generation": missing, "selection": {"item_ids": [1]},
+                    "cardEdits": {"description": "", "source_description": ""},
+                    "sampleChoice": {"mode": "none"}
+                }),
+            ),
             ("estate_stage_cancel", json!({"generation": missing})),
-            ("estate_review_preview", json!({
-                "current": {"pack_id": missing, "generation": missing, "review_hash": "0".repeat(64)},
-                "member": 0, "sample": false
-            })),
-            ("estate_review_accept", json!({
-                "current": {"pack_id": missing, "generation": missing, "review_hash": "0".repeat(64)}
-            })),
-            ("estate_review_invalidate", json!({
-                "current": {"pack_id": missing, "generation": missing, "review_hash": "0".repeat(64)}
-            })),
-            ("estate_transfer", json!({
-                "current": {"pack_id": missing, "generation": missing, "review_hash": "0".repeat(64)},
-                "target": {"kind": "package", "directory": &source}
-            })),
+            (
+                "estate_review_preview",
+                json!({
+                    "current": {"pack_id": missing, "generation": missing, "review_hash": "0".repeat(64)},
+                    "member": 0, "sample": false
+                }),
+            ),
+            (
+                "estate_review_accept",
+                json!({
+                    "current": {"pack_id": missing, "generation": missing, "review_hash": "0".repeat(64)}
+                }),
+            ),
+            (
+                "estate_review_invalidate",
+                json!({
+                    "current": {"pack_id": missing, "generation": missing, "review_hash": "0".repeat(64)}
+                }),
+            ),
+            (
+                "estate_transfer",
+                json!({
+                    "current": {"pack_id": missing, "generation": missing, "review_hash": "0".repeat(64)},
+                    "target": {"kind": "package", "directory": &source}
+                }),
+            ),
         ];
         for (command, args) in &arguments {
             assert!(
@@ -2556,7 +2574,7 @@ mod estate_tests {
             .unwrap();
             if page["roots"][0]["state"] != "pending" {
                 assert_eq!(page["roots"][0]["state"], "complete", "{page}");
-                assert_eq!(page["totals"]["physical_files"], 2);
+                assert_eq!(page["totals"]["physical_files"], 4);
                 assert_eq!(page["totals"]["messages"], 1);
                 assert_eq!(page["totals"]["attachments"], 0);
                 assert!(page["rows"]
@@ -2626,6 +2644,154 @@ mod estate_tests {
         while app.state::<EstateJobs>().current.lock().unwrap().is_some() {
             assert!(std::time::Instant::now() < scan_deadline);
             std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        if fixture_runtime.is_some() {
+            let generation = &start["generation"];
+            let inventory = invoke(
+                &main,
+                "estate_inventory_page",
+                json!({"generation": generation}),
+                local,
+            )
+            .unwrap();
+            let rows = inventory["rows"].as_array().unwrap();
+            let item = |name| {
+                rows.iter()
+                    .find(|row| row["relative_path"] == name)
+                    .unwrap()["item_id"]
+                    .clone()
+            };
+            let stage = |id: Value| {
+                json!({
+                    "generation": generation,
+                    "selection": {"item_ids": [id]},
+                    "cardEdits": {"description": "", "source_description": ""},
+                    "sampleChoice": {"mode": "standalone", "item_id": id}
+                })
+            };
+            assert!(invoke(
+                &main,
+                "estate_stage_review",
+                stage(item("excluded.png")),
+                local
+            )
+            .is_err());
+            let accepted_zip = invoke(
+                &main,
+                "estate_stage_review",
+                stage(item("reviewed.csv")),
+                local,
+            )
+            .unwrap();
+            let current = &accepted_zip["current"];
+            let profile = &accepted_zip["review"]["estate"];
+            assert_eq!(profile["card"]["table_count"], 1);
+            assert_eq!(profile["card"]["csv_transform_count"], 2);
+            assert_eq!(profile["sample"]["name"], "sample.csv");
+            let sample = invoke(
+                &main,
+                "estate_review_preview",
+                json!({"current":current, "member":0,"sample":true}),
+                local,
+            )
+            .unwrap();
+            assert_eq!(sample["sample_transform_count"], 2);
+            assert!(sample["value"].as_str().unwrap().contains("0001"));
+            assert!(sample["value"].as_str().unwrap().contains("'\rtext"));
+            assert!(sample["value"]
+                .as_str()
+                .unwrap()
+                .contains(r#"été, ""bleu"""#));
+            let gateway = base.join("gateway");
+            let second_root = base.join("second-gateway");
+            std::fs::create_dir(&gateway).unwrap();
+            std::fs::create_dir(&second_root).unwrap();
+            let target =
+                |root| json!({"current":current,"target":{"kind":"gateway","gateway_source":root}});
+            assert_eq!(
+                invoke(&main, "estate_transfer", target(&gateway), local).unwrap_err()["code"],
+                "REVIEW_REQUIRED",
+            );
+            let accepted = invoke(
+                &main,
+                "estate_review_accept",
+                json!({"current":current}),
+                local,
+            )
+            .unwrap();
+            assert_eq!(accepted["accepted_review_hash"], current["review_hash"]);
+            let stored = invoke(&main, "estate_transfer", target(&gateway), local).unwrap();
+            let pack_id = current["pack_id"].as_str().unwrap();
+            let zip = gateway.join("vz").join(pack_id).join("estate.zip");
+            let original = std::fs::read(&zip).unwrap();
+            assert_eq!(
+                vz_core::pipeline::sha256(&original),
+                profile["zip"]["sha256"]
+            );
+            let private_stage = review_root
+                .join(pack_id)
+                .join(current["generation"].as_str().unwrap());
+            for entry in std::fs::read_dir(&private_stage).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("completed-") || name.starts_with("estate-receipt-") {
+                    std::fs::remove_file(entry.path()).unwrap();
+                }
+            }
+            // An orphaned intent and already promoted bytes must reconcile
+            // against the same location and cannot be redirected.
+            assert!(invoke(&main, "estate_transfer", target(&second_root), local).is_err());
+            assert_eq!(
+                invoke(&main, "estate_transfer", target(&gateway), local).unwrap(),
+                stored
+            );
+            assert_eq!(std::fs::read(&zip).unwrap(), original);
+            let pack2 = invoke(
+                &main,
+                "estate_stage_review",
+                stage(item("reviewed.csv")),
+                local,
+            )
+            .unwrap();
+            assert_ne!(pack2["current"]["pack_id"], current["pack_id"]);
+            invoke(
+                &main,
+                "estate_review_accept",
+                json!({"current":pack2["current"]}),
+                local,
+            )
+            .unwrap();
+            invoke(&main, "estate_transfer", json!({
+                "current":pack2["current"], "target":{"kind":"gateway","gateway_source":&gateway}
+            }), local).unwrap();
+            assert!(gateway
+                .join("vz")
+                .join(pack2["current"]["pack_id"].as_str().unwrap())
+                .join("estate.zip")
+                .is_file());
+            assert_eq!(std::fs::read(&zip).unwrap(), original);
+            std::fs::write(&zip, b"tampered seller destination").unwrap();
+            assert!(invoke(&main, "estate_transfer", target(&gateway), local).is_err());
+            assert_eq!(std::fs::read(&zip).unwrap(), b"tampered seller destination");
+            let staged_zip = private_stage.join("payload/estate.zip");
+            std::fs::write(&staged_zip, b"tampered reviewed ZIP").unwrap();
+            assert_eq!(
+                invoke(&main, "estate_transfer", target(&gateway), local).unwrap_err()["code"],
+                "STALE_GENERATION"
+            );
+            std::fs::write(staged_zip, original).unwrap();
+            assert_eq!(
+                invoke(
+                    &main,
+                    "estate_review_accept",
+                    json!({"current":current}),
+                    local
+                )
+                .unwrap_err()["code"],
+                "STALE_GENERATION"
+            );
         }
         assert_eq!(
             invoke(
@@ -2837,7 +3003,10 @@ async fn estate_stage_review<R: tauri::Runtime>(
     selection: vz_pack::estate_pack::EstateSelection,
     card_edits: vz_pack::estate_pack::CardEdits,
     sample_choice: Option<vz_pack::estate_pack::SampleChoice>,
-) -> Result<vz_pack::listing_commands::EstateReviewReference, vz_pack::listing_commands::ListingFailure> {
+) -> Result<
+    vz_pack::listing_commands::EstateReviewReference,
+    vz_pack::listing_commands::ListingFailure,
+> {
     use tauri::Manager;
     use vz_pack::listing_commands;
     let policy = vz_pack::listing_policy::system();
@@ -2847,18 +3016,30 @@ async fn estate_stage_review<R: tauri::Runtime>(
         Ok(vz_pack::review_build::EstateBuildContext {
             worker: vz_core::worker::executable()?,
             scanner_resource: estate_scan_runtime(&app)?,
-            pdfium: app.path().resource_dir().ok().map(|dir| dir.join("assets/pdfium/lib/libpdfium.dylib")),
+            pdfium: app
+                .path()
+                .resource_dir()
+                .ok()
+                .map(|dir| dir.join("assets/pdfium/lib/libpdfium.dylib")),
         })
-    })().map_err(estate_failure)?;
+    })()
+    .map_err(estate_failure)?;
     let jobs = app.state::<EstateJobs>();
     let cancel = tokio_util::sync::CancellationToken::new();
     let id = uuid::Uuid::new_v4();
     {
         let mut current = jobs.current.lock().unwrap();
         if current.is_some() {
-            return Err(listing_commands::ListingFailure::from(anyhow::anyhow!("An estate job is already running")));
+            return Err(listing_commands::ListingFailure::from(anyhow::anyhow!(
+                "An estate job is already running"
+            )));
         }
-        *current = Some(EstateJob { id, generation, cancel: cancel.clone(), kind: EstateJobKind::Stage });
+        *current = Some(EstateJob {
+            id,
+            generation,
+            cancel: cancel.clone(),
+            kind: EstateJobKind::Stage,
+        });
     }
     let cleanup = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -2875,14 +3056,26 @@ async fn estate_stage_review<R: tauri::Runtime>(
         let _reset = Reset(cleanup, id);
         let check = || -> anyhow::Result<()> {
             lease.check(policy)?;
-            anyhow::ensure!(!cancel.is_cancelled(), "Estate review preparation cancelled");
+            anyhow::ensure!(
+                !cancel.is_cancelled(),
+                "Estate review preparation cancelled"
+            );
             Ok(())
         };
         listing_commands::estate_stage_review(
-            policy, &store, generation, selection, card_edits, sample_choice.unwrap_or_default(), context, &check,
+            policy,
+            &store,
+            generation,
+            selection,
+            card_edits,
+            sample_choice.unwrap_or_default(),
+            context,
+            &check,
         )
-        .map_err(estate_failure)
-    }).await.map_err(|error| estate_failure(error.into()))?
+        .map_err(listing_commands::ListingFailure::from)
+    })
+    .await
+    .map_err(|error| estate_failure(error.into()))?
 }
 
 #[tauri::command]
@@ -2893,8 +3086,13 @@ fn estate_stage_cancel(
     let policy = vz_pack::listing_policy::system();
     let lease = estate_policy(policy).map_err(|error| estate_failure(error.into()))?;
     let jobs = jobs.current.lock().unwrap();
-    lease.check(policy).map_err(|error| estate_failure(error.into()))?;
-    if let Some(job) = jobs.as_ref().filter(|job| job.generation == generation && job.kind == EstateJobKind::Stage) {
+    lease
+        .check(policy)
+        .map_err(|error| estate_failure(error.into()))?;
+    if let Some(job) = jobs
+        .as_ref()
+        .filter(|job| job.generation == generation && job.kind == EstateJobKind::Stage)
+    {
         job.cancel.cancel();
         Ok(true)
     } else {
@@ -2909,7 +3107,10 @@ async fn estate_review_preview<R: tauri::Runtime>(
     member: usize,
     sample: bool,
 ) -> Result<vz_pack::listing_commands::EstatePreview, vz_pack::listing_commands::ListingFailure> {
-    with_estate_review(app, move |policy, store| vz_pack::listing_commands::estate_preview(policy, store, &current, member, sample)).await
+    with_estate_review(app, move |policy, store| {
+        vz_pack::listing_commands::estate_preview(policy, store, &current, member, sample)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2917,7 +3118,10 @@ async fn estate_review_accept<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     current: vz_pack::review_store::CurrentReview,
 ) -> Result<vz_pack::review::ListingReview, vz_pack::listing_commands::ListingFailure> {
-    with_estate_review(app, move |policy, store| vz_pack::listing_commands::estate_accept(policy, store, &current)).await
+    with_estate_review(app, move |policy, store| {
+        vz_pack::listing_commands::estate_accept(policy, store, &current)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2925,7 +3129,10 @@ async fn estate_review_invalidate<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     current: vz_pack::review_store::CurrentReview,
 ) -> Result<(), vz_pack::listing_commands::ListingFailure> {
-    with_estate_review(app, move |policy, store| vz_pack::listing_commands::estate_invalidate(policy, store, &current)).await
+    with_estate_review(app, move |policy, store| {
+        vz_pack::listing_commands::estate_invalidate(policy, store, &current)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2936,12 +3143,18 @@ async fn estate_transfer<R: tauri::Runtime>(
 ) -> Result<serde_json::Value, vz_pack::listing_commands::ListingFailure> {
     with_estate_review(app, move |policy, store| {
         vz_pack::listing_commands::estate_transfer(policy, store, &current, target)
-    }).await
+    })
+    .await
 }
 
 async fn with_estate_review<R: tauri::Runtime, T: Send + 'static>(
     app: tauri::AppHandle<R>,
-    run: impl FnOnce(&vz_pack::listing_policy::ListingPolicy, &vz_pack::review_store::ReviewStore) -> anyhow::Result<T> + Send + 'static,
+    run: impl FnOnce(
+            &vz_pack::listing_policy::ListingPolicy,
+            &vz_pack::review_store::ReviewStore,
+        ) -> anyhow::Result<T>
+        + Send
+        + 'static,
 ) -> Result<T, vz_pack::listing_commands::ListingFailure> {
     let policy = vz_pack::listing_policy::system();
     let lease = estate_policy(policy).map_err(|error| estate_failure(error.into()))?;
@@ -2952,5 +3165,7 @@ async fn with_estate_review<R: tauri::Runtime, T: Send + 'static>(
             run(policy, &store)
         };
         use_review().map_err(estate_failure)
-    }).await.map_err(|error| estate_failure(error.into()))?
+    })
+    .await
+    .map_err(|error| estate_failure(error.into()))?
 }

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::Path,
 };
 use uuid::Uuid;
@@ -20,9 +20,9 @@ use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 pub const ZIP_NAME: &str = "estate.zip";
 const CARD_NAME: &str = "data-card.json";
 const INDEX_NAME: &str = "member-index.json";
-pub(crate) const MAX_ITEMS: usize = 10_000;
+pub(crate) const MAX_ITEMS: usize = crate::review_store::MAX_FILES - 2;
 pub(crate) const MAX_SAMPLE_BYTES: usize = 64 * 1024 * 1024;
-pub(crate) const MAX_DERIVED_BYTES: u64 = 512 * 1024 * 1024;
+pub(crate) const MAX_DERIVED_BYTES: u64 = crate::review_store::MAX_BYTES;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +30,8 @@ pub struct EstateSelection {
     pub item_ids: BTreeSet<i64>,
     #[serde(default)]
     pub destination_scope: Option<String>,
+    #[serde(default)]
+    pub identity_terms: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -57,7 +59,11 @@ pub enum SampleChoice {
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SampleCommitment {
     None,
-    Standalone { name: SampleName, size: u64, sha256: Sha256 },
+    Standalone {
+        name: SampleName,
+        size: u64,
+        sha256: Sha256,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,7 +84,12 @@ impl SampleName {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AuthorityRole { Administrator, Liquidator, Trustee, Broker }
+pub enum AuthorityRole {
+    Administrator,
+    Liquidator,
+    Trustee,
+    Broker,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -103,17 +114,44 @@ impl AuthorityStamp {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum SourceFormat { Txt, Md, Markdown, Html, Htm, Docx, Pptx, Xlsx, Csv, Eml, Mbox, Pdf, Png, Jpg, Jpeg, Tif, Tiff }
+pub enum SourceFormat {
+    Txt,
+    Md,
+    Markdown,
+    Html,
+    Htm,
+    Docx,
+    Pptx,
+    Xlsx,
+    Csv,
+    Eml,
+    Mbox,
+    Pdf,
+    Png,
+    Jpg,
+    Jpeg,
+    Tif,
+    Tiff,
+}
 
 impl SourceFormat {
     pub(crate) fn parse(format: &str) -> Result<Self> {
-        Ok(serde_json::from_value(serde_json::Value::String(format.into()))?)
+        Ok(serde_json::from_value(serde_json::Value::String(
+            format.into(),
+        ))?)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum FindingCategory { Person, Email, Phone, NationalId, Iban, Address }
+pub enum FindingCategory {
+    Person,
+    Email,
+    Phone,
+    NationalId,
+    Iban,
+    Address,
+}
 
 impl FindingCategory {
     pub(crate) fn from_entity(entity: estate_scan::Entity) -> Option<Self> {
@@ -133,7 +171,10 @@ impl FindingCategory {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ScanOutcome { NoFindings, FindingsReviewed }
+pub enum ScanOutcome {
+    NoFindings,
+    FindingsReviewed,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -164,7 +205,11 @@ pub struct DataCard {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum MemberKind { Document, Message, Table }
+pub enum MemberKind {
+    Document,
+    Message,
+    Table,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -186,6 +231,34 @@ pub struct MemberIndex {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ZipCommitment {
+    pub name: String,
+    pub size: u64,
+    pub sha256: Sha256,
+}
+
+impl From<StagedArtifact> for ZipCommitment {
+    fn from(file: StagedArtifact) -> Self {
+        Self {
+            name: file.artifact,
+            size: file.size,
+            sha256: file.sha256,
+        }
+    }
+}
+
+impl ZipCommitment {
+    pub(crate) fn staged(&self) -> StagedArtifact {
+        StagedArtifact {
+            artifact: self.name.clone(),
+            size: self.size,
+            sha256: self.sha256.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EstateProfile {
     pub inventory_generation: Uuid,
     pub scan_run: Uuid,
@@ -193,7 +266,7 @@ pub struct EstateProfile {
     pub authority_revision: Sha256,
     pub selection_sha256: Sha256,
     pub local_manifest_sha256: Sha256,
-    pub zip: StagedArtifact,
+    pub zip: ZipCommitment,
     pub card: DataCard,
     pub sample: SampleCommitment,
 }
@@ -207,6 +280,7 @@ pub(crate) struct MemberLedger {
     pub size: u64,
     pub sha256: Sha256,
     pub transforms: BTreeMap<String, EstateCsvTransform>,
+    pub text_lengths: Vec<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -216,15 +290,20 @@ pub(crate) struct EstateLedger {
     pub members: Vec<MemberLedger>,
     pub sample: Option<MemberLedger>,
     pub sample_transform_count: u64,
+    pub identity_terms: Vec<String>,
 }
 
 pub(crate) fn hash(bytes: &[u8]) -> Result<Sha256> {
-    estate_scan::hash(bytes).try_into().map_err(anyhow::Error::msg)
+    estate_scan::hash(bytes)
+        .try_into()
+        .map_err(anyhow::Error::msg)
 }
 
 pub(crate) fn check_text(value: &str) -> Result<()> {
     ensure!(
-        !value.chars().any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n')),
+        !value
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n')),
         "Estate text contains unsupported control characters"
     );
     Ok(())
@@ -240,8 +319,11 @@ pub(crate) fn table_bytes(
     for (row, cells) in rows.iter().enumerate() {
         let mut values = Vec::with_capacity(cells.len());
         for (col, value) in cells.iter().enumerate() {
-            check_text(value)?;
-            let unit = Unit { location: cell_location(row, col), value: value.clone() };
+            ensure!(!value.contains('\0'), "Estate CSV contains NUL");
+            let unit = Unit {
+                location: cell_location(row, col),
+                value: value.clone(),
+            };
             let (record, value) = EstateCsvTransform::record(generation, &unit);
             count += u64::from(value != unit.value);
             values.push(value);
@@ -256,24 +338,67 @@ fn cell_location(row: usize, column: usize) -> String {
     format!("csv/row/{}/cell/{}", row + 1, column + 1)
 }
 
-pub(crate) fn decoded_units(bytes: &[u8], kind: MemberKind) -> Result<Vec<Unit>> {
-    if kind == MemberKind::Table {
+fn decoded_units(bytes: &[u8], member: &MemberLedger) -> Result<Vec<Unit>> {
+    if member.entry.kind == MemberKind::Table {
+        ensure!(
+            member.text_lengths.is_empty(),
+            "CSV member has text offsets"
+        );
         return Ok(estate_csv::decode(bytes)?
             .into_iter()
             .enumerate()
-            .flat_map(|(r, row)| row.into_iter().enumerate().map(move |(c, value)| Unit {
-                location: cell_location(r,c), value,
-            })).collect());
+            .flat_map(|(r, row)| {
+                row.into_iter().enumerate().map(move |(c, value)| Unit {
+                    location: cell_location(r, c),
+                    value,
+                })
+            })
+            .collect());
     }
     let value = std::str::from_utf8(bytes)?;
     check_text(value)?;
-    Ok(vec![Unit { location: "text".into(), value: value.to_owned() }])
+    ensure!(
+        !member.text_lengths.is_empty() && member.transforms.is_empty(),
+        "Text member has no exact projection layout"
+    );
+    let mut offset = 0usize;
+    let mut units = Vec::new();
+    for (index, &len) in member.text_lengths.iter().enumerate() {
+        if index != 0 {
+            ensure!(
+                bytes.get(offset) == Some(&b'\n'),
+                "Missing TXT unit delimiter"
+            );
+            offset += 1;
+        }
+        let end = offset
+            .checked_add(len)
+            .context("TXT unit length overflow")?;
+        units.push(Unit {
+            location: text_location(index),
+            value: value
+                .get(offset..end)
+                .context("Invalid TXT unit span")?
+                .to_owned(),
+        });
+        offset = end;
+    }
+    ensure!(offset == bytes.len(), "Unexpected TXT readback bytes");
+    Ok(units)
 }
 
-pub(crate) fn artifact(path: &Path, name: &str, check: &dyn Fn() -> Result<()>) -> Result<StagedArtifact> {
+pub(crate) fn artifact(
+    path: &Path,
+    name: &str,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<StagedArtifact> {
     let (size, sha256) = crate::hash_reader(File::open(path)?, check)?;
     ensure!(size > 0, "Empty estate artifact");
-    Ok(StagedArtifact { artifact: name.into(), size, sha256: sha256.try_into().map_err(anyhow::Error::msg)? })
+    Ok(StagedArtifact {
+        artifact: name.into(),
+        size,
+        sha256: sha256.try_into().map_err(anyhow::Error::msg)?,
+    })
 }
 
 pub(crate) fn write_zip(
@@ -285,7 +410,10 @@ pub(crate) fn write_zip(
 ) -> Result<()> {
     let mut writer = ZipWriter::new(target);
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-    for (name, value) in [(CARD_NAME, serde_json::to_value(card)?), (INDEX_NAME, serde_json::to_value(index)?)] {
+    for (name, value) in [
+        (CARD_NAME, serde_json::to_value(card)?),
+        (INDEX_NAME, serde_json::to_value(index)?),
+    ] {
         writer.start_file(name, options)?;
         writer.write_all(&serde_json::to_vec(&value)?)?;
     }
@@ -297,7 +425,9 @@ pub(crate) fn write_zip(
         loop {
             check()?;
             let got = source.read(&mut buf)?;
-            if got == 0 { break; }
+            if got == 0 {
+                break;
+            }
             writer.write_all(&buf[..got])?;
         }
     }
@@ -313,42 +443,144 @@ pub(crate) fn verify_zip(
     check: &dyn Fn() -> Result<()>,
     mut inspect: impl FnMut(&MemberLedger, Vec<Unit>, EstateSurface) -> Result<()>,
 ) -> Result<()> {
-    let index = MemberIndex { version: 1, members: ledger.members.iter().map(|member| member.entry.clone()).collect() };
-    let messages: BTreeSet<_> = index.members.iter().filter(|entry| entry.kind == MemberKind::Message).map(|entry| entry.name.as_str()).collect();
+    let index = MemberIndex {
+        version: 1,
+        members: ledger
+            .members
+            .iter()
+            .map(|member| member.entry.clone())
+            .collect(),
+    };
+    let mut messages = BTreeSet::new();
     let mut expected = BTreeMap::new();
     for (i, member) in ledger.members.iter().enumerate() {
         let entry = &member.entry;
         ensure!(
             entry.name == member_name(i, entry.kind)
-                && entry.parent_message.as_deref().is_none_or(|name| name != entry.name && messages.contains(name))
+                && entry
+                    .parent_message
+                    .as_deref()
+                    .is_none_or(|name| name != entry.name && messages.contains(name))
                 && expected.insert(entry.name.as_str(), member).is_none(),
             "Invalid neutral member or parent link"
         );
+        if entry.kind == MemberKind::Message {
+            messages.insert(entry.name.as_str());
+        }
     }
+    let mut layout = File::open(path)?;
     let mut archive = ZipArchive::new(File::open(path)?)?;
-    ensure!(archive.len() == expected.len() + 2 && archive.offset() == 0, "Unexpected estate ZIP membership");
-    let mut json = BTreeMap::from([(CARD_NAME, serde_json::to_value(card)?), (INDEX_NAME, serde_json::to_value(index)?)]);
+    let count = expected.len() + 2;
+    ensure!(
+        archive.len() == count
+            && archive.offset() == 0
+            && archive.comment().is_empty()
+            && archive.zip64_comment().is_none(),
+        "Unexpected estate ZIP membership"
+    );
+    verify_directory_end(&mut layout, archive.central_directory_start(), count)?;
+    let mut next_local = 0;
+    let mut next_central = archive.central_directory_start();
+    let mut json = BTreeMap::from([
+        (CARD_NAME, serde_json::to_value(card)?),
+        (INDEX_NAME, serde_json::to_value(index)?),
+    ]);
     for i in 0..archive.len() {
         check()?;
         let entry = archive.by_index(i)?;
-        ensure!(entry.is_file() && !entry.is_symlink() && entry.enclosed_name().is_some(), "Unsafe estate ZIP member");
+        ensure!(
+            entry.is_file() && !entry.is_symlink() && entry.enclosed_name().is_some(),
+            "Unsafe estate ZIP member"
+        );
         let name = std::str::from_utf8(entry.name_raw())?;
+        ensure!(
+            entry.header_start() == next_local && entry.central_header_start() == next_central,
+            "ZIP contains a hidden, duplicate or reordered entry"
+        );
+        // ZIP's decoded index coalesces duplicate central names. Check the
+        // physical header layout and the name in both copies as well.
+        layout.seek(SeekFrom::Start(next_local))?;
+        let mut header = [0; 30];
+        layout.read_exact(&mut header)?;
+        let name_len = usize::from(u16::from_le_bytes([header[26], header[27]]));
+        ensure!(
+            header[..4] == *b"PK\x03\x04"
+                && name_len == name.len()
+                && header[28..30] == [0, 0]
+                && entry.data_start() == next_local + 30 + name_len as u64,
+            "Unexpected local ZIP header"
+        );
+        let mut local_name = vec![0; name_len];
+        layout.read_exact(&mut local_name)?;
+        ensure!(
+            local_name == name.as_bytes(),
+            "Local ZIP member name mismatch"
+        );
+        next_local = entry
+            .data_start()
+            .checked_add(entry.compressed_size())
+            .context("ZIP size overflow")?;
+        next_central += 46 + name_len as u64;
         if let Some(value) = json.remove(name) {
             let limit = serde_json::to_vec(&value)?.len() as u64;
             ensure!(entry.size() == limit, "Estate ZIP JSON length mismatch");
             let mut bytes = Vec::new();
             entry.take(limit + 1).read_to_end(&mut bytes)?;
-            ensure!(serde_json::to_vec(&value)? == bytes, "Estate ZIP JSON mismatch");
+            ensure!(
+                serde_json::to_vec(&value)? == bytes,
+                "Estate ZIP JSON mismatch"
+            );
         } else {
-            let member = expected.remove(name).context("Unexpected or duplicate ZIP member")?;
-            ensure!(entry.size() == member.size && member.size <= MAX_DERIVED_BYTES, "Estate ZIP member size mismatch");
+            let member = expected
+                .remove(name)
+                .context("Unexpected or duplicate ZIP member")?;
+            ensure!(
+                entry.size() == member.size && member.size <= MAX_DERIVED_BYTES,
+                "Estate ZIP member size mismatch"
+            );
             let mut bytes = Vec::new();
             entry.take(member.size + 1).read_to_end(&mut bytes)?;
-            ensure!(bytes.len() as u64 == member.size && hash(&bytes)? == member.sha256, "Estate ZIP member digest mismatch");
-            inspect_member(member, &bytes, generation, EstateSurface::DerivedPackage, &mut inspect)?;
+            ensure!(
+                bytes.len() as u64 == member.size && hash(&bytes)? == member.sha256,
+                "Estate ZIP member digest mismatch"
+            );
+            inspect_member(
+                member,
+                &bytes,
+                generation,
+                EstateSurface::DerivedPackage,
+                &mut inspect,
+            )?;
         }
     }
-    ensure!(json.is_empty() && expected.is_empty(), "Missing estate ZIP member");
+    ensure!(
+        json.is_empty()
+            && expected.is_empty()
+            && next_local == archive.central_directory_start()
+            && next_central == layout.metadata()?.len() - 22,
+        "Missing member or unexpected ZIP bytes"
+    );
+    Ok(())
+}
+
+fn verify_directory_end(file: &mut File, directory: u64, count: usize) -> Result<()> {
+    // C3 writes a small, single-disk archive with no comment or ZIP64 records.
+    let end = file.seek(SeekFrom::End(-22))?;
+    let mut bytes = [0; 22];
+    file.read_exact(&mut bytes)?;
+    let short = |at| u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap());
+    let long = |at| u64::from(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()));
+    ensure!(
+        bytes[..4] == *b"PK\x05\x06"
+            && short(4) == 0
+            && short(6) == 0
+            && usize::from(short(8)) == count
+            && usize::from(short(10)) == count
+            && long(16) == directory
+            && directory + long(12) == end
+            && short(20) == 0,
+        "Invalid estate ZIP directory or duplicate entry"
+    );
     Ok(())
 }
 
@@ -359,15 +591,28 @@ pub(crate) fn inspect_member(
     surface: EstateSurface,
     inspect: &mut impl FnMut(&MemberLedger, Vec<Unit>, EstateSurface) -> Result<()>,
 ) -> Result<()> {
-    let units = decoded_units(bytes, member.entry.kind)?;
+    if surface == EstateSurface::Sample {
+        check_text(std::str::from_utf8(bytes)?)?;
+    }
+    let units = decoded_units(bytes, member)?;
     if member.entry.kind == MemberKind::Table {
-        ensure!(units.len() == member.transforms.len(), "CSV transform ledger mismatch");
+        ensure!(
+            units.len() == member.transforms.len(),
+            "CSV transform ledger mismatch"
+        );
         for unit in &units {
-            member.transforms.get(&unit.location).context("Missing CSV transform")?
+            member
+                .transforms
+                .get(&unit.location)
+                .context("Missing CSV transform")?
                 .verify(generation, &unit.location, &unit.value)?;
         }
     }
     inspect(member, units, surface)
+}
+
+pub(crate) fn text_location(position: usize) -> String {
+    format!("text/{}", position + 1)
 }
 
 pub(crate) fn member_name(position: usize, kind: MemberKind) -> String {
@@ -375,5 +620,168 @@ pub(crate) fn member_name(position: usize, kind: MemberKind) -> String {
         format!("member-{:06}.csv", position + 1)
     } else {
         format!("member-{:06}.txt", position + 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use vz_core::estate_inventory::Unit;
+
+    fn card(size: u64, count: u64) -> DataCard {
+        let stamp = AuthorityStamp::fixture().unwrap();
+        DataCard {
+            version: 1,
+            description: "Données vérifiées".into(),
+            source_description: "Table fixture".into(),
+            document_count: 0,
+            table_count: 1,
+            derived_bytes: size,
+            date_from: None,
+            date_until: None,
+            formats: BTreeSet::from([SourceFormat::Csv]),
+            scan_outcome: ScanOutcome::NoFindings,
+            finding_categories: BTreeSet::new(),
+            findings: 0,
+            redactions: 0,
+            exclusions: 0,
+            retentions: 0,
+            csv_transform_rule: estate_csv::RULE.into(),
+            csv_transform_count: count,
+            role: stamp.role,
+            authority_statement: stamp.authority_statement,
+            authority_document_sha256: stamp.authority_document_sha256,
+        }
+    }
+
+    #[test]
+    fn estate_zip_card_index_and_decoded_cells_roundtrip() {
+        let work = tempfile::tempdir().unwrap();
+        let generation = Uuid::new_v4();
+        let records = [
+            vec!["=header".into(), "0001".into(), "é".into()],
+            vec![" +44".into(), "\ttext".into(), "\rtext".into()],
+            vec![
+                "'literal".into(),
+                "a,\"b\"\r\nc".into(),
+                "\u{1f}@value".into(),
+            ],
+        ];
+        let (bytes, transforms, count) = table_bytes(generation, &records).unwrap();
+        assert_eq!(count, 5);
+        let entry = IndexEntry {
+            name: member_name(0, MemberKind::Table),
+            kind: MemberKind::Table,
+            content_date: None,
+            parent_message: None,
+        };
+        let index = MemberIndex {
+            version: 1,
+            members: vec![entry.clone()],
+        };
+        let ledger = EstateLedger {
+            pack_id: Uuid::new_v4(),
+            members: vec![MemberLedger {
+                item_id: 1,
+                source_path: work.path().join("private.csv"),
+                entry: entry.clone(),
+                size: bytes.len() as u64,
+                sha256: hash(&bytes).unwrap(),
+                transforms,
+                text_lengths: Vec::new(),
+            }],
+            sample: None,
+            sample_transform_count: 0,
+            identity_terms: Vec::new(),
+        };
+        fs::write(work.path().join(&entry.name), &bytes).unwrap();
+        let card = card(bytes.len() as u64, count);
+        let zip = work.path().join(ZIP_NAME);
+        write_zip(
+            File::create(&zip).unwrap(),
+            work.path(),
+            &card,
+            &index,
+            &|| Ok(()),
+        )
+        .unwrap();
+        let verify = |path: &Path| {
+            verify_zip(
+                path,
+                &card,
+                &ledger,
+                generation,
+                &|| Ok(()),
+                |member, units, _| {
+                    let values = units
+                        .iter()
+                        .map(|Unit { location, value }| {
+                            assert!(!estate_csv::needs_estate_csv_prefix(value));
+                            member.transforms[location]
+                                .verify(generation, location, value)
+                                .unwrap()
+                                .0
+                                .to_owned()
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        values,
+                        records.iter().flatten().cloned().collect::<Vec<_>>()
+                    );
+                    Ok(())
+                },
+            )
+        };
+        verify(&zip).unwrap();
+        let decoded = serde_json::to_value(&card).unwrap();
+        assert_eq!(decoded["csv_transform_rule"], "formula-apostrophe-v1");
+        assert_eq!(decoded["csv_transform_count"], 5);
+        assert!(decoded.get("valid_until").is_none());
+        assert!(!serde_json::to_string(&index)
+            .unwrap()
+            .contains("private.csv"));
+
+        let original = fs::read(&zip).unwrap();
+        let end = original.len() - 22;
+        let central = u32::from_le_bytes(original[end + 16..end + 20].try_into().unwrap()) as usize;
+        let record_size = 46 + CARD_NAME.len();
+        let mut duplicate = original.clone();
+        duplicate.splice(
+            end..end,
+            original[central..central + record_size].iter().copied(),
+        );
+        let end = end + record_size;
+        duplicate[end + 8..end + 12].copy_from_slice(&[4, 0, 4, 0]);
+        duplicate[end + 12..end + 16].copy_from_slice(&((end - central) as u32).to_le_bytes());
+        fs::write(&zip, duplicate).unwrap();
+        assert!(
+            verify(&zip).is_err(),
+            "duplicate central entries must be rejected"
+        );
+
+        for unexpected in [
+            "nested/member-000001.csv",
+            "../member-000001.csv",
+            "original.xlsx",
+        ] {
+            let mut writer = ZipWriter::new(File::create(&zip).unwrap());
+            for (name, value) in [
+                (CARD_NAME, serde_json::to_vec(&card).unwrap()),
+                (INDEX_NAME, serde_json::to_vec(&index).unwrap()),
+                (unexpected, bytes.clone()),
+            ] {
+                writer
+                    .start_file(name, SimpleFileOptions::default())
+                    .unwrap();
+                writer.write_all(&value).unwrap();
+            }
+            writer.finish().unwrap();
+            assert!(verify(&zip).is_err(), "{unexpected} must be rejected");
+        }
+        let mut appended = original;
+        appended.extend_from_slice(b"trailing bytes");
+        fs::write(&zip, appended).unwrap();
+        assert!(verify(&zip).is_err());
     }
 }

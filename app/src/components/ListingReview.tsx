@@ -256,7 +256,246 @@ export function EstateScanReview({ generation }: { generation: string }) {
         <td>{row.reason ?? estateEntities[row.entity ?? ""] ?? "Review required"}</td>
       </tr>)}</tbody>
     </table>}
+    {page?.state === "complete" && page.run && <EstatePackageReview key={page.run} generation={generation} />}
     {cursor !== null && <button onClick={() => setCursor(null)}>First findings</button>}
     {page?.next_cursor != null && <button onClick={() => setCursor(page.next_cursor)}>More findings</button>}
+  </section>;
+}
+
+type EstateInventoryChoice = {
+  item_id: number;
+  root_id: number;
+  source_path?: string;
+  relative_path?: string;
+  format: string;
+  kind: string;
+  ordinal?: number;
+  content_date: number | null;
+  mime_part: number[];
+};
+type EstateChoices = { rows: EstateInventoryChoice[]; next_cursor: number | null };
+type EstateCard = Record<string, unknown> & { document_count: number; table_count: number; scan_outcome: string };
+type EstateReviewResult = {
+  current: Current;
+  review: Review & { estate: { card: EstateCard; zip: { size: number; sha256: string }; sample: { mode: "none" | "standalone"; name?: string; sha256?: string } } };
+  member_index: { version: number; members: { name: string; kind: string; parent_message?: string; content_date?: string }[] };
+};
+type EstateMember = { name: string; value: string; next_member: number | null; sample_transform_count: number };
+type EstateFilters = { root: string; folder: string; format: string; from: string; until: string; findingIds: string };
+
+const blankEstateFilters: EstateFilters = { root: "", folder: "", format: "", from: "", until: "", findingIds: "" };
+
+function EstatePackageReview({generation}: {generation: string}) {
+  const [filters, setFilters] = useState(blankEstateFilters);
+  const [query, setQuery] = useState(blankEstateFilters);
+  const [choices, setChoices] = useState<EstateChoices>();
+  const [cursor, setCursor] = useState<number | null>(null);
+  const [selection, setSelection] = useState<EstateInventoryChoice[]>([]);
+  const [description, setDescription] = useState("");
+  const [sourceDescription, setSourceDescription] = useState("");
+  const [identityTerms, setIdentityTerms] = useState("");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateUntil, setDateUntil] = useState("");
+  const [sample, setSample] = useState("");
+  const [table, setTable] = useState("");
+  const [result, setResult] = useState<EstateReviewResult>();
+  const [member, setMember] = useState<EstateMember>();
+  const [memberNumber, setMemberNumber] = useState(0);
+  const [confirmed, setConfirmed] = useState(false);
+  const [working, setWorking] = useState<"stage" | "accept" | "transfer" | "preview" | "edit">();
+  const [route, setRoute] = useState<"package" | "gateway" | "bucket">("package");
+  const [destination, setDestination] = useState("");
+  const [bucket, setBucket] = useState("");
+  const [region, setRegion] = useState("");
+  const [error, setError] = useState("");
+  const [receipt, setReceipt] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    const after = query.from ? Date.parse(query.from) / 1000 : null;
+    const before = query.until ? Date.parse(query.until) / 1000 + 86399 : null;
+    void invoke<EstateChoices>("estate_inventory_page", {
+      generation, cursor, filters: {
+        status: "extracted", root_id: query.root ? Number(query.root) : null,
+        folder: query.folder || null, format: query.format.trim().toLowerCase() || null,
+        content_from: after, content_to: before,
+      },
+    }).then(page => { if (active) setChoices(page); })
+      .catch(cause => { if (active) setError(failure(cause)); });
+    return () => { active = false; };
+  }, [generation, cursor, query]);
+
+  async function stage() {
+    setWorking("stage"); setError(""); setReceipt("");
+    try {
+      const staged = await invoke<EstateReviewResult>("estate_stage_review", {
+        generation, selection: {item_ids: selection.map(row => row.item_id), identity_terms: identityTerms.split(/\r?\n/).map(term => term.trim()).filter(Boolean)},
+        cardEdits: {description, source_description: sourceDescription, date_from: dateFrom || null, date_until: dateUntil || null},
+        sampleChoice: sample ? {mode: "standalone", item_id: Number(sample), table: table ? Number(table) : null} : {mode: "none"},
+      });
+      setResult(staged); setMember(undefined); setMemberNumber(0); setConfirmed(false);
+    } catch (cause) {
+      setError(failure(cause));
+    } finally { setWorking(undefined); }
+  }
+
+  async function edit() {
+    if (!result) return;
+    setWorking("edit"); setError("");
+    try {
+      await invoke("estate_review_invalidate", {current: result.current});
+      setResult(undefined); setMember(undefined); setConfirmed(false); setReceipt("");
+    } catch (cause) {
+      if (typeof cause === "object" && cause && "code" in cause && cause.code === "STALE_GENERATION") {
+        setResult(undefined); setMember(undefined); setConfirmed(false); setReceipt("");
+      } else {
+        setError(failure(cause));
+      }
+    } finally { setWorking(undefined); }
+  }
+
+  async function preview(index: number, publicSample = false) {
+    if (!result) return;
+    setWorking("preview"); setError("");
+    try {
+      const view = await invoke<EstateMember>("estate_review_preview", {
+        current: result.current, member: index, sample: publicSample,
+      });
+      setMember(view); setMemberNumber(index);
+    } catch (cause) { setError(failure(cause)); }
+    finally { setWorking(undefined); }
+  }
+
+  async function accept() {
+    if (!result || !confirmed) return;
+    setWorking("accept"); setError("");
+    try {
+      const review = await invoke<EstateReviewResult["review"]>("estate_review_accept", {current: result.current});
+      setResult({...result, review});
+    } catch (cause) { setError(failure(cause)); }
+    finally { setWorking(undefined); }
+  }
+
+  async function transfer() {
+    if (!result?.review.accepted_review_hash) return;
+    setWorking("transfer"); setError(""); setReceipt("");
+    try {
+      const target = route === "bucket"
+        ? {kind: route, endpoint: destination.trim(), bucket: bucket.trim(), region: region.trim()}
+        : route === "gateway"
+          ? {kind: route, gateway_source: destination.trim()}
+          : {kind: route, directory: destination.trim()};
+      const stored = await invoke<{destination: string}>("estate_transfer", {current: result.current, target});
+      setReceipt(stored.destination);
+    } catch (cause) { setError(failure(cause)); }
+    finally { setWorking(undefined); }
+  }
+
+  const findingIds = new Set(query.findingIds.split(/[,\s]+/).filter(Boolean).map(Number));
+  const rows = choices?.rows.filter(row => !findingIds.size || findingIds.has(row.item_id)) ?? [];
+  const selectedSample = selection.find(row => row.item_id === Number(sample));
+  const card = result?.review.estate.card;
+
+  function filterField(key: keyof EstateFilters, value: string) {
+    setFilters(previous => ({...previous, [key]: value}));
+  }
+
+  function toggle(row: EstateInventoryChoice, checked: boolean) {
+    if (!checked && Number(sample) === row.item_id) { setSample(""); setTable(""); }
+    setSelection(previous => checked ? [...previous, row] : previous.filter(item => item.item_id !== row.item_id));
+  }
+
+  return <section className="stack" aria-label="Reviewed estate package" aria-busy={!!working}>
+    <h3>Reviewed estate package</h3>
+    <p>This preview uses a fixture authority stamp. The ZIP contains reviewed derived text, table values, a data card and a member index.</p>
+    {error && <p role="alert">{error}</p>}
+    {!result && <>
+      <form className="stack" onSubmit={event => {
+        event.preventDefault(); setChoices(undefined); setCursor(null); setQuery({...filters});
+      }}>
+        <fieldset disabled={!!working}>
+          <legend>Filter inventory</legend>
+          <label>Folder within root<input value={filters.folder} onChange={event => filterField("folder", event.target.value)} /></label>
+          <label>Root number<input type="number" min="1" value={filters.root} onChange={event => filterField("root", event.target.value)} /></label>
+          <label>File extension<input value={filters.format} onChange={event => filterField("format", event.target.value)} /></label>
+          <label>Content date from<input type="date" value={filters.from} onChange={event => filterField("from", event.target.value)} /></label>
+          <label>Content date through<input type="date" value={filters.until} onChange={event => filterField("until", event.target.value)} /></label>
+          <label>Inventory IDs from the scan report<input value={filters.findingIds} onChange={event => filterField("findingIds", event.target.value)} /></label>
+          <button type="submit">Apply filters</button>
+        </fieldset>
+      </form>
+      <fieldset disabled={!!working}>
+        <legend>Items for the ZIP</legend>
+        {choices && rows.length === 0 && <p>No matching entries on this page.</p>}
+        {rows.map(row => <label key={row.item_id}>
+          <input type="checkbox" checked={selection.some(item => item.item_id === row.item_id)}
+            onChange={event => toggle(row, event.target.checked)} />
+          {row.source_path ?? row.relative_path ?? row.kind} · {row.kind} · {row.format} · item {row.item_id}
+        </label>)}
+        {cursor !== null && <button onClick={() => setCursor(null)}>First entries</button>}
+        {choices?.next_cursor != null && <button onClick={() => setCursor(choices.next_cursor)}>More entries</button>}
+        <p>{selection.length} selected</p>
+        {!!selection.length && <button onClick={() => { setSelection([]); setSample(""); setTable(""); }}>Clear selection</button>}
+      </fieldset>
+      <fieldset disabled={!!working}>
+        <legend>Data card</legend>
+        <label>Description<textarea value={description} onChange={event => setDescription(event.target.value)} /></label>
+        <label>Source description<textarea value={sourceDescription} onChange={event => setSourceDescription(event.target.value)} /></label>
+        <label>Private names to keep out of the release, one per line<textarea value={identityTerms} onChange={event => setIdentityTerms(event.target.value)} /></label>
+        <label>Reviewed date range start<input type="date" value={dateFrom} onChange={event => setDateFrom(event.target.value)} /></label>
+        <label>Reviewed date range end<input type="date" value={dateUntil} onChange={event => setDateUntil(event.target.value)} /></label>
+        <label>Standalone public sample<select value={sample} onChange={event => {setSample(event.target.value); setTable("");}}>
+          <option value="">None</option>
+          {selection.map(row => <option key={row.item_id} value={row.item_id}>{row.source_path ?? row.relative_path ?? row.kind} · item {row.item_id}</option>)}
+        </select></label>
+        {selectedSample?.format === "xlsx" && <label>Sheet number<input type="number" min="1" value={table} onChange={event => setTable(event.target.value)} /></label>}
+      </fieldset>
+      <button disabled={!!working || !selection.length} onClick={() => void stage()}>{working === "stage" ? "Verifying reviewed bytes…" : "Prepare exact preview"}</button>
+      {working === "stage" && <button onClick={() => {
+        void invoke("estate_stage_cancel", {generation}).catch(cause => setError(failure(cause)));
+      }}>Cancel preparation</button>}
+    </>}
+    {result && card && <>
+      <p>{card.document_count} documents and {card.table_count} tables. {card.scan_outcome === "no_findings" ? "No findings in scanned content." : "Scan findings were reviewed."}</p>
+      <p>ZIP SHA-256 <code>{result.review.estate.zip.sha256}</code></p>
+      <details open><summary>Exact data card</summary><pre style={{whiteSpace: "pre-wrap"}}>{JSON.stringify(card, null, 2)}</pre></details>
+      <details><summary>Exact member index</summary><pre style={{whiteSpace: "pre-wrap"}}>{JSON.stringify(result.member_index, null, 2)}</pre></details>
+      <label>ZIP member<select value={memberNumber} disabled={!!working} onChange={event => void preview(Number(event.target.value))}>
+        {result.member_index.members.map((entry, i) => <option value={i} key={entry.name}>{entry.name}</option>)}
+      </select></label>
+      <button disabled={!!working} onClick={() => void preview(memberNumber)}>Read selected member</button>
+      {result.review.estate.sample.mode === "standalone" && <button disabled={!!working} onClick={() => void preview(0, true)}>
+        Read {result.review.estate.sample.name}
+      </button>}
+      {member && <>
+        <h4>{member.name}</h4>
+        {member.name === "sample.csv" && <p>{member.sample_transform_count} formula prefixes inserted in this sample.</p>}
+        <pre tabIndex={0} style={{whiteSpace: "pre-wrap", overflowWrap: "anywhere"}}>{member.value}</pre>
+      </>}
+      <label><input type="checkbox" checked={confirmed} disabled={!!working || !!result.review.accepted_review_hash}
+        onChange={event => setConfirmed(event.target.checked)} />I reviewed the exact ZIP contents, data card and sample choice.</label>
+      <button disabled={!!working || !confirmed || !!result.review.accepted_review_hash} onClick={() => void accept()}>Accept this exact generation</button>
+      <button disabled={!!working} onClick={() => void edit()}>Change selection or card</button>
+      {result.review.accepted_review_hash && <fieldset disabled={!!working}>
+        <legend>Export accepted ZIP</legend>
+        <label>Destination type<select value={route} onChange={event => {
+          const value = event.target.value;
+          if (value === "package" || value === "gateway" || value === "bucket") {
+            setRoute(value); setDestination(""); setReceipt("");
+          }
+        }}>
+          <option value="package">Local folder</option><option value="gateway">Paired Gateway folder</option><option value="bucket">Bucket</option>
+        </select></label>
+        <label>{route === "bucket" ? "Bucket endpoint" : "Full folder path"}<input value={destination}
+          onChange={event => {setDestination(event.target.value); setReceipt("");}} /></label>
+        {route === "bucket" && <>
+          <label>Bucket<input value={bucket} onChange={event => setBucket(event.target.value)} /></label>
+          <label>Signing region<input value={region} onChange={event => setRegion(event.target.value)} /></label>
+        </>}
+        <button disabled={!destination.trim() || (route === "bucket" && (!bucket.trim() || !region.trim()))}
+          onClick={() => void transfer()}>{working === "transfer" ? "Verifying destination…" : "Export and verify"}</button>
+      </fieldset>}
+      {receipt && <p role="status">Verified destination {receipt}</p>}
+    </>}
   </section>;
 }

@@ -1,0 +1,41 @@
+{
+  "sample_csv": "year,count\n2024,17\n",
+  "cases": [
+    {
+      "csv": "é,leading zeros\n\"hello, \"\"world\"\"\",0001\n",
+      "accepted": true
+    },
+    {
+      "csv": "label\r\n\"multiple\nlines\"\r\n",
+      "accepted": true
+    },
+    {
+      "csv": "label\n'=1\n' +44123\n'-1\n'@value\n",
+      "accepted": true
+    },
+    {
+      "csv": "label\n\"\telement\"\n",
+      "accepted": false
+    },
+    {
+      "csv": "label\n\"\relement\"\n",
+      "accepted": false
+    },
+    {
+      "csv": "label\n\"  +44123\"\n",
+      "accepted": false
+    },
+    {
+      "csv": "@header\nvalue\n",
+      "accepted": false
+    },
+    {
+      "csv": "label\n\"unclosed",
+      "accepted": false
+    },
+    {
+      "csv": "label\nvalue\"bad\n",
+      "accepted": false
+    }
+  ]
+}
