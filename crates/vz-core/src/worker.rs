@@ -74,6 +74,8 @@ pub struct EstateRequest {
     pub estate: crate::estate_inventory::ExtractionJob,
 }
 
+// Keep the request inline to avoid an extra allocation when decoding it.
+#[allow(clippy::large_enum_variant)]
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub enum IncomingRequest {

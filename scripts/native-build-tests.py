@@ -556,6 +556,15 @@ class NoticeGenerators(unittest.TestCase):
         spec = importlib.util.spec_from_file_location('notices', Path(__file__).with_name('native-generate-notices.py'))
         notices = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(notices)
+        worker_dependencies = {
+            'charset': '0.1.5',
+            'data-encoding': '2.11.1',
+            'mailparse': '0.16.1',
+            'quoted_printable': '0.5.1',
+        }
+        rust_notices = 'Rust licence\n' + ''.join(
+            f'- {name} {version}\n' for name, version in worker_dependencies.items())
+        worker_tree = ''.join(f'{name} v{version}\n' for name, version in worker_dependencies.items())
         for failing in range(4):
             with self.subTest(generator=failing), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
@@ -571,9 +580,9 @@ class NoticeGenerators(unittest.TestCase):
                     if len(calls) - 1 == failing:
                         raise subprocess.CalledProcessError(1, argv)
                     if '-o' in argv:
-                        Path(argv[argv.index('-o') + 1]).write_text('Rust licence\n- dependency 1.0\n')
+                        Path(argv[argv.index('-o') + 1]).write_text(rust_notices)
                     elif argv[:2] == ['cargo', 'tree']:
-                        return subprocess.CompletedProcess(argv, 0, stdout='dependency v1.0\n')
+                        return subprocess.CompletedProcess(argv, 0, stdout=worker_tree)
                     else:
                         kwargs['stdout'].write(b'licence')
 

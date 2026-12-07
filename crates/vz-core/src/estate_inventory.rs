@@ -122,6 +122,8 @@ pub struct Traversal {
     pub reason: Option<Status>,
 }
 
+// Keep rows inline to avoid a heap allocation for each inventory row emitted.
+#[allow(clippy::large_enum_variant)]
 pub enum Event {
     Row(Row),
     Traversal(Traversal),

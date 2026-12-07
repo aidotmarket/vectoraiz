@@ -116,13 +116,17 @@ pub(crate) fn extract_estate(
 ) -> Result<(Projection, bool)> {
     let (mut projection, needs_ocr) = extract_profile(kind, input, library, true)?;
     projection.nodes.retain(|node| {
-        !node.hidden
-            && !(kind == "pdf"
-                && ["(invisible render", "(off-page)", "(not-visible ActualText"]
-                    .iter()
-                    .any(|flag| node.kind.contains(flag)))
-            && (kind != "xlsx" || node.kind == "cached cell value")
-            && (!matches!(kind, "docx" | "pptx") || !node.kind.ends_with("alt text"))
+        if node.hidden {
+            return false;
+        }
+        match kind {
+            "pdf" => !["(invisible render", "(off-page)", "(not-visible ActualText"]
+                .iter()
+                .any(|flag| node.kind.contains(flag)),
+            "xlsx" => node.kind == "cached cell value",
+            "docx" | "pptx" => !node.kind.ends_with("alt text"),
+            _ => true,
+        }
     });
     Ok((projection, needs_ocr))
 }
