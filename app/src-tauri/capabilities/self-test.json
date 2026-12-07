@@ -49,6 +49,9 @@
     "allow-listing-invalidate",
     "allow-estate-inventory-start",
     "allow-estate-inventory-page",
-    "allow-estate-inventory-cancel"
+    "allow-estate-inventory-cancel",
+    "allow-estate-scan-start",
+    "allow-estate-scan-page",
+    "allow-estate-scan-cancel"
   ]
 }

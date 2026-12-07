@@ -4,6 +4,16 @@ fn main() {
         use vz_core::worker::IncomingRequest;
         let mut input = std::io::stdin().lock();
         let request = match vz_core::worker::read_frame(&mut input)? {
+            IncomingRequest::EstateScan(request) => {
+                drop(input);
+                // This reply has a separate, closed schema. Never emit Python diagnostics.
+                std::process::exit(i32::from(
+                    request
+                        .estate_scan
+                        .run_in_worker(std::io::stdout().lock())
+                        .is_err(),
+                ));
+            }
             IncomingRequest::Estate(request) => {
                 anyhow::ensure!(
                     cfg!(debug_assertions),

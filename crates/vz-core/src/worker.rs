@@ -79,8 +79,56 @@ pub struct EstateRequest {
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub enum IncomingRequest {
+    EstateScan(EstateScanRequest),
     Estate(EstateRequest),
     SearchOrSale(Request),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EstateScanRequest {
+    pub estate_scan: crate::estate_scan::EstateScanJob,
+}
+
+pub fn run_estate_scan(
+    worker: &Path,
+    job: crate::estate_scan::EstateScanJob,
+    check: impl Fn() -> Result<()>,
+) -> Result<crate::estate_scan::EstateScanResult> {
+    use crate::estate_scan::WorkerResult;
+    anyhow::ensure!(
+        cfg!(all(
+            target_os = "macos",
+            target_arch = "aarch64",
+            debug_assertions
+        )),
+        "Estate scanner requires the offline Apple Silicon worker"
+    );
+    let request = EstateScanRequest { estate_scan: job };
+    let mut frame = Vec::new();
+    write_frame(&mut frame, &request)?;
+    let (output, peak): (WorkerResult, _) = run_supervised(
+        command(worker),
+        Supervision {
+            memory_bytes: MEMORY_BYTES,
+            watchdog_bytes: MEMORY_BYTES,
+            office_label: Some("estate scan"),
+            projection: true,
+            estate_scan: true,
+            #[cfg(windows)]
+            pdfium_memory_status: false,
+        },
+        move |writer| Ok(writer.write_all(&frame)?),
+        Duration::from_secs(120),
+        true,
+        check,
+    )?;
+    match output {
+        WorkerResult::Complete(output) => request.estate_scan.checked_result(output, peak),
+        WorkerResult::RuntimeUnavailable => bail!("ESTATE_SCAN_RUNTIME_UNAVAILABLE"),
+        WorkerResult::MemoryLimit => bail!("ESTATE_SCAN_MEMORY_LIMIT"),
+        WorkerResult::InvalidOutput => bail!("ESTATE_SCAN_INVALID_OUTPUT"),
+    }
 }
 
 pub fn read_estate_message(reader: impl Read) -> Result<Vec<u8>> {
@@ -109,6 +157,7 @@ pub fn run_estate(
             watchdog_bytes: MEMORY_BYTES,
             office_label: Some("inventory"),
             projection: true,
+            estate_scan: false,
             #[cfg(windows)]
             pdfium_memory_status: true,
         },
@@ -124,6 +173,7 @@ pub fn run_estate(
         cfg!(target_os = "macos"),
         check,
     )
+    .and_then(|(response, _)| response_pages(response))
     .map(|_| ())
 }
 impl Request {
@@ -178,6 +228,15 @@ pub fn read_frame<T: DeserializeOwned>(reader: impl Read) -> Result<T> {
     Ok(serde_json::from_slice(&read_bounded_bytes(
         reader, MAX_FRAME,
     )?)?)
+}
+
+pub(crate) fn read_single_frame<T: DeserializeOwned>(mut reader: impl Read) -> Result<T> {
+    let reply = read_frame(&mut reader)?;
+    anyhow::ensure!(
+        reader.read(&mut [0])? == 0,
+        "Unexpected bytes after worker frame"
+    );
+    Ok(reply)
 }
 
 fn read_bounded_bytes(mut reader: impl Read, max: usize) -> Result<Vec<u8>> {
@@ -318,6 +377,7 @@ fn run_command_with_watchdog(
             watchdog_bytes: memory_limit,
             office_label: request.office_label(),
             projection: request.projection.is_some() || request.readback.is_some(),
+            estate_scan: false,
             #[cfg(windows)]
             pdfium_memory_status: request.projection.is_some(),
         },
@@ -326,6 +386,7 @@ fn run_command_with_watchdog(
         sandboxed,
         check,
     )
+    .and_then(|(response, _)| response_pages(response))
 }
 
 struct Supervision<'a> {
@@ -333,23 +394,25 @@ struct Supervision<'a> {
     watchdog_bytes: u64,
     office_label: Option<&'a str>,
     projection: bool,
+    estate_scan: bool,
     #[cfg(windows)]
     pdfium_memory_status: bool,
 }
 
-fn run_supervised(
+fn run_supervised<T: DeserializeOwned + Send + 'static>(
     mut cmd: Command,
     limits: Supervision<'_>,
     write_request: impl FnOnce(&mut std::process::ChildStdin) -> Result<()> + Send + 'static,
     timeout: Duration,
     sandboxed: bool,
     check: impl Fn() -> Result<()>,
-) -> Result<Vec<Page>> {
+) -> Result<(T, u64)> {
     let Supervision {
         memory_bytes,
         watchdog_bytes: memory_limit,
         office_label,
         projection,
+        estate_scan,
         #[cfg(windows)]
         pdfium_memory_status,
     } = limits;
@@ -412,10 +475,17 @@ fn run_supervised(
     std::thread::spawn(move || {
         let mut stdout = BufReader::new(stdout);
         let no_response_bytes = matches!(stdout.fill_buf(), Ok([]));
-        let _ = sender.send((no_response_bytes, read_frame::<Response>(stdout)));
+        let response = if estate_scan {
+            read_single_frame::<T>(stdout)
+                .map_err(|_| anyhow::anyhow!("Invalid estate scan worker frame"))
+        } else {
+            read_frame::<T>(stdout)
+        };
+        let _ = sender.send((no_response_bytes, response));
     });
     let start = Instant::now();
     let mut last_usage = 0;
+    let mut peak_usage = 0;
     let memory_prefix = if projection { "PROJECTION" } else { "OFFICE" };
     loop {
         if let Err(error) = check() {
@@ -477,16 +547,14 @@ fn run_supervised(
             let response = response
                 .and_then(|(_, r)| r)
                 .map_err(|e| crate::failures::content(format!("worker response failed: {e:#}")))?;
-            if let Some(error) = response.error {
-                return Err(if response.content_failure {
-                    crate::failures::content(error)
-                } else {
-                    anyhow::anyhow!(error)
-                });
-            }
-            return Ok(response.pages);
+            return Ok((response, peak_usage));
         }
-        last_usage = resident_bytes(child.id());
+        last_usage = if estate_scan {
+            group_resident_bytes(child.id())
+        } else {
+            resident_bytes(child.id())
+        };
+        peak_usage = peak_usage.max(last_usage);
         if last_usage > memory_limit {
             let usage = last_usage;
             terminate(&mut child)?;
@@ -517,6 +585,41 @@ fn run_supervised(
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+fn response_pages(response: Response) -> Result<Vec<Page>> {
+    if let Some(error) = response.error {
+        return Err(if response.content_failure {
+            crate::failures::content(error)
+        } else {
+            anyhow::anyhow!(error)
+        });
+    }
+    Ok(response.pages)
+}
+
+#[cfg(target_os = "macos")]
+fn group_resident_bytes(group: u32) -> u64 {
+    unsafe extern "C" {
+        fn proc_listpids(kind: u32, kind_info: u32, buffer: *mut libc::c_void, size: i32) -> i32;
+    }
+    const PROC_PGRP_ONLY: u32 = 2;
+    let mut pids = [0i32; 32];
+    let capacity = std::mem::size_of_val(&pids) as i32;
+    let bytes = unsafe { proc_listpids(PROC_PGRP_ONLY, group, pids.as_mut_ptr().cast(), capacity) };
+    if bytes == capacity {
+        return u64::MAX;
+    }
+    pids.into_iter()
+        .filter(|&pid| pid > 0)
+        .map(|pid| resident_bytes(pid as u32))
+        .sum::<u64>()
+        .max(resident_bytes(group))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn group_resident_bytes(group: u32) -> u64 {
+    resident_bytes(group)
+}
+
 pub fn command(worker: &Path) -> Command {
     #[cfg(target_os = "macos")]
     {
@@ -693,6 +796,69 @@ fn resident_bytes(_pid: u32) -> u64 {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn estate_scan_supervisor_reaps_group_on_cancel_memory_and_timeout() {
+        for cause in ["cancel", "memory", "timeout"] {
+            let scratch = tempfile::tempdir().unwrap();
+            let marker = scratch.path().join("pids");
+            let mut cmd = Command::new("/usr/bin/sandbox-exec");
+            cmd.args([
+                "-p",
+                "(version 1)(allow default)(deny network*)",
+                "/bin/sh",
+                "-c",
+                r#"/usr/bin/perl -e '$bytes = chr(42) x $ARGV[0]; sleep 20' "$2" &
+                   sub=$!; echo "$$ $sub" > "$1"; wait"#,
+                "estate-supervisor-fixture",
+                marker.to_str().unwrap(),
+                if cause == "memory" { "100663296" } else { "1" },
+            ]);
+            let result: Result<(Response, u64)> = run_supervised(
+                cmd,
+                Supervision {
+                    memory_bytes: MEMORY_BYTES,
+                    watchdog_bytes: if cause == "memory" {
+                        64 * 1024 * 1024
+                    } else {
+                        MEMORY_BYTES
+                    },
+                    office_label: Some("estate scan"),
+                    projection: true,
+                    estate_scan: true,
+                },
+                |_| Ok(()),
+                Duration::from_secs(if cause == "timeout" { 1 } else { 6 }),
+                true,
+                || {
+                    if cause == "cancel" && marker.is_file() {
+                        bail!("fixture cancelled");
+                    }
+                    Ok(())
+                },
+            );
+            let expected = match cause {
+                "cancel" => "fixture cancelled",
+                "memory" => "MEMORY_LIMIT_EXCEEDED",
+                _ => "worker timeout",
+            };
+            let error = result.err().unwrap().to_string();
+            assert!(error.contains(expected), "{cause}: {error}");
+            let pids = std::fs::read_to_string(marker).unwrap();
+            assert_eq!(pids.split_whitespace().count(), 2);
+            for pid in pids
+                .split_whitespace()
+                .map(|pid| pid.parse::<u32>().unwrap())
+            {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while resident_bytes(pid) != 0 && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(resident_bytes(pid), 0, "{cause}: process {pid} survived");
+            }
+        }
+    }
 
     fn failed_command(script: &str, sandboxed: bool) -> anyhow::Error {
         let mut cmd = Command::new("/bin/sh");

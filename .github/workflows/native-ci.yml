@@ -152,9 +152,20 @@ jobs:
         run: python scripts/native-smoke.py
       - name: Install notice generator
         run: cargo install cargo-about --version 0.8.2 --locked
+      - name: Prepare offline estate comparison runtime
+        if: runner.os == 'macOS'
+        run: |
+          python scripts/native-package.py estate-runtime --estate-models sm --estate-runtime "$RUNNER_TEMP/estate-comparison"
+          mkdir "$RUNNER_TEMP/estate-empty-cache"
+          XDG_CACHE_HOME="$RUNNER_TEMP/estate-empty-cache" /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' "$RUNNER_TEMP/estate-comparison/python/bin/python3.12" -IB "$RUNNER_TEMP/estate-comparison/scan.py" --self-test
       - name: Generate third-party notices
         run: |
-          python scripts/native-generate-notices.py
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            python scripts/native-generate-notices.py --estate-runtime "$RUNNER_TEMP/estate-comparison"
+          else
+            python scripts/native-generate-notices.py
+          fi
+        shell: bash
       # Workspace acceptance enables Vulkan, but the stage 1 desktop is built
       # without it. Sidecars must likewise run on a fresh machine without the SDK.
       - name: Build standalone CPU sidecars for Windows installer
@@ -169,8 +180,23 @@ jobs:
         env:
           CARGO_PROFILE_DEV_STRIP: 'true'
         run: cargo build --locked --workspace --features vectoraiz/smoke-test,vectoraiz/custom-protocol ${{ env.NATIVE_FEATURES }} --bin vz-parser-worker --bin vectoraiz-cli --bin vectoraiz-mcp
+      - name: Exercise estate scan worker and denied IPC
+        if: runner.os == 'macOS'
+        env:
+          VZ_LISTING_PREVIEW_TEST: '1'
+        run: |
+          export VZ_ESTATE_RUNTIME="$RUNNER_TEMP/estate-comparison"
+          export VZ_ESTATE_WORKER="$PWD/target/debug/vz-parser-worker"
+          cargo test --locked -p vz-core --lib estate_scan_real_worker_canaries -- --ignored
+          cargo test --locked -p vectoraiz --features listing-preview-test-switch estate_ipc_uses_real_handlers_and_restricted_capability
       - name: Prepare stage 1 bundle inputs
-        run: python scripts/native-package.py prepare
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            python scripts/native-package.py prepare --estate-runtime "$RUNNER_TEMP/estate-comparison"
+          else
+            python scripts/native-package.py prepare
+          fi
+        shell: bash
       # Phase 0 intentionally packages the tested debug profile, with smoke-test
       # support for first-run UI acceptance. Production optimization is a later gate.
       - name: Package ad-hoc macOS app (no updater signing key)
@@ -187,6 +213,11 @@ jobs:
         run: npm run tauri -- build --debug --ci --features smoke-test,custom-protocol,listing-preview-test-switch --bundles msi --config src-tauri/gen/stage1.conf.json
       - name: Collect installers and unsigned update archives
         run: python scripts/native-package.py collect
+      - name: Read back signed estate comparison resources
+        if: runner.os == 'macOS'
+        run: |
+          runtime="$PWD/target/debug/bundle/macos/vectorAIz.app/Contents/Resources/assets/estate-presidio"
+          /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' "$runtime/python/bin/python3.12" -IB "$runtime/scan.py" --self-test
       - uses: actions/upload-artifact@v4
         with:
           name: native-installers-${{ matrix.os }}

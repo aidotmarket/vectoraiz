@@ -3,18 +3,134 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import shutil
 import subprocess
+import tarfile
+import tempfile
 import tomllib
 import time
+from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def run(*argv, **kwargs):
     return subprocess.run(list(map(str, argv)), check=True, **kwargs)
+
+
+ESTATE_SOURCE = ROOT / 'scripts/estate-presidio'
+PYTHON_TAG = '20261026'
+PYTHON_ARCHIVE = 'cpython-3.12.16+20261026-aarch64-apple-darwin-install_only_stripped.tar.gz'
+PYTHON_SHA256 = '353d5f1b4fd2715e7053f12f068435d5bbad16b91e057006b5d01e0925709a7e'
+# The stripped runtime omits redistribution notices. Extract only notices
+# from the matching upstream full build.
+PYTHON_NOTICE_ARCHIVE = 'cpython-3.12.16+20261026-aarch64-apple-darwin-pgo+lto-full.tar.zst'
+PYTHON_NOTICE_SHA256 = '016758f4881e5f71d63eddfbcdd53f25c5a9152435a863e4dc0770758eae32c3'
+PRESIDIO_NOTICE_URL = 'https://raw.githubusercontent.com/microsoft/presidio/2.2.366/LICENSE'
+PRESIDIO_NOTICE_SHA256 = 'f3e86ee59a49bcfb0d9a9547484d55224ea7b2d04f95b1947b4d18d17f6de535'
+MODEL_FAMILIES = {'en': 'en_core_web', 'de': 'de_core_news', 'fr': 'fr_core_news', 'nl': 'nl_core_news'}
+MACH_O_MAGIC = {bytes.fromhex(magic) for magic in
+                ('feedface', 'cefaedfe', 'feedfacf', 'cffaedfe', 'cafebabe', 'bebafeca', 'cafebabf', 'bfbafeca')}
+
+
+def model_profile(value):
+    rows = ([(lang, value) for lang in MODEL_FAMILIES] if value in ('sm', 'md')
+            else [row.split('=') for row in value.split(',')])
+    if (len(rows) != len(MODEL_FAMILIES) or any(len(row) != 2 for row in rows)
+            or set(dict(rows)) != set(MODEL_FAMILIES) or set(dict(rows).values()) - {'sm', 'md'}):
+        raise SystemExit('Specify sm, md, or the selected size for each language (en=sm,de=md,fr=sm,nl=sm).')
+    return dict(rows)
+
+
+def estate_requirements(models):
+    wanted = {f'{MODEL_FAMILIES[lang]}_{size}' for lang, size in models.items()}
+    for line in (ESTATE_SOURCE / 'requirements.lock').read_text(encoding='utf-8').splitlines():
+        if line.startswith('#') or not line:
+            continue
+        name, _, _ = line.partition(' @ ')
+        if '/explosion/spacy-models/' in line:
+            if name not in wanted:
+                continue
+            wanted.remove(name)
+        yield line
+    if wanted:
+        raise SystemExit('Selected estate models are missing from the wheel lock.')
+
+
+def fetch_estate_archive(path, digest):
+    url = f'https://github.com/astral-sh/python-build-standalone/releases/download/{PYTHON_TAG}/{path.name}'
+    with urlopen(url, timeout=90) as download, path.open('wb') as stream:
+        shutil.copyfileobj(download, stream)
+    if sha256(path) != digest:
+        raise SystemExit(f'Pinned estate Python input failed SHA-256 verification: {path.name}')
+
+
+def prepare_python_notices(staged, temp):
+    archive = temp / PYTHON_NOTICE_ARCHIVE
+    fetch_estate_archive(archive, PYTHON_NOTICE_SHA256)
+    listed = run('/usr/bin/tar', '-tf', archive, capture_output=True, text=True).stdout.splitlines()
+    folder = staged / 'python-notices'
+    folder.mkdir()
+    entries = [path for path in listed if path.startswith('python/licenses/LICENSE.')]
+    if not entries or any(Path(path).parent.as_posix() != 'python/licenses' for path in entries):
+        raise SystemExit('Python component licences are missing or invalid.')
+    for entry in ['python/PYTHON.json', *entries]:
+        data = run('/usr/bin/tar', '-xOf', archive, entry, capture_output=True).stdout
+        if not data:
+            raise SystemExit(f'Python licence input is empty: {entry}')
+        (folder / Path(entry).name).write_bytes(data)
+
+
+def prepare_estate_runtime(output, models):
+    if (platform.system(), platform.machine()) != ('Darwin', 'arm64'):
+        raise SystemExit('The estate runtime is pinned to Apple Silicon macOS.')
+    if output.exists():
+        raise SystemExit('Use a new directory for the estate runtime.')
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='vz-estate-build-', dir=output.parent) as temp:
+        temp = Path(temp)
+        archive = temp / PYTHON_ARCHIVE
+        fetch_estate_archive(archive, PYTHON_SHA256)
+        staged = temp / 'resource'
+        staged.mkdir()
+        with tarfile.open(archive, 'r:gz') as package:
+            package.extractall(staged, filter='data')
+        lock = temp / 'selected.lock'
+        lock.write_text('\n'.join(estate_requirements(models)) + '\n', encoding='utf-8')
+        python = staged / 'python/bin/python3.12'
+        run(python, '-I', '-B', '-m', 'pip', '--isolated', 'install', '--disable-pip-version-check',
+            '--no-cache-dir', '--no-index', '--require-hashes', '--only-binary=:all:', '--no-compile',
+            '-r', lock)
+        run(python, '-I', '-B', '-m', 'pip', '--isolated', 'check')
+        for script in ('scan.py', 'recognizers.yml'):
+            shutil.copy2(ESTATE_SOURCE / script, staged / script)
+        (staged / 'models.json').write_text(json.dumps(models, sort_keys=True) + '\n', encoding='utf-8')
+        # CLI entry point scripts embed the temporary install path. The scanner
+        # only requires the pinned interpreter and package resources.
+        for path in python.parent.iterdir():
+            if path != python:
+                path.unlink()
+        for cache in list((staged / 'python').rglob('__pycache__')):
+            shutil.rmtree(cache)
+        prepare_python_notices(staged, temp)
+        # Presidio 2.2.366's wheel omits the MIT licence text.
+        with urlopen(PRESIDIO_NOTICE_URL, timeout=30) as source:
+            license_text = source.read(64 * 1024)
+        if hashlib.sha256(license_text).hexdigest() != PRESIDIO_NOTICE_SHA256:
+            raise SystemExit('Pinned Presidio licence failed SHA-256 verification.')
+        (staged / 'python-notices/Presidio-LICENSE').write_bytes(license_text)
+        staged.rename(output)
+
+
+def macho_files(path):
+    for file in sorted(path.rglob('*'), key=lambda p: (-len(p.parts), str(p))):
+        if file.is_file() and not file.is_symlink():
+            with file.open('rb') as stream:
+                if stream.read(4) in MACH_O_MAGIC:
+                    yield file
 
 
 def validate_notices(path):
@@ -53,8 +169,18 @@ def sha256(path):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('phase', choices=['prepare', 'collect'])
+    parser.add_argument('phase', choices=['prepare', 'collect', 'estate-runtime'])
+    parser.add_argument('--estate-runtime', type=Path)
+    parser.add_argument('--estate-models', type=model_profile)
+    parser.add_argument('--target-dir', type=Path, default=ROOT / 'target')
     args = parser.parse_args()
+    if args.phase == 'estate-runtime':
+        if args.estate_runtime is None or args.estate_models is None:
+            parser.error('estate-runtime requires --estate-runtime and --estate-models')
+        prepare_estate_runtime(args.estate_runtime.resolve(), args.estate_models)
+        return
+    if args.estate_models is not None or (args.estate_runtime and args.phase != 'prepare'):
+        parser.error('packaging accepts a prepared --estate-runtime only in the prepare phase')
     windows = platform.system() == 'Windows'
     suffix = '.exe' if windows else ''
     triple = 'x86_64-pc-windows-msvc' if windows else 'aarch64-apple-darwin'
@@ -70,55 +196,78 @@ def main():
         runtime.mkdir(parents=True)
         library = 'pdfium.dll' if windows else 'libpdfium.dylib'
         shutil.copy2(ROOT / '.assets/pdfium' / ('bin' if windows else 'lib') / library, runtime / library)
+        if args.estate_runtime:
+            if windows or platform.machine() != 'arm64':
+                parser.error('the estate runtime is supported only in the Apple Silicon bundle')
+            profile_digest = sha256(args.estate_runtime / 'models.json')
+            notices = (ROOT / 'THIRD_PARTY_NOTICES').read_text(encoding='utf-8')
+            if f'Model manifest SHA-256: {profile_digest}' not in notices:
+                raise SystemExit('Generate third-party notices for the estate runtime before packaging.')
+            for script in ('scan.py', 'recognizers.yml'):
+                if (args.estate_runtime / script).read_bytes() != (ESTATE_SOURCE / script).read_bytes():
+                    raise SystemExit('Estate scanner resources are stale.')
+            shutil.copytree(args.estate_runtime, bundle / 'assets/estate-presidio', symlinks=True)
         assert not list(bundle.rglob('*.gguf')), 'Models must be imported or downloaded separately'
         shutil.copy2(ROOT / 'spike/fixtures/models.release.json', bundle / 'models.json')
         shutil.copy2(ROOT / 'spike/fixtures/providers.json', bundle / 'providers.json')
         shutil.copy2(ROOT / 'THIRD_PARTY_NOTICES', bundle / 'THIRD_PARTY_NOTICES')
         (generated / 'bin').mkdir(exist_ok=True)
         for name in ['vz-parser-worker', 'vectoraiz-mcp', 'vectoraiz-cli']:
-            shutil.copy2(ROOT / f'target/debug/{name}{suffix}', generated / f'bin/{name}-{triple}{suffix}')
+            shutil.copy2(args.target_dir / f'debug/{name}{suffix}', generated / f'bin/{name}-{triple}{suffix}')
         if not windows:
             vision = generated / f'bin/vz-vision-ocr-{triple}'
-            shutil.copy2(ROOT / 'target/debug/vz-vision-ocr', vision)
+            shutil.copy2(args.target_dir / 'debug/vz-vision-ocr', vision)
             run('strip', '-x', vision)
         config = json.loads((ROOT / 'app/src-tauri/tauri.stage1.conf.json').read_text())
         if not windows:
             config['bundle']['externalBin'].append('gen/bin/vz-vision-ocr')
         (generated / 'stage1.conf.json').write_text(json.dumps(config, indent=2) + '\n')
         return
-    output = ROOT / 'target/stage1'
+    output = args.target_dir / 'stage1'
     # target/ is restored by rust-cache, including prior packaging outputs.
     # Never reuse stale installers/manifests or DMG symlinks.
     shutil.rmtree(output, ignore_errors=True)
     output.mkdir(parents=True)
     if windows:
-        installers = list((ROOT / 'target/debug/bundle/msi').glob('*.msi'))
+        installers = list((args.target_dir / 'debug/bundle/msi').glob('*.msi'))
         assert len(installers) == 1, installers
         shutil.copy2(installers[0], output / f'vectorAIz_{version}_x64.msi')
     else:
-        app = ROOT / 'target/debug/bundle/macos/vectorAIz.app'
+        app = args.target_dir / 'debug/bundle/macos/vectorAIz.app'
         # Sign every Mach-O leaf, including resource libraries, then the container.
-        for file in sorted(app.rglob('*')):
-            if file.is_file() and not file.is_symlink():
-                result = subprocess.check_output(['file', '-b', str(file)], text=True)
-                if 'Mach-O' in result:
-                    run('codesign', '--force', '--sign', '-', file)
+        for file in macho_files(app):
+            run('codesign', '--force', '--sign', '-', file)
         run('codesign', '--force', '--sign', '-', app)
         run('codesign', '--verify', '--deep', '--strict', '--verbose=2', app)
+        estate = app / 'Contents/Resources/assets/estate-presidio'
+        if estate.is_dir():
+            for file in macho_files(estate):
+                run('codesign', '--verify', '--strict', file)
+            installed_notices = app / 'Contents/Resources/THIRD_PARTY_NOTICES'
+            if sha256(installed_notices) != sha256(ROOT / 'THIRD_PARTY_NOTICES'):
+                raise SystemExit('Installed estate notices differ from the generated notices.')
         run('tar', '-czf', output / f'vectorAIz_{version}_aarch64.app.tar.gz', '-C', app.parent, app.name)
-        staging = ROOT / 'target/dmg-stage'
+        staging = args.target_dir / 'dmg-stage'
         shutil.rmtree(staging, ignore_errors=True)
         staging.mkdir()
         shutil.copytree(app, staging / app.name, symlinks=True, dirs_exist_ok=True)
         (staging / 'Applications').symlink_to('/Applications', target_is_directory=True)
         create_dmg(staging, output / f'vectorAIz_{version}_aarch64.dmg')
     shutil.copy2(ROOT / 'THIRD_PARTY_NOTICES', output / f'THIRD_PARTY_NOTICES-{triple}.txt')
-    manifest = {'source_sha': __import__('os').environ['SOURCE_SHA'], 'version': version,
+    manifest = {'source_sha': os.environ['SOURCE_SHA'], 'version': version,
                 'target': triple, 'profile': 'debug', 'updater_signed': False,
                 'updater_public_key': json.loads((ROOT / 'app/src-tauri/tauri.conf.json').read_text())['plugins']['updater']['pubkey'],
                 'sizes_bytes': {p.name: p.stat().st_size for p in sorted(output.iterdir()) if p.is_file()},
                 'files': {p.name: sha256(p)
                           for p in sorted(output.iterdir()) if p.is_file()}}
+    if not windows and estate.is_dir():
+        manifest['estate_scan'] = {
+            'python_archive_sha256': PYTHON_SHA256,
+            'wheel_lock_sha256': sha256(ESTATE_SOURCE / 'requirements.lock'),
+            'rules_sha256': sha256(estate / 'recognizers.yml'),
+            'scanner_sha256': sha256(estate / 'scan.py'),
+            'models': json.loads((estate / 'models.json').read_text(encoding='utf-8')),
+        }
     for name, size in manifest['sizes_bytes'].items():
         print(f'Packaged {name}: {size:,} bytes', flush=True)
     (output / f'build-{triple}.json').write_text(json.dumps(manifest, indent=2) + '\n')

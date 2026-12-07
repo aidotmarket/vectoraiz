@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Generate notices with checked subprocesses and separate UTF-8 output files."""
+import argparse
 from pathlib import Path
 import os
 import json
@@ -41,6 +42,10 @@ def complete_worker_notices(rust, tree):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--estate-runtime', type=Path)
+    args = parser.parse_args()
+    native_args = ['--estate-runtime', str(args.estate_runtime.resolve())] if args.estate_runtime else []
     with tempfile.TemporaryDirectory(prefix='vz-notices-') as temporary:
         rust, native, npm = [Path(temporary) / name for name in ['rust.txt', 'native.txt', 'npm.txt']]
         subprocess.run(['cargo', 'about', 'generate', '--locked', 'about.hbs', '-o', str(rust)],
@@ -53,7 +58,7 @@ def main():
             raise SystemExit(f'Estate MIME dependencies missing from worker manifest: {missing}')
         rust.write_text(complete_worker_notices(rust.read_text(encoding='utf-8-sig'), tree), encoding='utf-8')
         with native.open('wb') as output:
-            subprocess.run([sys.executable, ROOT / 'scripts/native-notices.py'], cwd=ROOT,
+            subprocess.run([sys.executable, ROOT / 'scripts/native-notices.py', *native_args], cwd=ROOT,
                            env=os.environ | {'PYTHONIOENCODING': 'utf-8'},
                            stdout=output, check=True)
         with npm.open('wb') as output:

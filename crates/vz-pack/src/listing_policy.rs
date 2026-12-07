@@ -51,6 +51,17 @@ pub fn test_switch_on() -> bool {
     process_preview_state().1
 }
 
+/// Estate scope is available only in the explicit Apple Silicon Stage 1 preview.
+pub fn estate_broker_preview_on() -> bool {
+    cfg!(all(
+        target_os = "macos",
+        target_arch = "aarch64",
+        debug_assertions,
+        feature = "listing-preview-test-switch"
+    )) && process_preview_enabled()
+        && test_switch_on()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ManagedPolicy {

@@ -31,12 +31,15 @@ struct EstateJobs {
     current: std::sync::Mutex<Option<EstateJob>>,
     #[cfg(test)]
     review_root: Option<std::path::PathBuf>,
+    #[cfg(test)]
+    scan_runtime: Option<std::path::PathBuf>,
 }
 
 struct EstateJob {
     id: uuid::Uuid,
     generation: uuid::Uuid,
     cancel: tokio_util::sync::CancellationToken,
+    scan: bool,
 }
 
 #[tauri::command]
@@ -445,6 +448,9 @@ fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R>
         estate_inventory_start,
         estate_inventory_page,
         estate_inventory_cancel,
+        estate_scan_start,
+        estate_scan_page,
+        estate_scan_cancel,
         app_status,
         app_disclosure,
         app_connect_claude,
@@ -578,6 +584,9 @@ pub(crate) fn run() {
             app.state::<models::Operations>().cancel();
             app.state::<models::Operations>().cancel_transfer();
             app.state::<mcp_apps::Apps>().channel.stop.cancel();
+            if let Some(job) = app.state::<EstateJobs>().current.lock().unwrap().as_ref() {
+                job.cancel.cancel();
+            }
             #[cfg(unix)]
             if matches!(event, tauri::RunEvent::Exit) {
                 if let Ok(path) = vz_mcp::channel::path() {
@@ -1822,14 +1831,7 @@ fn estate_policy(
 ) -> Result<vz_pack::listing_policy::PolicyLease, vz_pack::listing_policy::ListingError> {
     use vz_pack::listing_policy::{self, ListingError};
     let lease = policy.policy_lease()?;
-    if !cfg!(all(
-        target_os = "macos",
-        target_arch = "aarch64",
-        debug_assertions,
-        feature = "listing-preview-test-switch"
-    )) || !listing_policy::process_preview_enabled()
-        || !listing_policy::test_switch_on()
-    {
+    if !listing_policy::estate_broker_preview_on() {
         return Err(ListingError::PreviewDisabled);
     }
     lease.check(policy)?;
@@ -1900,6 +1902,7 @@ fn estate_inventory_start<R: tauri::Runtime>(
             id,
             generation,
             cancel: cancel.clone(),
+            scan: false,
         });
         drop(current);
         tauri::async_runtime::spawn(async move {
@@ -1941,7 +1944,7 @@ async fn estate_inventory_page<R: tauri::Runtime>(
                 .lock()
                 .unwrap()
                 .as_ref()
-                .is_some_and(|job| job.generation == generation);
+                .is_some_and(|job| job.generation == generation && !job.scan);
             let page = estate_store(&app, false)?.estate_inventory_page(
                 generation,
                 cursor,
@@ -1972,7 +1975,131 @@ fn estate_inventory_cancel(
         .check(policy)
         .map_err(|error| estate_failure(error.into()))?;
     Ok(current.as_ref().is_some_and(|current| {
-        if current.id != job {
+        if current.id != job || current.scan {
+            return false;
+        }
+        current.cancel.cancel();
+        true
+    }))
+}
+
+fn estate_scan_runtime<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> anyhow::Result<std::path::PathBuf> {
+    use tauri::Manager;
+    #[cfg(test)]
+    if let Some(runtime) = &app.state::<EstateJobs>().scan_runtime {
+        return Ok(runtime.clone());
+    }
+    Ok(app.path().resource_dir()?.join("assets/estate-presidio"))
+}
+
+#[tauri::command]
+fn estate_scan_start<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    jobs: tauri::State<'_, EstateJobs>,
+    generation: String,
+    locale: vz_core::estate_scan::Locale,
+) -> Result<EstateStart, vz_pack::listing_commands::ListingFailure> {
+    use tauri::Manager;
+    let policy = vz_pack::listing_policy::system();
+    let lease = estate_policy(policy).map_err(|error| estate_failure(error.into()))?;
+    let run = || -> anyhow::Result<EstateStart> {
+        let generation = generation.parse()?;
+        let id = uuid::Uuid::new_v4();
+        let runtime = estate_scan_runtime(&app)?;
+        let run = vz_pack::review_store::EstateScanRun {
+            generation,
+            run: id,
+            locale,
+            worker: vz_core::worker::executable()?,
+            runtime,
+            pdfium: app
+                .path()
+                .resource_dir()
+                .ok()
+                .map(|dir| dir.join("assets/pdfium/lib/libpdfium.dylib")),
+        };
+        let mut current = jobs.current.lock().unwrap();
+        anyhow::ensure!(current.is_none(), "An estate job is already running");
+        lease.check(policy)?;
+        let store = estate_store(&app, false)?;
+        store.begin_estate_scan(generation, id, locale)?;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        *current = Some(EstateJob {
+            id,
+            generation,
+            cancel: cancel.clone(),
+            scan: true,
+        });
+        drop(current);
+        tauri::async_runtime::spawn_blocking(move || {
+            let check = || -> anyhow::Result<()> {
+                lease.check(policy)?;
+                anyhow::ensure!(!cancel.is_cancelled(), "Estate scan cancelled");
+                Ok(())
+            };
+            let _ = store.run_estate_scan(run, &check);
+            *app.state::<EstateJobs>().current.lock().unwrap() = None;
+        });
+        Ok(EstateStart {
+            job: id.to_string(),
+            generation: generation.to_string(),
+        })
+    };
+    run().map_err(estate_failure)
+}
+
+#[tauri::command]
+async fn estate_scan_page<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    generation: String,
+    cursor: Option<i64>,
+) -> Result<vz_pack::review_store::EstateScanPage, vz_pack::listing_commands::ListingFailure> {
+    use tauri::Manager;
+    let policy = vz_pack::listing_policy::system();
+    let lease = estate_policy(policy).map_err(|error| estate_failure(error.into()))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = (|| -> anyhow::Result<_> {
+            let generation = generation.parse()?;
+            anyhow::ensure!(
+                cursor.is_none_or(|value| value >= 0),
+                "Invalid report cursor"
+            );
+            let jobs = app.state::<EstateJobs>();
+            let current = jobs.current.lock().unwrap();
+            let active = current
+                .as_ref()
+                .filter(|job| job.scan && job.generation == generation)
+                .map(|job| job.id);
+            let runtime = estate_scan_runtime(&app)?;
+            let page = estate_store(&app, false)?
+                .estate_scan_page(generation, cursor, active, &runtime)?;
+            lease.check(policy)?;
+            Ok(page)
+        })();
+        result.map_err(estate_failure)
+    })
+    .await
+    .map_err(|error| estate_failure(error.into()))?
+}
+
+#[tauri::command]
+fn estate_scan_cancel(
+    jobs: tauri::State<'_, EstateJobs>,
+    job: String,
+) -> Result<bool, vz_pack::listing_commands::ListingFailure> {
+    let policy = vz_pack::listing_policy::system();
+    let lease = estate_policy(policy).map_err(|error| estate_failure(error.into()))?;
+    let job = job
+        .parse::<uuid::Uuid>()
+        .map_err(|error| estate_failure(error.into()))?;
+    let current = jobs.current.lock().unwrap();
+    lease
+        .check(policy)
+        .map_err(|error| estate_failure(error.into()))?;
+    Ok(current.as_ref().is_some_and(|current| {
+        if current.id != job || !current.scan {
             return false;
         }
         current.cancel.cancel();
@@ -2273,20 +2400,33 @@ mod estate_tests {
         let base = fixtures.path().canonicalize().unwrap();
         let source = base.join("source");
         std::fs::create_dir(&source).unwrap();
-        std::fs::write(source.join("message.EML"), "Subject: Fixture\n\nBody\n").unwrap();
+        std::fs::write(
+            source.join("message.EML"),
+            "From: fixture@example.com\nSubject: Fixture\n\nBody\n",
+        )
+        .unwrap();
         std::fs::write(source.join("empty.csv"), "").unwrap();
         let review_root = base.join("reviews");
+        let fixture_runtime = std::env::var_os("VZ_ESTATE_RUNTIME").map(std::path::PathBuf::from);
         let context = crate::test_context();
         let app = test::mock_builder()
             .manage(EstateJobs {
                 review_root: Some(review_root.clone()),
+                scan_runtime: Some(
+                    fixture_runtime
+                        .clone()
+                        .unwrap_or_else(|| base.join("missing-runtime")),
+                ),
                 ..Default::default()
             })
             .invoke_handler(tauri::generate_handler![
                 listing_status,
                 estate_inventory_start,
                 estate_inventory_page,
-                estate_inventory_cancel
+                estate_inventory_cancel,
+                estate_scan_start,
+                estate_scan_page,
+                estate_scan_cancel
             ])
             .build(context)
             .unwrap();
@@ -2310,6 +2450,12 @@ mod estate_tests {
                 json!({ "generation": missing, "cursor": null, "filters": {} }),
             ),
             ("estate_inventory_cancel", json!({ "job": missing })),
+            (
+                "estate_scan_start",
+                json!({ "generation": missing, "locale": "en-GB" }),
+            ),
+            ("estate_scan_page", json!({ "generation": missing })),
+            ("estate_scan_cancel", json!({ "job": missing })),
         ];
         for (command, args) in &arguments {
             assert!(
@@ -2387,6 +2533,57 @@ mod estate_tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        let report_args = json!({ "generation": start["generation"], "cursor": null });
+        let initial_scan = invoke(&main, "estate_scan_page", report_args.clone(), local).unwrap();
+        assert_eq!(initial_scan["run"], serde_json::Value::Null);
+        let scan = invoke(
+            &main,
+            "estate_scan_start",
+            json!({
+                "generation": start["generation"], "locale": "en-GB",
+            }),
+            local,
+        )
+        .unwrap();
+        let scan_deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let report = invoke(&main, "estate_scan_page", report_args.clone(), local).unwrap();
+            assert_eq!(report["run"], scan["job"]);
+            if report["state"] != "pending" {
+                assert_eq!(report["state"], "complete", "{report}");
+                assert!(
+                    report["findings"].as_u64().unwrap() + report["exclusions"].as_u64().unwrap()
+                        > 0
+                );
+                assert!(!report.to_string().contains("value_sha256"));
+                assert!(!report.to_string().contains("fixture@example.com"));
+                if fixture_runtime.is_some() {
+                    assert!(report["rows"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row["entity"] == "email"
+                            && row["location"] == "mail/header/From/1"));
+                }
+                break;
+            }
+            assert!(std::time::Instant::now() < scan_deadline);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        while app.state::<EstateJobs>().current.lock().unwrap().is_some() {
+            assert!(std::time::Instant::now() < scan_deadline);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            invoke(
+                &main,
+                "estate_scan_cancel",
+                json!({ "job": missing }),
+                local
+            )
+            .unwrap(),
+            false
+        );
         std::fs::write(source.join("empty.csv"), "name,value").unwrap();
         let changed = invoke(
             &main,
@@ -2397,6 +2594,11 @@ mod estate_tests {
         .unwrap();
         assert_eq!(changed["roots"][0]["state"], "incomplete");
         assert_eq!(changed["roots"][0]["reason"], "source_changed");
+        assert_eq!(
+            invoke(&main, "estate_scan_page", report_args, local).unwrap()["state"],
+            "stale"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let archive_root = base.join("archive-fixture");
         std::fs::create_dir(&archive_root).unwrap();
         std::fs::write(archive_root.join("note.txt"), "Unrelated note").unwrap();

@@ -1,0 +1,662 @@
+//! Private scan protocol for C1 projections and decoded release surfaces.
+use crate::{estate_inventory::Unit, worker};
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+use unicode_normalization::UnicodeNormalization;
+
+pub const MAX_UNITS: usize = 100_000;
+pub const MAX_UNIT_BYTES: usize = 256 * 1024;
+const NORMALIZATION_VERSION: &str = "nfc-lf-v1";
+const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub enum Locale {
+    #[serde(rename = "en-US")]
+    Us,
+    #[serde(rename = "en-GB")]
+    Gb,
+    #[serde(rename = "de-DE")]
+    De,
+    #[serde(rename = "fr-FR")]
+    Fr,
+    #[serde(rename = "nl-NL")]
+    Nl,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ScanRevision {
+    pub item_id: i64,
+    pub source_revision: String,
+    pub projection_version: u32,
+    pub analyzer_version: String,
+    pub model_version: String,
+    pub rules_version: String,
+    pub locale: Locale,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EstateScanJob {
+    pub revision: ScanRevision,
+    pub runtime: PathBuf,
+    pub units: Vec<Unit>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Entity {
+    Person,
+    Email,
+    Iban,
+    Phone,
+    NationalId,
+    Address,
+    PersonalColumn,
+    LabelledCandidate,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct Finding {
+    pub location: String,
+    pub entity: Entity,
+    pub start: usize,
+    pub end: usize,
+    pub value_sha256: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct EstateScanResult {
+    pub revision: ScanRevision,
+    pub findings: Vec<Finding>,
+    pub peak_rss_bytes: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CharacterFinding {
+    entity: Entity,
+    start: usize,
+    end: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UnitResult {
+    unit_sha256: String,
+    label: bool,
+    findings: Vec<CharacterFinding>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WorkerResult {
+    Complete(EstateWorkerOutput),
+    RuntimeUnavailable,
+    MemoryLimit,
+    InvalidOutput,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct EstateWorkerOutput {
+    pub revision: ScanRevision,
+    pub results: serde_json::Value,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ModelSize {
+    Sm,
+    Md,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Models {
+    en: ModelSize,
+    de: ModelSize,
+    fr: ModelSize,
+    nl: ModelSize,
+}
+
+const SCANNER: &[u8] = include_bytes!("../../../scripts/estate-presidio/scan.py");
+const RULES: &[u8] = include_bytes!("../../../scripts/estate-presidio/recognizers.yml");
+const LOCK: &[u8] = include_bytes!("../../../scripts/estate-presidio/requirements.lock");
+
+pub fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+pub fn normalize(value: &str) -> String {
+    value
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .nfc()
+        .collect()
+}
+
+fn models(runtime: &Path) -> Result<Models> {
+    let path = runtime.join("models.json");
+    ensure!(
+        path.metadata()?.len() <= 256,
+        "Invalid scanner model manifest"
+    );
+    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+}
+
+pub fn revision(
+    runtime: &Path,
+    item_id: i64,
+    source_revision: String,
+    locale: Locale,
+) -> Result<ScanRevision> {
+    let model_version = hash(&serde_json::to_vec(&models(runtime)?)?);
+    Ok(ScanRevision {
+        item_id,
+        source_revision,
+        projection_version: crate::estate_inventory::VERSION,
+        analyzer_version: format!("presidio-2.2.366/{}", hash(LOCK)),
+        model_version,
+        rules_version: format!("{NORMALIZATION_VERSION}/{}/{}", hash(SCANNER), hash(RULES)),
+        locale,
+    })
+}
+
+impl EstateScanJob {
+    pub fn new(runtime: PathBuf, revision: ScanRevision, mut units: Vec<Unit>) -> Result<Self> {
+        for unit in &mut units {
+            unit.value = normalize(&unit.value);
+        }
+        let job = Self {
+            revision,
+            runtime,
+            units,
+        };
+        job.validate()?;
+        Ok(job)
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(self.units.len() <= MAX_UNITS, "Too many scan units");
+        let mut size = 0;
+        let mut locations = BTreeSet::new();
+        for unit in &self.units {
+            ensure!(
+                !unit.location.is_empty()
+                    && unit.location.len() <= 4096
+                    && locations.insert(&unit.location),
+                "Invalid or duplicate scan location"
+            );
+            ensure!(
+                unit.value.len() <= MAX_UNIT_BYTES,
+                "Scan unit exceeds limit"
+            );
+            size += unit.location.len() + unit.value.len();
+            ensure!(size <= MAX_INPUT_BYTES, "Scan input exceeds limit");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn checked_result(
+        &self,
+        output: EstateWorkerOutput,
+        peak_rss_bytes: u64,
+    ) -> Result<EstateScanResult> {
+        ensure!(
+            self.revision == output.revision,
+            "Scanner revision does not match"
+        );
+        let results: Vec<UnitResult> = serde_json::from_value(output.results)
+            .map_err(|_| anyhow::anyhow!("Invalid scanner output"))?;
+        ensure!(
+            results.len() == self.units.len(),
+            "Incomplete scanner output"
+        );
+        let mut findings = BTreeSet::new();
+        let mut tables = BTreeMap::<(&str, &str), Vec<(u32, usize, bool, bool)>>::new();
+        for (index, (unit, result)) in self.units.iter().zip(results).enumerate() {
+            ensure!(
+                result.unit_sha256 == hash(unit.value.as_bytes()),
+                "Scanner unit changed"
+            );
+            let matched = !result.findings.is_empty();
+            if matched {
+                let offsets: Vec<_> = unit
+                    .value
+                    .char_indices()
+                    .map(|(i, _)| i)
+                    .chain(std::iter::once(unit.value.len()))
+                    .collect();
+                for finding in result.findings {
+                    ensure!(
+                        finding.start < finding.end
+                            && finding.end < offsets.len()
+                            && finding.entity != Entity::PersonalColumn,
+                        "Invalid scanner span"
+                    );
+                    let start = offsets[finding.start];
+                    let end = offsets[finding.end];
+                    findings.insert(Finding {
+                        location: unit.location.clone(),
+                        entity: finding.entity,
+                        start,
+                        end,
+                        value_sha256: hash(unit.value[start..end].as_bytes()),
+                    });
+                }
+            }
+            if let Some((sheet, row, column)) = cell_location(&unit.location) {
+                tables.entry((sheet, column)).or_default().push((
+                    row,
+                    index,
+                    matched,
+                    result.label,
+                ));
+            }
+        }
+        // C1 supplies coordinates and no header metadata. Treat row 1 as the
+        // header, or use explicit header semantics from the decoded adapter.
+        for cells in tables.values() {
+            let header = cells
+                .iter()
+                .any(|&(row, _, matched, label)| row == 1 && (matched || label));
+            let (mut nonempty, mut matched) = (0, 0);
+            for &(row, index, found, _) in cells {
+                if row != 1 && !self.units[index].value.trim().is_empty() {
+                    nonempty += 1;
+                    matched += usize::from(found);
+                }
+            }
+            if header || matched > nonempty / 2 {
+                for &(_, index, _, _) in cells {
+                    let unit = &self.units[index];
+                    findings.insert(Finding {
+                        location: unit.location.clone(),
+                        entity: Entity::PersonalColumn,
+                        start: 0,
+                        end: unit.value.len(),
+                        value_sha256: hash(unit.value.as_bytes()),
+                    });
+                }
+            }
+        }
+        Ok(EstateScanResult {
+            revision: self.revision.clone(),
+            findings: findings.into_iter().collect(),
+            peak_rss_bytes,
+        })
+    }
+
+    /// The parser worker already runs under the offline process-group supervisor.
+    pub fn run_in_worker(&self, out: impl Write) -> Result<()> {
+        let reply = self
+            .python_reply()
+            .unwrap_or(WorkerResult::RuntimeUnavailable);
+        worker::write_frame(out, &reply)
+    }
+
+    fn python_reply(&self) -> Result<WorkerResult> {
+        ensure!(cfg!(all(
+            target_os = "macos",
+            target_arch = "aarch64",
+            debug_assertions
+        )));
+        self.validate()?;
+        ensure!(
+            self.revision
+                == revision(
+                    &self.runtime,
+                    self.revision.item_id,
+                    self.revision.source_revision.clone(),
+                    self.revision.locale
+                )?,
+            "Scanner revision changed"
+        );
+        let script = self.runtime.join("scan.py");
+        let rules = self.runtime.join("recognizers.yml");
+        ensure!(
+            std::fs::read(&script)? == SCANNER && std::fs::read(rules)? == RULES,
+            "Scanner resources changed"
+        );
+        let mut child = Command::new(self.runtime.join("python/bin/python3.12"))
+            .args(["-I", "-B"])
+            .arg(script)
+            .env_clear()
+            .env("OPENBLAS_NUM_THREADS", "1")
+            .env("OMP_NUM_THREADS", "1")
+            .env("VECLIB_MAXIMUM_THREADS", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("Scanner runtime unavailable")?;
+        let exchange = (|| -> Result<_> {
+            let values: Vec<_> = self.units.iter().map(|unit| unit.value.as_str()).collect();
+            worker::write_frame(
+                child.stdin.take().context("Scanner stdin")?,
+                &serde_json::json!({"locale": self.revision.locale, "units": values}),
+            )?;
+            let stdout = BufReader::new(child.stdout.take().context("Scanner stdout")?);
+            worker::read_single_frame(stdout)
+        })();
+        if exchange.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait()?;
+        match (status.code(), exchange) {
+            (Some(0), Ok(results)) => Ok(WorkerResult::Complete(EstateWorkerOutput {
+                revision: self.revision.clone(),
+                results,
+            })),
+            (Some(73), _) => Ok(WorkerResult::MemoryLimit),
+            (Some(74), _) => Ok(WorkerResult::RuntimeUnavailable),
+            _ => Ok(WorkerResult::InvalidOutput),
+        }
+    }
+}
+
+fn cell_location(location: &str) -> Option<(&str, u32, &str)> {
+    if let Some(suffix) = location.strip_prefix("csv/row/") {
+        let (row, column) = suffix.split_once("/cell/")?;
+        return Some(("csv", row.parse().ok()?, column));
+    }
+    let (sheet, reference) = location.rsplit_once("/cell/")?;
+    let split = reference.find(|c: char| c.is_ascii_digit())?;
+    let (column, row) = reference.split_at(split);
+    if column.is_empty() || !column.bytes().all(|c| c.is_ascii_uppercase()) {
+        return None;
+    }
+    Some((sheet, row.parse().ok()?, column))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn unit(location: &str, value: &str) -> Unit {
+        Unit {
+            location: location.to_owned(),
+            value: value.to_owned(),
+        }
+    }
+
+    fn fixture_job(units: Vec<Unit>) -> EstateScanJob {
+        EstateScanJob::new(
+            PathBuf::new(),
+            ScanRevision {
+                item_id: 1,
+                source_revision: "source".into(),
+                projection_version: 1,
+                analyzer_version: "analyzer".into(),
+                model_version: "model".into(),
+                rules_version: "rules".into(),
+                locale: Locale::Gb,
+            },
+            units,
+        )
+        .unwrap()
+    }
+
+    fn output(job: &EstateScanJob, label: &[usize], matching: &[usize]) -> EstateWorkerOutput {
+        EstateWorkerOutput {
+            revision: job.revision.clone(),
+            results: serde_json::Value::Array(job.units.iter().enumerate().map(|(i, unit)| json!({
+                "unit_sha256": hash(unit.value.as_bytes()), "label": label.contains(&i),
+                "findings": if matching.contains(&i) { json!([{"entity":"email","start":0,"end":1}]) } else { json!([]) }
+            })).collect()),
+        }
+    }
+
+    #[test]
+    fn estate_scan_checks_normalization_offsets_and_partial_output() {
+        let job = fixture_job(vec![unit("mail/body", "e\u{301}🌿\r\nship")]);
+        assert_eq!(job.units[0].value, "é🌿\nship");
+        let mut reply = output(&job, &[], &[0]);
+        reply.results[0]["findings"][0]["end"] = json!(2);
+        let result = job.checked_result(reply, 0).unwrap();
+        let finding = &result.findings[0];
+        assert_eq!((finding.start, finding.end), (0, 6));
+        assert_eq!(finding.value_sha256, hash("é🌿".as_bytes()));
+        let mut reply = output(&job, &[], &[0]);
+        reply.results[0]["findings"][0]["end"] = json!(10);
+        assert!(job.checked_result(reply, 0).is_err());
+        let mut reply = output(&job, &[], &[]);
+        reply.results = json!([]);
+        assert!(job.checked_result(reply, 0).is_err());
+        let mut reply = output(&job, &[], &[]);
+        reply.results[0]["unit_sha256"] = json!("invalid");
+        assert!(job.checked_result(reply, 0).is_err());
+    }
+
+    #[test]
+    fn estate_scan_flags_entire_columns_by_header_or_strict_nonempty_majority() {
+        let job = fixture_job(vec![
+            unit("csv/row/1/cell/1", "Name"),
+            unit("csv/row/2/cell/1", "J"),
+            unit("csv/row/3/cell/1", ""),
+            unit("csv/row/1/cell/2", "Value"),
+            unit("csv/row/2/cell/2", "match"),
+            unit("csv/row/3/cell/2", "clean"),
+            unit("csv/row/4/cell/2", "  "),
+            unit("xl/worksheets/sheet1.xml/cell/A1", "Value"),
+            unit("xl/worksheets/sheet1.xml/cell/A2", "match"),
+            unit("xl/worksheets/sheet1.xml/cell/A3", "match"),
+            unit("xl/worksheets/sheet1.xml/cell/A4", "clean"),
+            unit("xl/worksheets/sheet2.xml/cell/A2", "different sheet"),
+            unit("xl/worksheets/sheet2.xml/cell/B1", "recognized header"),
+            unit("xl/worksheets/sheet2.xml/cell/B2", "clean"),
+        ]);
+        let result = job
+            .checked_result(output(&job, &[0], &[4, 8, 9, 12]), 0)
+            .unwrap();
+        let flagged: BTreeSet<_> = result
+            .findings
+            .iter()
+            .filter(|finding| finding.entity == Entity::PersonalColumn)
+            .map(|finding| finding.location.as_str())
+            .collect();
+        let want: BTreeSet<_> = [0, 1, 2, 7, 8, 9, 10, 12, 13]
+            .into_iter()
+            .map(|index| job.units[index].location.as_str())
+            .collect();
+        assert_eq!(flagged, want);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires a hash-locked packed scanner and built parser worker"]
+    fn estate_scan_real_worker_canaries() {
+        use std::io::Cursor;
+        use zip::{write::SimpleFileOptions, ZipWriter};
+        let runtime = PathBuf::from(std::env::var_os("VZ_ESTATE_RUNTIME").unwrap());
+        let worker = PathBuf::from(std::env::var_os("VZ_ESTATE_WORKER").unwrap());
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (path, xml) in [
+            (
+                "[Content_Types].xml",
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="wb" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Fixture" sheetId="1" r:id="sheet"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="sheet" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+                <row r="1"><c r="A1" t="str"><v>Phone</v></c></row>
+                <row r="2"><c r="A2" t="str"><v>+44 121 234 5678</v></c></row>
+                <row r="3"><c r="A3" t="str"><v>+31 6 12345678</v></c></row>
+                <row r="4" hidden="1"><c r="A4" t="str"><v>hidden@example.com</v></c></row>
+            </sheetData></worksheet>"#,
+            ),
+        ] {
+            zip.start_file(path, SimpleFileOptions::default()).unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+        }
+        let workbook = zip.finish().unwrap().into_inner();
+        for (format, bytes) in [
+            (
+                "csv",
+                b"Phone\n+44 121 234 5678\n+31 6 12345678\n".as_slice(),
+            ),
+            ("xlsx", workbook.as_slice()),
+        ] {
+            let extraction = crate::estate_inventory::document_projection(format, bytes, None);
+            assert_eq!(
+                extraction.status,
+                crate::estate_inventory::Status::Extracted
+            );
+            let mut units = extraction.units;
+            let source_locations: Vec<_> = units
+                .iter()
+                .filter(|unit| unit.value.starts_with('+'))
+                .map(|unit| unit.location.clone())
+                .collect();
+            assert_eq!(source_locations.len(), 2);
+            let delivered = units
+                .iter()
+                .filter(|unit| unit.value.starts_with('+'))
+                .enumerate()
+                .map(|(index, source)| {
+                    unit(&format!("readback/{index}"), &format!("'{}", source.value))
+                })
+                .collect::<Vec<_>>();
+            units.extend(delivered);
+            units.extend([
+                unit("mail/header/from/1", "Fixture <fixture@example.com>"),
+                unit("ocr/page/2", "Second page: raster-fixture@example.net"),
+                unit("fixture/nir-invalid", "NIR: 184021912345600"),
+                unit("fixture/bsn-invalid", "BSN: 123456783"),
+            ]);
+            let job = EstateScanJob::new(
+                runtime.clone(),
+                revision(&runtime, 1, "canary".into(), Locale::Fr).unwrap(),
+                units,
+            )
+            .unwrap();
+            let result = worker::run_estate_scan(&worker, job, || Ok(())).unwrap();
+            assert!(result.peak_rss_bytes > 0);
+            for (index, location) in source_locations.iter().enumerate() {
+                let phone = |location: &str, start| {
+                    result.findings.iter().find(|hit| {
+                        hit.entity == Entity::Phone
+                            && hit.location == location
+                            && hit.start == start
+                    })
+                };
+                let before = phone(location, 0).expect("phone before CSV prefix");
+                let after = phone(&format!("readback/{index}"), 1).expect("phone after CSV prefix");
+                assert_eq!(before.value_sha256, after.value_sha256);
+            }
+            assert!(result
+                .findings
+                .iter()
+                .any(|hit| hit.location == "ocr/page/2" && hit.entity == Entity::Email));
+            assert!(result
+                .findings
+                .iter()
+                .any(|hit| hit.location == "mail/header/from/1" && hit.entity == Entity::Email));
+            assert!(!result
+                .findings
+                .iter()
+                .any(|hit| hit.value_sha256 == hash(b"hidden@example.com")));
+            assert_eq!(
+                result
+                    .findings
+                    .iter()
+                    .filter(|hit| hit.entity == Entity::LabelledCandidate)
+                    .count(),
+                2
+            );
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires a hash-locked packed scanner and a frozen private held-out manifest"]
+    fn estate_scan_heldout_comparison() {
+        use std::{io::BufWriter, time::Instant};
+
+        #[derive(Deserialize)]
+        struct Example {
+            text: String,
+            short: bool,
+            entity: Option<Entity>,
+            start: usize,
+            end: usize,
+        }
+        let manifest = std::env::var("VZ_ESTATE_HELDOUT").unwrap();
+        let runtime = PathBuf::from(std::env::var_os("VZ_ESTATE_RUNTIME").unwrap());
+        let report = std::env::var("VZ_ESTATE_METRICS").unwrap();
+        let worker = PathBuf::from(std::env::var_os("VZ_ESTATE_WORKER").unwrap());
+        let corpus: BTreeMap<Locale, Vec<Example>> =
+            serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
+        let mut report = BufWriter::new(std::fs::File::create(report).unwrap());
+        for (locale, examples) in corpus {
+            for (batch, examples) in examples.chunks(63).enumerate() {
+                let started = Instant::now();
+                let units = examples
+                    .iter()
+                    .enumerate()
+                    .map(|(index, example)| unit(&format!("fixture/{index}"), &example.text))
+                    .collect();
+                let result = worker::run_estate_scan(
+                    &worker,
+                    EstateScanJob::new(
+                        runtime.clone(),
+                        revision(&runtime, 1, "heldout".into(), locale).unwrap(),
+                        units,
+                    )
+                    .unwrap(),
+                    || Ok(()),
+                )
+                .unwrap();
+                let elapsed_ms = started.elapsed().as_millis();
+                let mut expected = Vec::new();
+                let mut hits = Vec::new();
+                for (index, example) in examples.iter().enumerate() {
+                    let location = format!("fixture/{index}");
+                    let mut found = false;
+                    for finding in result
+                        .findings
+                        .iter()
+                        .filter(|hit| hit.location == location)
+                    {
+                        let tp = !found
+                            && example.entity == Some(finding.entity)
+                            && finding.start <= example.start
+                            && finding.end >= example.end;
+                        found |= tp;
+                        hits.push(json!({"entity":finding.entity,"tp":tp,"short":example.short}));
+                    }
+                    if let Some(entity) = example.entity {
+                        expected.push(json!({"entity":entity,"found":found,"short":example.short}));
+                    }
+                }
+                writeln!(
+                    report,
+                    "{}",
+                    json!({"locale":locale,"batch":batch,"expected":expected,
+                    "hits":hits,"peak_rss_bytes":result.peak_rss_bytes,"elapsed_ms":elapsed_ms})
+                )
+                .unwrap();
+                report.flush().unwrap();
+            }
+        }
+    }
+}
