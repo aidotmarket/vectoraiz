@@ -418,7 +418,7 @@ pub struct Projector {
     worker: PathBuf,
     pdfium: Option<PathBuf>,
     scratch: PathBuf,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     inline: bool,
 }
 
@@ -428,9 +428,15 @@ impl Projector {
             worker,
             pdfium,
             scratch,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             inline: false,
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn with_inline_worker(mut self) -> Self {
+        self.inline = true;
+        self
     }
 
     fn run(
@@ -447,7 +453,7 @@ impl Projector {
             pdfium: self.pdfium.clone(),
             output: output.clone(),
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if self.inline {
             job.extract(message)?;
             return Ok(serde_json::from_reader(BufReader::new(File::open(
@@ -469,6 +475,7 @@ impl Projector {
         source: &mut File,
         format: &str,
         check: &dyn Fn() -> Result<()>,
+        record_attempt: impl FnOnce(Status),
     ) -> Result<Extraction> {
         let status = document_status(format);
         if status != Status::Extracted {
@@ -501,7 +508,7 @@ impl Projector {
                 output.write_all(&buffer[..count])?;
             }
         }
-        match self.run(
+        let result = match self.run(
             staging.path(),
             ExtractionInput::Document {
                 path,
@@ -515,8 +522,14 @@ impl Projector {
                 check()?;
                 Ok(Extraction::with_status(worker_status(&error)))
             }
-            _ => bail!("unexpected inventory worker response"),
-        }
+            _ => Err(anyhow::anyhow!("unexpected inventory worker response")),
+        };
+        record_attempt(
+            result
+                .as_ref()
+                .map_or(Status::Unreadable, |value| value.status),
+        );
+        result
     }
 
     fn message(
@@ -862,7 +875,7 @@ pub fn read_projection(
             physical.item_id == item.item_id && item.source_revision == physical.source_revision,
             "Inventory source revision changed"
         );
-        projector.document(&mut source, &physical.format, check)?
+        projector.document(&mut source, &physical.format, check, |_| {})?
     };
     attest(&path, &source, expected)?;
     check()?;
@@ -884,12 +897,24 @@ pub fn scan(
         check,
         emit,
         next_id: 0,
+        root_worker_failed: false,
+        other_projection_outcome: false,
+        pending_roots: Vec::new(),
     };
     for (index, path) in roots.iter().enumerate() {
         check()?;
         scan.root(index as i64 + 1, path)?;
     }
-    Ok(())
+    scan.finish_pending_roots(Some(Status::WorkerFailed))
+}
+
+#[derive(Debug)]
+struct InventoryWrite;
+
+impl std::fmt::Display for InventoryWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Could not write inventory")
+    }
 }
 
 struct Scan<'a> {
@@ -898,15 +923,44 @@ struct Scan<'a> {
     check: &'a dyn Fn() -> Result<()>,
     emit: &'a mut dyn FnMut(Event) -> Result<()>,
     next_id: i64,
+    root_worker_failed: bool,
+    other_projection_outcome: bool,
+    pending_roots: Vec<(i64, Option<String>)>,
 }
 
 impl Scan<'_> {
+    fn emit(&mut self, event: Event) -> Result<()> {
+        (self.emit)(event).context(InventoryWrite)
+    }
+
+    fn record_projection(&mut self, status: Status) {
+        if status == Status::WorkerFailed {
+            self.root_worker_failed = true;
+        } else {
+            self.other_projection_outcome = true;
+        }
+    }
+
+    fn finish_pending_roots(&mut self, reason: Option<Status>) -> Result<()> {
+        for (root_id, root_revision) in std::mem::take(&mut self.pending_roots) {
+            (self.check)()?;
+            self.emit(Event::Root {
+                root_id,
+                root_revision,
+                state: completeness(reason),
+                reason,
+            })?;
+        }
+        Ok(())
+    }
+
     fn id(&mut self) -> i64 {
         self.next_id += 1;
         self.next_id
     }
 
     fn root(&mut self, root_id: i64, root: &Path) -> Result<()> {
+        self.root_worker_failed = false;
         let identity = open_source(root, true, self.excluded)
             .and_then(|file| file.metadata())
             .map(|meta| revision(&meta));
@@ -928,14 +982,14 @@ impl Scan<'_> {
                 "directory".into(),
             );
             row.set_status(status);
-            (self.emit)(Event::Row(row))?;
-            (self.emit)(Event::Traversal(Traversal {
+            self.emit(Event::Row(row))?;
+            self.emit(Event::Traversal(Traversal {
                 root_id,
                 item_id: None,
                 walk: Completeness::Incomplete,
                 reason: Some(status),
             }))?;
-            return (self.emit)(Event::Root {
+            return self.emit(Event::Root {
                 root_id,
                 root_revision: None,
                 state: Completeness::Incomplete,
@@ -971,7 +1025,7 @@ impl Scan<'_> {
                         "unknown".into(),
                     );
                     row.set_status(Status::Unreadable);
-                    (self.emit)(Event::Row(row))?;
+                    self.emit(Event::Row(row))?;
                     walk_issue = Some(Status::Unreadable);
                     continue;
                 }
@@ -1019,10 +1073,13 @@ impl Scan<'_> {
                         walk_issue = Some(Status::Unreadable);
                     }
                 }
-                (self.emit)(Event::Row(row))?;
+                self.emit(Event::Row(row))?;
             } else if kind.is_file() {
                 if let Some(issue) = self.file(entry.path(), row)? {
                     scope_issue = Some(issue);
+                }
+                if self.other_projection_outcome {
+                    self.finish_pending_roots(None)?;
                 }
             } else {
                 row.set_status(if kind.is_symlink() {
@@ -1030,7 +1087,7 @@ impl Scan<'_> {
                 } else {
                     Status::Special
                 });
-                (self.emit)(Event::Row(row))?;
+                self.emit(Event::Row(row))?;
             }
         }
         for directory in directories {
@@ -1041,14 +1098,20 @@ impl Scan<'_> {
         if root_revision(root).ok() != identity {
             walk_issue = Some(Status::SourceChanged);
         }
-        (self.emit)(Event::Traversal(Traversal {
+        self.emit(Event::Traversal(Traversal {
             root_id,
             item_id: None,
             walk: completeness(walk_issue),
             reason: walk_issue,
         }))?;
         let reason = walk_issue.or(scope_issue);
-        (self.emit)(Event::Root {
+        // Keep this root fenced until the other roots establish whether the
+        // worker failed on every attempt in the run.
+        if reason.is_none() && self.root_worker_failed && !self.other_projection_outcome {
+            self.pending_roots.push((root_id, identity));
+            return Ok(());
+        }
+        self.emit(Event::Root {
             root_id,
             root_revision: identity,
             state: completeness(reason),
@@ -1126,13 +1189,13 @@ impl Scan<'_> {
                     matches!(row.format.as_str(), "eml" | "mbox").then_some(row.item_id);
                 let archive = row.format == "mbox";
                 let root_id = row.root_id;
-                (self.emit)(Event::Row(row))?;
+                self.emit(Event::Row(row))?;
                 let message_id = unreadable_mail.as_ref().map(|message| message.item_id);
                 if let Some(message) = unreadable_mail {
-                    (self.emit)(Event::Row(message))?;
+                    self.emit(Event::Row(message))?;
                 }
                 for item_id in mail_container.into_iter().chain(message_id) {
-                    (self.emit)(Event::Traversal(Traversal {
+                    self.emit(Event::Traversal(Traversal {
                         root_id,
                         item_id: Some(item_id),
                         walk: Completeness::Incomplete,
@@ -1148,17 +1211,23 @@ impl Scan<'_> {
         row.source_revision = Some(source_revision.clone());
         let mail = matches!(row.format.as_str(), "eml" | "mbox");
         if !mail {
+            let mut attempted = None;
             let outcome = self
                 .projector
-                .document(&mut source, &row.format, self.check);
+                .document(&mut source, &row.format, self.check, |status| {
+                    attempted = Some(status);
+                });
             (self.check)()?;
+            if let Some(status) = attempted {
+                self.record_projection(status);
+            }
             let status = if attest(path, &source, &source_revision).is_err() {
                 Status::SourceChanged
             } else {
                 outcome.map_or(Status::Unreadable, |value| value.status)
             };
             row.set_status(status);
-            (self.emit)(Event::Row(row))?;
+            self.emit(Event::Row(row))?;
             return Ok((status == Status::SourceChanged).then_some(status));
         }
 
@@ -1167,13 +1236,14 @@ impl Scan<'_> {
         let root_id = row.root_id;
         let folder = row.folder.clone();
         let mbox = row.format == "mbox";
-        (self.emit)(Event::Row(row))?;
+        self.emit(Event::Row(row))?;
         let mut ordinal = 0u32;
         // A separate descriptor allows checks even while an MBOX BufReader
         // has read ahead. It also checks the live path on every frame.
         let pinned = source.try_clone()?;
+        let check = self.check;
         let check_source = || {
-            (self.check)()?;
+            check()?;
             attest(path, &pinned, &source_revision)
         };
         let mut emit_message = |frame: estate_mail::FramedMessage| -> Result<()> {
@@ -1182,10 +1252,19 @@ impl Scan<'_> {
                 .checked_add(1)
                 .context("Too many archive messages")?;
             let result = match frame.bytes {
-                Some(bytes) => self
-                    .projector
-                    .message(bytes, mbox, &check_source)
-                    .map_err(|error| worker_status(&error)),
+                Some(bytes) => {
+                    let result = self
+                        .projector
+                        .message(bytes, mbox, &check_source)
+                        .map_err(|error| worker_status(&error));
+                    self.record_projection(match &result {
+                        Ok(items) => items
+                            .first()
+                            .map_or(Status::Malformed, |item| item.extraction.status),
+                        Err(status) => *status,
+                    });
+                    result
+                }
                 None => Err(Status::Limit),
             };
             check_source()?;
@@ -1232,17 +1311,21 @@ impl Scan<'_> {
                 }
             }
         };
+        let failed = match result {
+            Err(error) if error.is::<InventoryWrite>() => return Err(error),
+            result => result.is_err(),
+        };
         (self.check)()?;
         let issue = if check_source().is_err() {
             Some(Status::SourceChanged)
-        } else if result.is_err() && mbox {
+        } else if failed && mbox {
             Some(Status::Interrupted)
-        } else if result.is_err() {
+        } else if failed {
             Some(Status::Unreadable)
         } else {
             None
         };
-        (self.emit)(Event::Traversal(Traversal {
+        self.emit(Event::Traversal(Traversal {
             root_id,
             item_id: Some(item_id),
             walk: completeness(issue),
@@ -1297,7 +1380,7 @@ impl Scan<'_> {
                         | Status::Unreadable
                         | Status::Unsupported
                 );
-            (self.emit)(Event::Row(Row {
+            self.emit(Event::Row(Row {
                 item_id,
                 root_id,
                 parent_id: Some(parent),
@@ -1324,7 +1407,7 @@ impl Scan<'_> {
             }))?;
             if mail_scope {
                 let reason = lost_children.then_some(status);
-                (self.emit)(Event::Traversal(Traversal {
+                self.emit(Event::Traversal(Traversal {
                     root_id,
                     item_id: Some(item_id),
                     walk: completeness(reason),
@@ -1361,6 +1444,60 @@ mod tests {
         ffi::CString,
         os::unix::{ffi::OsStrExt, fs::symlink},
     };
+
+    #[test]
+    fn estate_inventory_keeps_worker_failures_item_level_when_another_projection_succeeds() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let pdf_root = base.join("pdf");
+        let text_root = base.join("text");
+        fs::create_dir(&pdf_root).unwrap();
+        fs::create_dir(&text_root).unwrap();
+        fs::write(
+            pdf_root.join("missing-pdfium.pdf"),
+            include_bytes!("../tests/fixtures/projection-v2.pdf"),
+        )
+        .unwrap();
+        fs::write(text_root.join("working.txt"), "Text").unwrap();
+
+        let mut projector = Projector::new(PathBuf::new(), None, base);
+        projector.inline = true;
+        let mut rows = Vec::new();
+        let mut roots = Vec::new();
+        scan(
+            &[pdf_root, text_root],
+            None,
+            &projector,
+            &|| Ok(()),
+            &mut |event| {
+                match event {
+                    Event::Row(row) if row.kind == Kind::PhysicalFile => {
+                        rows.push((row.root_id, row.status));
+                    }
+                    Event::Root {
+                        root_id,
+                        state,
+                        reason,
+                        ..
+                    } => {
+                        roots.push((root_id, state, reason));
+                    }
+                    _ => {}
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(rows, [(1, Status::WorkerFailed), (2, Status::Extracted)]);
+        roots.sort_unstable_by_key(|(root_id, _, _)| *root_id);
+        assert_eq!(
+            roots,
+            [
+                (1, Completeness::Complete, None),
+                (2, Completeness::Complete, None)
+            ]
+        );
+    }
 
     #[test]
     fn estate_inventory_counts_physical_files_and_logical_children_and_never_follows_links() {

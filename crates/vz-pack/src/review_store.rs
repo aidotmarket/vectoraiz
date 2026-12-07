@@ -2834,12 +2834,23 @@ impl ReviewStore {
         let db = self.open_estate_database(generation)?;
         let scratch = tempfile::tempdir_in(self.estate_directory(generation))?;
         let projector = estate::Projector::new(worker, pdfium, scratch.path().to_owned());
+        self.scan_estate_inventory(&db, generation, roots, &projector, check)
+    }
+
+    fn scan_estate_inventory(
+        &self,
+        db: &Connection,
+        generation: Uuid,
+        roots: &[PathBuf],
+        projector: &estate::Projector,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         let generation_key = generation.to_string();
-        let result = estate::scan(roots, Some(&self.root), &projector, check, &mut |event| {
+        let result = estate::scan(roots, Some(&self.root), projector, check, &mut |event| {
             check()?;
-            Self::record_estate_event(&db, &generation_key, event)
+            Self::record_estate_event(db, &generation_key, event)
         });
-        Self::interrupt_estate(&db)?;
+        Self::interrupt_estate(db)?;
         result
     }
 
@@ -3325,6 +3336,138 @@ fn estate_inventory_rejects_private_and_overlapping_root_aliases() {
 
 #[cfg(unix)]
 #[test]
+fn estate_inventory_attachment_write_error_fences_the_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let store = ReviewStore::open(&base.join("reviews")).unwrap();
+    let root = base.join("source");
+    fs::create_dir(&root).unwrap();
+    let roots = [root];
+    let message = b"Subject: Estate fixture\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nMessage body\r\n--x\r\nContent-Type: text/plain; name=attachment.txt\r\nContent-Disposition: attachment\r\n\r\nAttachment body\r\n--x--\r\n";
+
+    for format in ["eml", "mbox"] {
+        let path = roots[0].join(format!("message.{format}"));
+        let mut bytes = Vec::new();
+        if format == "mbox" {
+            bytes.extend_from_slice(b"From sender Thu Jan  1 00:00:00 1970\n");
+        }
+        bytes.extend_from_slice(message);
+        fs::write(&path, bytes).unwrap();
+
+        let generation = Uuid::new_v4();
+        store.begin_estate_inventory(generation, &roots).unwrap();
+        let db = store.open_estate_database(generation).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_attachment BEFORE INSERT ON inventory_rows
+             WHEN NEW.kind = 'attachment' AND NEW.format = 'txt'
+             BEGIN SELECT RAISE(ABORT, 'fixture attachment write failed'); END;",
+        )
+        .unwrap();
+        let projector =
+            estate::Projector::new(PathBuf::new(), None, base.clone()).with_inline_worker();
+        let error = store
+            .scan_estate_inventory(&db, generation, &roots, &projector, &|| Ok(()))
+            .unwrap_err();
+        assert!(error
+            .downcast_ref::<rusqlite::Error>()
+            .unwrap()
+            .to_string()
+            .contains("fixture attachment write failed"));
+
+        // Inspect the state left by the scan before page loading can recover it.
+        let page = store
+            .estate_inventory_page(generation, None, EstateFilters::default(), true)
+            .unwrap();
+        assert_eq!(page.roots[0].state, Completeness::Incomplete);
+        assert_eq!(page.roots[0].walk, Completeness::Incomplete);
+        assert_eq!(page.roots[0].reason, Some(Status::Interrupted));
+        assert_eq!((page.totals.messages, page.totals.attachments), (1, 0));
+        let row = &page
+            .rows
+            .iter()
+            .find(|entry| entry.row.kind == estate::Kind::Message)
+            .unwrap()
+            .row;
+        assert_eq!(row.status, Status::Extracted);
+        let error = store
+            .estate_item_projection(
+                generation,
+                row.item_id,
+                row.source_revision.as_deref().unwrap(),
+                PathBuf::new(),
+                None,
+                &|| Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ListingError>(),
+            Some(&ListingError::StaleGeneration)
+        );
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn estate_inventory_fences_wholly_failed_worker_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let store = ReviewStore::open(&base.join("reviews")).unwrap();
+    let root = base.join("source");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("document.txt"), "Text").unwrap();
+    fs::write(root.join("message.eml"), "Subject: Fixture\n\nText").unwrap();
+    fs::write(root.join("eligible.png"), "Image coverage").unwrap();
+    let roots = [root];
+    let generation = Uuid::new_v4();
+    store.begin_estate_inventory(generation, &roots).unwrap();
+    store
+        .run_estate_inventory(
+            generation,
+            &roots,
+            base.join("missing-worker"),
+            None,
+            &|| Ok(()),
+        )
+        .unwrap();
+
+    let page = store
+        .estate_inventory_page(generation, None, EstateFilters::default(), false)
+        .unwrap();
+    assert_eq!(page.roots[0].state, Completeness::Incomplete);
+    assert_eq!(page.roots[0].walk, Completeness::Complete);
+    assert_eq!(page.roots[0].reason, Some(Status::WorkerFailed));
+    for kind in [estate::Kind::PhysicalFile, estate::Kind::Message] {
+        assert!(page.rows.iter().any(|entry| {
+            entry.row.kind == kind
+                && entry.row.status == Status::WorkerFailed
+                && entry.row.reason == Status::WorkerFailed.reason()
+        }));
+    }
+    let row = &page
+        .rows
+        .iter()
+        .find(|entry| entry.row.status == Status::NeedsOcr)
+        .unwrap()
+        .row;
+    let error = store
+        .estate_item_projection(
+            generation,
+            row.item_id,
+            row.source_revision.as_deref().unwrap(),
+            PathBuf::new(),
+            None,
+            &|| Ok(()),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<ListingError>(),
+        Some(&ListingError::StaleGeneration)
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn estate_inventory_fences_lost_traversal_and_disconnected_roots() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -3347,12 +3490,7 @@ fn estate_inventory_fences_lost_traversal_and_disconnected_roots() {
         )
         .unwrap();
     }
-    fs::write(
-        clean_root.join("worker-failure.txt"),
-        "The worker path is missing",
-    )
-    .unwrap();
-    let unreadable_file = clean_root.join("unreadable.txt");
+    let unreadable_file = clean_root.join("unreadable.bin");
     fs::write(&unreadable_file, "Unreadable item").unwrap();
     fs::set_permissions(&unreadable_file, fs::Permissions::from_mode(0o000)).unwrap();
     let file_unreadable = File::open(&unreadable_file).is_err();
@@ -3378,17 +3516,12 @@ fn estate_inventory_fences_lost_traversal_and_disconnected_roots() {
     assert_eq!(page.roots[2].state, Completeness::Complete);
     assert_eq!(page.roots[3].reason, Some(Status::RootUnavailable));
     assert_eq!(page.roots[3].walk, Completeness::Incomplete);
-    assert!(page
-        .rows
-        .iter()
-        .any(|entry| entry.row.status == Status::WorkerFailed
-            && entry.row.relative_path.as_deref() == Some("worker-failure.txt")));
     if file_unreadable {
         assert!(page
             .rows
             .iter()
             .any(|entry| entry.row.status == Status::Unreadable
-                && entry.row.relative_path.as_deref() == Some("unreadable.txt")));
+                && entry.row.relative_path.as_deref() == Some("unreadable.bin")));
     }
     if unreadable {
         assert_eq!(page.roots[1].reason, Some(Status::Unreadable));
