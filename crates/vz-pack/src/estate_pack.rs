@@ -803,4 +803,80 @@ mod tests {
         fs::write(&zip, appended).unwrap();
         assert!(verify(&zip).is_err());
     }
+    #[test]
+    fn estate_message_and_attachment_read_back_as_linked_utf8_text() {
+        let work = tempfile::tempdir().unwrap();
+        let generation = Uuid::new_v4();
+        let parts = [
+            vec!["Subject: Fiche", "Résumé du dossier"],
+            vec!["Données jointes"],
+        ];
+        let mut members = Vec::new();
+        for (i, units) in parts.iter().enumerate() {
+            let kind = if i == 0 {
+                MemberKind::Message
+            } else {
+                MemberKind::Document
+            };
+            let name = member_name(i, kind);
+            let body = units.join("\n");
+            fs::write(work.path().join(&name), &body).unwrap();
+            members.push(MemberLedger {
+                item_id: i as i64 + 1,
+                source_path: work.path().join("private.eml"),
+                entry: IndexEntry {
+                    name,
+                    kind,
+                    content_date: None,
+                    parent_message: (i == 1).then(|| member_name(0, MemberKind::Message)),
+                },
+                size: body.len() as u64,
+                sha256: hash(body.as_bytes()).unwrap(),
+                transforms: BTreeMap::new(),
+                text_lengths: units.iter().map(|value| value.len()).collect(),
+            });
+        }
+        let mut card = card(members.iter().map(|m| m.size).sum(), 0);
+        card.document_count = 2;
+        card.table_count = 0;
+        card.formats = BTreeSet::from([SourceFormat::Eml, SourceFormat::Txt]);
+        let mut ledger = EstateLedger {
+            pack_id: Uuid::new_v4(),
+            members,
+            sample: None,
+            sample_transform_count: 0,
+            identity_terms: Vec::new(),
+        };
+        let zip = work.path().join(ZIP_NAME);
+        write_zip(
+            File::create(&zip).unwrap(),
+            work.path(),
+            &card,
+            &ledger.index(),
+            &|| Ok(()),
+        )
+        .unwrap();
+        verify_zip(
+            &zip,
+            &card,
+            &ledger,
+            generation,
+            &|| Ok(()),
+            |member, units, _| {
+                assert_eq!(
+                    units.into_iter().map(|u| u.value).collect::<Vec<_>>(),
+                    parts[member.item_id as usize - 1]
+                );
+                Ok(())
+            },
+        )
+        .unwrap();
+        ledger.members[1].entry.parent_message = Some("missing.txt".into());
+        assert!(
+            verify_zip(&zip, &card, &ledger, generation, &|| Ok(()), |_, _, _| Ok(
+                ()
+            ))
+            .is_err()
+        );
+    }
 }
