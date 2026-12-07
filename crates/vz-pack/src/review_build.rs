@@ -3617,7 +3617,7 @@ pub(crate) mod raw_estate {
             (exact.location.as_str(), exact.start, exact.end),
             ("text/1", 6, 26)
         );
-        verify_findings(&[exact.clone()], &allowed.delivered).unwrap();
+        verify_findings(std::slice::from_ref(exact), &allowed.delivered).unwrap();
         let mut moved = exact.clone();
         moved.location = "text/2".into();
         assert!(verify_findings(&[moved], &allowed.delivered).is_err());
@@ -3723,6 +3723,14 @@ pub(crate) mod raw_estate {
             );
         }
         if !sample {
+            ensure!(
+                !candidate.decisions.iter().any(|decision| {
+                    decision.target.surface == EstateSurface::DerivedPackage
+                        && matches!(decision.disposition, EstateDisposition::Omit)
+                }),
+                "Selected inventory item {} has a recorded omission. Remove it from the selection.",
+                candidate.row.item_id
+            );
             ensure!(
                 candidate.decisions.iter().all(|decision| {
                     decision.target.surface != EstateSurface::DerivedPackage
@@ -3924,8 +3932,8 @@ pub(crate) mod raw_estate {
             csv,
             check,
         )?;
-        if let Some(underlying) = scans.underlying() {
-            verify_findings(&underlying.findings, &allowed.underlying)?;
+        if csv.is_some() {
+            verify_findings(&scans.underlying().findings, &allowed.underlying)?;
         }
         verify_findings(&scans.delivered().findings, &allowed.delivered)
     }
@@ -4118,9 +4126,11 @@ pub(crate) mod raw_estate {
                         projection.units,
                         &sample_target,
                         &mut Summary::default(),
-                    )?;
+                    )
+                    .with_context(|| EstateItemReviewError(item_id))?;
                     let mut derived =
-                        derive(candidate.row.kind, format, units, &projection.table_columns)?;
+                        derive(candidate.row.kind, format, units, &projection.table_columns)
+                            .with_context(|| EstateItemReviewError(item_id))?;
                     let chosen = match table {
                         Some(table)
                             if table > 0
@@ -4144,7 +4154,8 @@ pub(crate) mod raw_estate {
                         parent_message: None,
                     };
                     let (member, bytes, transforms) =
-                        build_member(generation, candidate, chosen, entry)?;
+                        build_member(generation, candidate, chosen, entry)
+                            .with_context(|| EstateItemReviewError(item_id))?;
                     ensure!(
                         bytes.len() <= MAX_SAMPLE_BYTES,
                         "Standalone sample exceeds the byte limit"
@@ -4264,7 +4275,7 @@ pub(crate) mod raw_estate {
                 first.revision.clone(),
                 units,
             )?;
-            let scan = vz_core::worker::run_estate_scan(&context.worker, job, &check)?;
+            let scan = vz_core::worker::run_estate_scan(&context.worker, job, check)?;
             verify_findings(&scan.findings, &BTreeSet::new())
                 .context("The data card or member index has an unresolved finding")?;
         }
@@ -4284,15 +4295,15 @@ pub(crate) mod raw_estate {
             generation,
             &check,
             |member, units, _| {
-                let revision = &by_id[&member.item_id].scan.revision;
+                let scan = &by_id[&member.item_id].scan;
                 ensure_private_terms_absent(&units, &terms)?;
                 readback(
                     &context,
                     EstateReadbackContext {
                         generation,
-                        scan_run: first.run,
+                        scan_run: scan.run,
                         target: &target,
-                        revision,
+                        revision: &scan.revision,
                     },
                     member,
                     units,
@@ -4313,14 +4324,15 @@ pub(crate) mod raw_estate {
                 generation,
                 EstateSurface::Sample,
                 &mut |member, units, _| {
+                    let scan = &by_id[&member.item_id].scan;
                     ensure_private_terms_absent(&units, &terms)?;
                     readback(
                         &context,
                         EstateReadbackContext {
                             generation,
-                            scan_run: first.run,
+                            scan_run: scan.run,
                             target: &sample_target,
-                            revision: &by_id[&member.item_id].scan.revision,
+                            revision: &scan.revision,
                         },
                         member,
                         units,

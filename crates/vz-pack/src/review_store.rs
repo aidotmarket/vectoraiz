@@ -1668,6 +1668,9 @@ fn sync_directory(path: &Path) -> Result<()> {
 }
 
 #[cfg(all(test, any(unix, windows)))]
+pub(crate) use tests::with_accepted_transfer_fixture;
+
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
     use crate::{
@@ -1745,6 +1748,23 @@ mod tests {
     fn policy() -> (Arc<Policy>, ListingPolicy) {
         let source = Arc::new(Policy(Mutex::new(ManagedPolicy::Allowed)));
         (source.clone(), ListingPolicy::new(source))
+    }
+
+    pub(crate) fn with_accepted_transfer_fixture(
+        name: &str,
+        bytes: &[u8],
+        run: impl FnOnce(&ReviewStore, &ListingPolicy, &CurrentReview, &Path),
+    ) {
+        let fixture = Fixture::new();
+        fs::write(fixture.0.join("rebuilt").join(name), bytes).unwrap();
+        let store = ReviewStore::open(&fixture.0.join("reviews")).unwrap();
+        let (_, policy) = policy();
+        let pack = store.lock(&policy, Uuid::new_v4()).unwrap();
+        let current = fixture.freeze(&pack);
+        pack.accept(&current).unwrap();
+        let directory = pack.generation_path(&current);
+        drop(pack);
+        run(&store, &policy, &current, &directory);
     }
     fn stale<T>(result: Result<T>) {
         assert!(matches!(
@@ -4190,13 +4210,11 @@ fn estate_scan_decisions_round_trip_independent_targets_and_authored_fields() {
     store
         .record_estate_scan_decision(&omission, &sample_target, &unit, None, None, &runtime)
         .unwrap();
-    let column_headers = BTreeSet::new();
     let binding = |target| EstateReadbackContext {
         generation,
         scan_run: run,
         revision: &revision,
         target,
-        column_headers: &column_headers,
     };
     let saved = store
         .estate_scan_decision(
@@ -4265,7 +4283,6 @@ fn estate_scan_decisions_round_trip_independent_targets_and_authored_fields() {
         scan_run: authored_run,
         revision: &authored_revision,
         target: &authored_target,
-        column_headers: &column_headers,
     };
     let evidence = EstateReadbackScans::fixture(
         binding(),
@@ -5145,6 +5162,17 @@ pub(crate) enum EstateTransferState {
     Complete,
 }
 
+#[derive(Debug)]
+pub(crate) struct EstateDestinationCollision;
+
+impl std::fmt::Display for EstateDestinationCollision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Estate destination was occupied during exclusive creation. Stage a new package before retrying.")
+    }
+}
+
+impl std::error::Error for EstateDestinationCollision {}
+
 impl PackReview<'_> {
     pub(crate) fn invalidate_estate(&self, current: &CurrentReview) -> Result<()> {
         self.estate_payload(current, false)?;
@@ -5214,7 +5242,7 @@ impl PackReview<'_> {
                     !path
                         .join(format!("estate-collision-{}.json", intent.job_id))
                         .try_exists()?,
-                    "Estate destination was occupied during exclusive creation"
+                    EstateDestinationCollision
                 );
                 let state = if path
                     .join(format!("completed-{}.json", intent.job_id))
@@ -5251,7 +5279,7 @@ impl PackReview<'_> {
                 .join(format!("estate-collision-{}.json", intent.job_id)),
             &intent.destination_commitment,
         )?;
-        anyhow::bail!("Estate destination was occupied during exclusive creation")
+        Err(EstateDestinationCollision.into())
     }
 
     pub(crate) fn estate_completed(

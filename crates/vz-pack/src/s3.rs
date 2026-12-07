@@ -350,11 +350,6 @@ pub(crate) fn upload_estate(
     region: &str,
     scope: Option<&str>,
 ) -> Result<serde_json::Value> {
-    use crate::{
-        estate_pack::ZIP_NAME, review_store::EstateTransferState, review_transfer::uncertain,
-    };
-    use reqwest::StatusCode;
-
     let origin = url::Url::parse(endpoint)?;
     ensure!(
         matches!(origin.scheme(), "http" | "https")
@@ -385,9 +380,7 @@ pub(crate) fn upload_estate(
         "Invalid bucket or region"
     );
     let prefix = format!("vz/{}", current.pack_id);
-    let key = format!("{prefix}/{ZIP_NAME}");
     let endpoint = origin.as_str().trim_end_matches('/');
-    let destination = format!("bucket:{endpoint}/{bucket}/{key}");
     ensure!(
         scope.is_none_or(|scope| scope == format!("bucket:{endpoint}/{bucket}")),
         "Destination differs from the recorded disclosure scope"
@@ -409,6 +402,26 @@ pub(crate) fn upload_estate(
         session: std::env::var("AWS_SESSION_TOKEN").ok(),
         cancel: guard.cancellation_token(),
     };
+    transfer_estate(guard, current, artifact, expected, &s3)
+}
+
+fn transfer_estate(
+    guard: &crate::review_store::PackReview<'_>,
+    current: &CurrentReview,
+    artifact: &Path,
+    expected: &crate::review::StagedArtifact,
+    s3: &S3<'_>,
+) -> Result<serde_json::Value> {
+    use crate::{
+        estate_pack::ZIP_NAME,
+        review_store::{EstateDestinationCollision, EstateTransferState},
+        review_transfer::uncertain,
+    };
+    use reqwest::StatusCode;
+
+    const OWNER_HEADER: &str = "x-amz-meta-vz-transfer-id";
+    let key = format!("{}/{ZIP_NAME}", s3.prefix);
+    let destination = format!("bucket:{}/{}/{key}", s3.endpoint, s3.bucket);
     let (intent, state) = guard.estate_intent(current, &destination, || {
         ensure!(
             s3.estate_prefix()?.is_empty(),
@@ -416,6 +429,16 @@ pub(crate) fn upload_estate(
         );
         Ok(())
     })?;
+    // The local intent is durable before sending its random ID with the PUT.
+    // A retry can recover a lost response only from an object bearing that ID.
+    let transfer_id = intent.job_id.to_string();
+    let is_owned = |response: &Response| {
+        response
+            .headers()
+            .get(OWNER_HEADER)
+            .and_then(|v| v.to_str().ok())
+            == Some(transfer_id.as_str())
+    };
     let result = (|| {
         guard.check_accepted(current)?;
         let previous = if state == EstateTransferState::Fresh {
@@ -435,10 +458,9 @@ pub(crate) fn upload_estate(
                 state != EstateTransferState::Complete,
                 "Previously verified bucket object is unavailable"
             );
-            ensure!(
-                s3.estate_prefix()?.is_empty(),
-                "Estate bucket prefix contains unexpected objects"
-            );
+            if !s3.estate_prefix()?.is_empty() {
+                guard.estate_reject_collision(&intent)?;
+            }
             let hash = String::from(expected.sha256.clone());
             crate::review_transfer::estate_readback(artifact, expected, &|| guard.check_policy())?;
             guard.check_accepted(current)?;
@@ -447,7 +469,10 @@ pub(crate) fn upload_estate(
                 Some(ZIP_NAME),
                 &hash,
                 Some((Box::new(std::fs::File::open(artifact)?), expected.size)),
-                BTreeMap::from([("x-amz-meta-sha256", hash.clone())]),
+                BTreeMap::from([
+                    ("x-amz-meta-sha256", hash.clone()),
+                    (OWNER_HEADER, transfer_id.clone()),
+                ]),
             )?;
             if response.status() == StatusCode::PRECONDITION_FAILED
                 && state == EstateTransferState::Fresh
@@ -467,6 +492,13 @@ pub(crate) fn upload_estate(
             metadata.status().is_success(),
             "Bucket HEAD failed: HTTP {}",
             metadata.status()
+        );
+        if state != EstateTransferState::Complete && !is_owned(&metadata) {
+            guard.estate_reject_collision(&intent)?;
+        }
+        ensure!(
+            is_owned(&metadata),
+            "Bucket object ownership could not be verified"
         );
         let hash = String::from(expected.sha256.clone());
         let header = |name| -> Result<_> {
@@ -498,6 +530,7 @@ pub(crate) fn upload_estate(
         )?;
         ensure!(
             body.status().is_success()
+                && is_owned(&body)
                 && body.headers().get("etag").and_then(|v| v.to_str().ok()) == Some(etag)
                 && body
                     .headers()
@@ -538,5 +571,268 @@ pub(crate) fn upload_estate(
         guard.estate_completed(&intent, &receipt)?;
         Ok(receipt)
     })();
-    result.map_err(|error| uncertain(&destination, error))
+    result.map_err(|error| {
+        if error.is::<EstateDestinationCollision>() {
+            error
+        } else {
+            uncertain(&destination, error)
+        }
+    })
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use super::*;
+    use crate::{
+        estate_pack::ZIP_NAME,
+        listing_policy::ListingPolicy,
+        review_store::{
+            with_accepted_transfer_fixture, CurrentReview, EstateDestinationCollision, ReviewStore,
+        },
+    };
+    use std::{
+        fs,
+        io::{BufRead, BufReader, Cursor, Write},
+        net::TcpListener,
+        sync::mpsc,
+        thread,
+        time::Duration,
+    };
+
+    fn serve_bucket(
+        listener: TcpListener,
+        stop: mpsc::Receiver<()>,
+        prefix: &str,
+        bytes: &[u8],
+        external_write: bool,
+    ) -> Vec<String> {
+        let mut requests = Vec::new();
+        let mut owner = None;
+        let mut occupied = false;
+        let hash = vz_core::pipeline::sha256(bytes);
+        while stop.try_recv() == Err(mpsc::TryRecvError::Empty) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(error) => panic!("Fixture listener: {error}"),
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut request = line.split_whitespace();
+            let method = request.next().unwrap();
+            let path = request.next().unwrap();
+            let operation = if path.starts_with("/fixture?") {
+                "LIST"
+            } else {
+                method
+            };
+            requests.push(operation.to_owned());
+            let mut headers = BTreeMap::new();
+            for line in reader.by_ref().lines() {
+                let line = line.unwrap();
+                if line.is_empty() {
+                    break;
+                }
+                let (name, value) = line.split_once(':').unwrap();
+                headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+            }
+            let mut list_body = String::new();
+            let mut metadata = String::new();
+            let mut body = &[][..];
+            let status = match operation {
+                "LIST" => {
+                    let contents = if occupied {
+                        format!("<Contents><Key>{prefix}{ZIP_NAME}</Key><ETag>\"fixture\"</ETag><Size>{}</Size></Contents>", bytes.len())
+                    } else {
+                        String::new()
+                    };
+                    list_body = format!("<ListBucketResult><Prefix>{prefix}</Prefix><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>");
+                    occupied |= external_write;
+                    "200 OK"
+                }
+                "PUT" if occupied => "412 Precondition Failed",
+                "PUT" => {
+                    assert_eq!(headers["if-none-match"], "*");
+                    assert_eq!(headers["x-amz-meta-sha256"], hash);
+                    let mut uploaded = vec![0; bytes.len()];
+                    reader.read_exact(&mut uploaded).unwrap();
+                    assert_eq!(uploaded, bytes);
+                    owner = headers.remove("x-amz-meta-vz-transfer-id");
+                    occupied = true;
+                    "200 OK"
+                }
+                "HEAD" | "GET" if occupied => {
+                    metadata = format!("ETag: \"fixture\"\r\nx-amz-meta-sha256: {hash}\r\n");
+                    if let Some(owner) = &owner {
+                        metadata.push_str(&format!("x-amz-meta-vz-transfer-id: {owner}\r\n"));
+                    }
+                    if operation == "GET" {
+                        assert_eq!(headers["if-match"], "\"fixture\"");
+                        body = bytes;
+                    }
+                    "200 OK"
+                }
+                "HEAD" | "GET" => "404 Not Found",
+                _ => panic!("Unexpected fixture request: {operation} {path}"),
+            };
+            if operation == "LIST" {
+                body = list_body.as_bytes();
+            }
+            let len = if operation == "HEAD" && occupied {
+                bytes.len()
+            } else {
+                body.len()
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {len}\r\n{metadata}\r\n"
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+        }
+        requests
+    }
+
+    fn with_bucket(
+        lease_offset: u16,
+        external_write: bool,
+        run: impl FnOnce(&ReviewStore, &ListingPolicy, &CurrentReview, &Path, &S3<'_>),
+    ) -> Vec<String> {
+        let port = std::env::var("KD_BRIDGE_PORT_BASE")
+            .map(|value| {
+                let count = std::env::var("KD_BRIDGE_PORT_COUNT")
+                    .unwrap()
+                    .parse::<u16>()
+                    .unwrap();
+                assert!(lease_offset < count);
+                value.parse::<u16>().unwrap() + lease_offset
+            })
+            .unwrap_or(0);
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("fixture.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"matching ZIP contents").unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        let mut requests = Vec::new();
+        with_accepted_transfer_fixture(ZIP_NAME, &bytes, |store, policy, current, directory| {
+            let s3 = S3 {
+                client: Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(5))
+                    .build()
+                    .unwrap(),
+                endpoint: &endpoint,
+                bucket: "fixture",
+                region: "us-east-1",
+                prefix: format!("vz/{}", current.pack_id),
+                access: "fixture".into(),
+                secret: "fixture".into(),
+                session: None,
+                cancel: tokio_util::sync::CancellationToken::new(),
+            };
+            let prefix = format!("{}/", s3.prefix);
+            let bytes = &bytes;
+            thread::scope(|scope| {
+                let (stop, running) = mpsc::channel();
+                let server = scope
+                    .spawn(move || serve_bucket(listener, running, &prefix, bytes, external_write));
+                run(store, policy, current, directory, &s3);
+                drop(stop);
+                requests = server.join().unwrap();
+            });
+        });
+        requests
+    }
+
+    fn attempt(
+        store: &ReviewStore,
+        policy: &ListingPolicy,
+        current: &CurrentReview,
+        directory: &Path,
+        s3: &S3<'_>,
+    ) -> Result<serde_json::Value> {
+        let guard = store.lock(policy, current.pack_id)?;
+        let artifact = directory.join("payload").join(ZIP_NAME);
+        let expected =
+            crate::estate_pack::artifact(fs::File::open(&artifact)?, ZIP_NAME, &|| Ok(()))?;
+        transfer_estate(&guard, current, &artifact, &expected, s3)
+    }
+
+    #[test]
+    fn estate_bucket_second_listing_collision_is_durable() {
+        let requests = with_bucket(0, true, |store, policy, current, directory, s3| {
+            for _ in 0..2 {
+                let error = attempt(store, policy, current, directory, s3).unwrap_err();
+                assert!(error.is::<EstateDestinationCollision>(), "{error:#}");
+            }
+            let names: Vec<_> = fs::read_dir(directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(names
+                .iter()
+                .any(|name| name.starts_with("estate-collision-")));
+            assert!(!names
+                .iter()
+                .any(|name| name.starts_with("estate-receipt-") || name.starts_with("completed-")));
+        });
+        assert_eq!(requests, ["LIST", "LIST"]);
+    }
+
+    #[test]
+    fn estate_bucket_pending_intent_cannot_claim_an_unowned_zip() {
+        let requests = with_bucket(2, true, |store, policy, current, directory, s3| {
+            let guard = store.lock(policy, current.pack_id).unwrap();
+            let destination = format!(
+                "bucket:{}/{}/{}/{ZIP_NAME}",
+                s3.endpoint, s3.bucket, s3.prefix
+            );
+            assert!(s3.estate_prefix().unwrap().is_empty());
+            let (intent, _) = guard
+                .estate_intent(current, &destination, || Ok(()))
+                .unwrap();
+            drop(guard);
+            let error = attempt(store, policy, current, directory, s3).unwrap_err();
+            assert!(error.is::<EstateDestinationCollision>(), "{error:#}");
+            for record in ["estate-receipt", "completed"] {
+                assert!(!directory
+                    .join(format!("{record}-{}.json", intent.job_id))
+                    .exists());
+            }
+        });
+        assert_eq!(requests, ["LIST", "HEAD"]);
+    }
+
+    #[test]
+    fn estate_bucket_recovers_lost_receipt_for_its_own_put() {
+        let requests = with_bucket(1, false, |store, policy, current, directory, s3| {
+            let receipt = attempt(store, policy, current, directory, s3).unwrap();
+            for entry in fs::read_dir(directory).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("estate-receipt-") || name.starts_with("completed-") {
+                    fs::remove_file(entry.path()).unwrap();
+                }
+            }
+            assert_eq!(
+                attempt(store, policy, current, directory, s3).unwrap(),
+                receipt
+            );
+        });
+        assert_eq!(
+            requests,
+            ["LIST", "LIST", "PUT", "HEAD", "GET", "LIST", "HEAD", "GET", "LIST"]
+        );
+    }
 }

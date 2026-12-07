@@ -132,6 +132,7 @@ pub struct EstateReviewReference {
     pub member_index: crate::estate_pack::MemberIndex,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn estate_stage_review(
     policy: &ListingPolicy,
     store: &ReviewStore,

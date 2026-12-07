@@ -299,7 +299,6 @@ fn folder_with_staged_check(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn check_folder_staging(
     source: &Path,
     staging: &Path,
@@ -316,6 +315,7 @@ fn check_folder_staging(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn folder_inner(
     pack: &Path,
     id: &str,
@@ -1003,7 +1003,7 @@ pub(crate) fn estate_folder(
     scope: Option<&str>,
 ) -> Result<Value> {
     use crate::{
-        review_store::EstateTransferState,
+        review_store::{EstateDestinationCollision, EstateTransferState},
         review_transfer::{estate_destination, estate_readback, uncertain},
     };
 
@@ -1031,8 +1031,9 @@ pub(crate) fn estate_folder(
         let staging_parent = if same_volume {
             private
         } else {
-            root.parent()
-                .context("Estate destination requires a staging directory on the same filesystem")?
+            root.parent().context(
+                "Choose a destination subfolder with a writable parent on the same filesystem",
+            )?
         };
         let stage = stage_estate_zip(
             &root,
@@ -1045,7 +1046,12 @@ pub(crate) fn estate_folder(
                 Ok(())
             },
             &check,
-        )?;
+        );
+        let stage = if same_volume {
+            stage?
+        } else {
+            stage.context("Cross-volume estate staging requires a destination subfolder with a writable parent on the same filesystem")?
+        };
         estate_readback(&stage.1, expected, &check)?;
         Ok::<_, anyhow::Error>(stage)
     };
@@ -1132,7 +1138,13 @@ pub(crate) fn estate_folder(
         guard.estate_completed(&intent, &receipt)?;
         Ok(receipt)
     })();
-    result.map_err(|error| uncertain(&destination_key, error))
+    result.map_err(|error| {
+        if error.is::<EstateDestinationCollision>() {
+            error
+        } else {
+            uncertain(&destination_key, error)
+        }
+    })
 }
 
 #[cfg(all(test, unix))]
