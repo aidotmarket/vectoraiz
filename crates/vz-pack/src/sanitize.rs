@@ -1459,7 +1459,7 @@ impl EstateReadbackScans {
                 })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn fixture(
         context: EstateReadbackContext<'_>,
         unit: &vz_core::estate_inventory::Unit,
