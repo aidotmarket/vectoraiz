@@ -1079,9 +1079,502 @@ pub(crate) fn office_worker(
     result
 }
 
+/// Exact destination determines whether an estate finding can be retained.
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EstateSurface {
+    DerivedPackage,
+    OcrPackage,
+    Index,
+    Sample,
+    Card,
+    Listing,
+    StorageIdentifier,
+}
+
+/// Identity of the reviewed artifact or authored output and where it will go.
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct EstateReleaseTarget {
+    pub surface: EstateSurface,
+    pub output_id: uuid::Uuid,
+    pub destination_scope: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EstateField {
+    Role,
+    AuthorityStatement,
+    Other,
+}
+
+/// Constructed from the locally approved authority record and reviewed field.
+pub struct EstateIdentityApproval<'a> {
+    pub generation: uuid::Uuid,
+    pub surface: EstateSurface,
+    pub field: EstateField,
+    pub field_sha256: &'a str,
+    pub seller_and_estate_names: &'a [String],
+}
+
+impl EstateIdentityApproval<'_> {
+    fn applies(
+        &self,
+        generation: uuid::Uuid,
+        surface: EstateSurface,
+        field: EstateField,
+        value: &str,
+    ) -> bool {
+        self.generation == generation
+            && self.surface == surface
+            && self.field == field
+            && matches!(surface, EstateSurface::Card | EstateSurface::Listing)
+            && matches!(field, EstateField::Role | EstateField::AuthorityStatement)
+            && self.field_sha256 == vz_core::estate_scan::hash(value.as_bytes())
+    }
+
+    fn name_matches(&self, value: &str) -> bool {
+        let value = vz_core::estate_scan::normalize(value).to_lowercase();
+        self.seller_and_estate_names.iter().any(|name| {
+            !name.trim().is_empty()
+                && vz_core::estate_scan::normalize(name.trim()).to_lowercase() == value
+        })
+    }
+}
+
+/// Apply the same approved name allowance to Presidio person spans and the
+/// existing local identity-term fence. Other categories are always preserved.
+pub fn estate_field_findings(
+    generation: uuid::Uuid,
+    surface: EstateSurface,
+    field: EstateField,
+    unit: &vz_core::estate_inventory::Unit,
+    terms: &[String],
+    approval: Option<&EstateIdentityApproval<'_>>,
+    findings: &[vz_core::estate_scan::Finding],
+) -> Result<Vec<vz_core::estate_scan::Finding>> {
+    let allowance = approval.filter(|a| a.applies(generation, surface, field, &unit.value));
+    if let Some(approval) = allowance {
+        let lower = unit.value.to_lowercase();
+        for term in terms {
+            let term = term.trim().to_lowercase();
+            if term.is_empty() {
+                continue;
+            }
+            if !approval.name_matches(&term) {
+                check_identifier(&unit.value, &[term])?;
+                continue;
+            }
+            for (start, name) in lower.match_indices(&term) {
+                let left = lower[..start].chars().next_back();
+                let right = lower[start + name.len()..].chars().next();
+                ensure!(
+                    !left.is_some_and(char::is_alphanumeric)
+                        && !right.is_some_and(char::is_alphanumeric),
+                    "identity match outside approved name boundary"
+                );
+            }
+        }
+    } else {
+        check_identifier(&unit.value, terms)?;
+    }
+    let normalized = vz_core::estate_scan::normalize(&unit.value);
+    Ok(findings
+        .iter()
+        .filter(|finding| {
+            finding.location == unit.location
+                && !(finding.entity == vz_core::estate_scan::Entity::Person
+                    && normalized
+                        .get(finding.start..finding.end)
+                        .is_some_and(|name| allowance.is_some_and(|a| a.name_matches(name))))
+        })
+        .cloned()
+        .collect())
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", tag = "action")]
+pub enum EstateDisposition {
+    Redact,
+    Omit,
+    Retain {
+        actor: String,
+        approved_at: chrono::DateTime<chrono::Utc>,
+        exact_value: String,
+        destination_scope: String,
+        disclosure_basis: String,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct EstateReviewDecision {
+    pub generation: uuid::Uuid,
+    pub scan_run: uuid::Uuid,
+    pub revision: vz_core::estate_scan::ScanRevision,
+    pub target: EstateReleaseTarget,
+    pub finding: vz_core::estate_scan::Finding,
+    pub expected_output_sha256: Option<String>,
+    pub disposition: EstateDisposition,
+}
+
+impl EstateReviewDecision {
+    pub fn check(
+        &self,
+        generation: uuid::Uuid,
+        run: uuid::Uuid,
+        revision: &vz_core::estate_scan::ScanRevision,
+        target: &EstateReleaseTarget,
+        unit: &vz_core::estate_inventory::Unit,
+        decoded: Option<&str>,
+    ) -> Result<()> {
+        use vz_core::estate_scan::{hash, normalize};
+        ensure!(
+            self.generation == generation
+                && self.scan_run == run
+                && &self.revision == revision
+                && &self.target == target
+                && !target.output_id.is_nil()
+                && self.finding.location == unit.location,
+            crate::listing_policy::ListingError::StaleGeneration
+        );
+        let value = normalize(&unit.value);
+        let matched = value
+            .get(self.finding.start..self.finding.end)
+            .context("Invalid original scan span")?;
+        ensure!(
+            hash(matched.as_bytes()) == self.finding.value_sha256
+                && self.expected_output_sha256 == decoded.map(|text| hash(text.as_bytes())),
+            crate::listing_policy::ListingError::StaleGeneration
+        );
+        match &self.disposition {
+            EstateDisposition::Redact => ensure!(
+                target.surface != EstateSurface::OcrPackage
+                    && decoded.is_some_and(
+                        |text| matched.is_empty() || !normalize(text).contains(matched)
+                    ),
+                "Redacted readback still contains the original value or requires omission"
+            ),
+            EstateDisposition::Omit => {
+                ensure!(decoded.is_none(), "Omitted unit is present in readback")
+            }
+            EstateDisposition::Retain {
+                actor,
+                approved_at,
+                exact_value,
+                destination_scope,
+                disclosure_basis,
+            } => ensure!(
+                target.surface == EstateSurface::DerivedPackage
+                    && !actor.trim().is_empty()
+                    && *approved_at <= chrono::Utc::now()
+                    && !destination_scope.trim().is_empty()
+                    && target.destination_scope.as_deref() == Some(destination_scope.as_str())
+                    && !disclosure_basis.trim().is_empty()
+                    && !matched.is_empty()
+                    && exact_value == matched
+                    && decoded.is_some_and(|text| normalize(text).contains(matched)),
+                "Retention requires exact buyer-delivered data and current disclosure evidence"
+            ),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct EstateCsvTransform {
+    generation: uuid::Uuid,
+    location: String,
+    original_sha256: String,
+    delivered_sha256: String,
+    inserted: bool,
+}
+
+impl EstateCsvTransform {
+    /// This takes the original decoded value before CSV escaping or prefixing.
+    pub fn record(
+        generation: uuid::Uuid,
+        unit: &vz_core::estate_inventory::Unit,
+    ) -> (Self, String) {
+        use vz_core::estate_scan::hash;
+        let inserted = needs_estate_csv_prefix(&unit.value);
+        let delivered = if inserted {
+            format!("'{}", unit.value)
+        } else {
+            unit.value.clone()
+        };
+        (
+            Self {
+                generation,
+                location: unit.location.clone(),
+                original_sha256: hash(unit.value.as_bytes()),
+                delivered_sha256: hash(delivered.as_bytes()),
+                inserted,
+            },
+            delivered,
+        )
+    }
+
+    /// The caller scans both returned values, then verifies remaining findings
+    /// against the generation's decisions. Strip only a proven inserted byte.
+    pub fn verify<'a>(
+        &self,
+        generation: uuid::Uuid,
+        location: &str,
+        delivered: &'a str,
+    ) -> Result<(&'a str, &'a str)> {
+        use vz_core::estate_scan::hash;
+        ensure!(
+            generation == self.generation
+                && location == self.location
+                && hash(delivered.as_bytes()) == self.delivered_sha256,
+            "CSV readback drift"
+        );
+        let underlying = if self.inserted {
+            delivered
+                .strip_prefix('\'')
+                .context("CSV formula prefix is missing")?
+        } else {
+            delivered
+        };
+        ensure!(
+            hash(underlying.as_bytes()) == self.original_sha256
+                && needs_estate_csv_prefix(underlying) == self.inserted,
+            "CSV formula transformation could not be verified"
+        );
+        Ok((underlying, delivered))
+    }
+}
+
+pub fn needs_estate_csv_prefix(value: &str) -> bool {
+    value.starts_with(['\t', '\r'])
+        || value
+            .trim_start_matches(|c: char| c.is_whitespace() || c.is_control())
+            .starts_with(['=', '+', '-', '@'])
+}
+
+/// Bind decoded release findings to their review context.
+pub struct EstateReadbackContext<'a> {
+    pub generation: uuid::Uuid,
+    pub scan_run: uuid::Uuid,
+    pub target: &'a EstateReleaseTarget,
+    pub revision: &'a vz_core::estate_scan::ScanRevision,
+}
+
+/// Scan the exact decoded release projection, including its verified XLSX
+/// table ranges. For CSV, supply the transform record for every decoded cell.
+pub fn scan_estate_readback(
+    worker: &std::path::Path,
+    runtime: &std::path::Path,
+    context: EstateReadbackContext<'_>,
+    projection: vz_core::estate_inventory::Extraction,
+    csv: Option<&BTreeMap<String, EstateCsvTransform>>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<EstateReadbackScans> {
+    use vz_core::{
+        estate_inventory::{Extraction, Status, Unit},
+        estate_scan::EstateScanJob,
+    };
+    ensure!(
+        projection.status == Status::Extracted,
+        "Release projection is incomplete"
+    );
+    let scan = |projection: Extraction| {
+        let unit_hashes = projection
+            .units
+            .iter()
+            .map(|unit| {
+                (
+                    unit.location.clone(),
+                    vz_core::estate_scan::hash(unit.value.as_bytes()),
+                )
+            })
+            .collect();
+        let request = EstateScanJob::from_projection(
+            runtime.to_owned(),
+            context.revision.clone(),
+            projection,
+        )?;
+        let result = vz_core::worker::run_estate_scan(worker, request, check)?;
+        Ok::<_, anyhow::Error>(EstateReadbackScan {
+            unit_hashes,
+            result,
+        })
+    };
+    let underlying = csv
+        .map(|records| {
+            ensure!(
+                records.len() == projection.units.len(),
+                "CSV transformation records are incomplete"
+            );
+            projection
+                .units
+                .iter()
+                .map(|unit| {
+                    let record = records
+                        .get(&unit.location)
+                        .context("Missing CSV transform record")?;
+                    let (underlying, _) =
+                        record.verify(context.generation, &unit.location, &unit.value)?;
+                    Ok(Unit {
+                        location: unit.location.clone(),
+                        value: underlying.to_owned(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?;
+    let underlying = underlying
+        .map(|units| {
+            scan(Extraction {
+                status: projection.status,
+                units,
+                table_columns: projection.table_columns.clone(),
+            })
+        })
+        .transpose()?;
+    Ok(EstateReadbackScans {
+        generation: context.generation,
+        scan_run: context.scan_run,
+        target: context.target.clone(),
+        underlying,
+        delivered: scan(projection)?,
+    })
+}
+
+pub struct EstateReadbackScans {
+    generation: uuid::Uuid,
+    scan_run: uuid::Uuid,
+    target: EstateReleaseTarget,
+    underlying: Option<EstateReadbackScan>,
+    delivered: EstateReadbackScan,
+}
+
+struct EstateReadbackScan {
+    unit_hashes: BTreeMap<String, String>,
+    result: vz_core::estate_scan::EstateScanResult,
+}
+
+impl EstateReadbackScans {
+    /// Without a CSV transformation, both views use the same verified scan.
+    pub fn underlying(&self) -> &vz_core::estate_scan::EstateScanResult {
+        &self.underlying.as_ref().unwrap_or(&self.delivered).result
+    }
+
+    pub fn delivered(&self) -> &vz_core::estate_scan::EstateScanResult {
+        &self.delivered.result
+    }
+
+    pub(crate) fn contains(
+        &self,
+        decision: &EstateReviewDecision,
+        unit: &vz_core::estate_inventory::Unit,
+    ) -> bool {
+        let unit_hash = vz_core::estate_scan::hash(unit.value.as_bytes());
+        self.generation == decision.generation
+            && self.scan_run == decision.scan_run
+            && self.target == decision.target
+            && std::iter::once(&self.delivered)
+                .chain(self.underlying.as_ref())
+                .any(|scan| {
+                    scan.result.revision == decision.revision
+                        && scan.unit_hashes.get(&unit.location) == Some(&unit_hash)
+                        && scan.result.findings.contains(&decision.finding)
+                })
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn fixture(
+        context: EstateReadbackContext<'_>,
+        unit: &vz_core::estate_inventory::Unit,
+        result: vz_core::estate_scan::EstateScanResult,
+    ) -> Self {
+        Self {
+            generation: context.generation,
+            scan_run: context.scan_run,
+            target: context.target.clone(),
+            underlying: None,
+            delivered: EstateReadbackScan {
+                unit_hashes: BTreeMap::from([(
+                    unit.location.clone(),
+                    vz_core::estate_scan::hash(unit.value.as_bytes()),
+                )]),
+                result,
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires a hash-locked packed scanner and built parser worker"]
+    fn estate_scan_readback_flags_shifted_xlsx_header_in_both_views() {
+        use std::path::PathBuf;
+        use vz_core::{
+            estate_inventory::{Extraction, Status, Unit},
+            estate_scan::{self, Entity},
+        };
+
+        let runtime = PathBuf::from(std::env::var_os("VZ_ESTATE_RUNTIME").unwrap());
+        let worker = PathBuf::from(std::env::var_os("VZ_ESTATE_WORKER").unwrap());
+        let revision =
+            estate_scan::revision(&runtime, 1, "fixture".into(), estate_scan::Locale::Gb).unwrap();
+        let target = EstateReleaseTarget {
+            surface: EstateSurface::DerivedPackage,
+            output_id: uuid::Uuid::new_v4(),
+            destination_scope: None,
+        };
+        let generation = uuid::Uuid::new_v4();
+        let scan_run = uuid::Uuid::new_v4();
+        let context = || EstateReadbackContext {
+            generation,
+            scan_run,
+            target: &target,
+            revision: &revision,
+        };
+        let location = |cell| format!("xl/worksheets/sheet1.xml/cell/{cell}");
+        let projection = Extraction {
+            status: Status::Extracted,
+            units: [
+                ("A1", "the box is empty."),
+                ("A5", "Email"),
+                ("A6", "x"),
+                ("A7", "y"),
+                ("A8", "the box is empty."),
+            ]
+            .into_iter()
+            .map(|(cell, value)| Unit {
+                location: location(cell),
+                value: value.into(),
+            })
+            .collect(),
+            table_columns: BTreeMap::from([(location("A5"), 7)]),
+        };
+        let scans =
+            scan_estate_readback(&worker, &runtime, context(), projection, None, &|| Ok(()))
+                .unwrap();
+        for result in [scans.underlying(), scans.delivered()] {
+            let cells: Vec<_> = result
+                .findings
+                .iter()
+                .filter(|finding| finding.entity == Entity::PersonalColumn)
+                .map(|finding| finding.location.clone())
+                .collect();
+            assert_eq!(cells, [location("A5"), location("A6"), location("A7")]);
+        }
+        let incomplete = Extraction {
+            status: Status::VisibilityUnproven,
+            ..Default::default()
+        };
+        assert!(
+            scan_estate_readback(&worker, &runtime, context(), incomplete, None, &|| Ok(()))
+                .is_err()
+        );
+    }
+
     #[test]
     fn required_format_columns_cannot_be_renamed_or_shadowed() {
         for column in [
@@ -1336,5 +1829,262 @@ mod tests {
             .is_err());
         }
         assert!(check_identifier("neutral-bucket", &["BUCKET".into()]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod estate_scan_tests {
+    use super::*;
+    use vz_core::{
+        estate_inventory::Unit,
+        estate_scan::{hash, Entity, Finding, Locale, ScanRevision},
+    };
+
+    fn example(generation: uuid::Uuid, surface: EstateSurface) -> (EstateReviewDecision, Unit) {
+        let value = "Orion Estate";
+        let unit = Unit {
+            location: "mail/body".into(),
+            value: value.into(),
+        };
+        (
+            EstateReviewDecision {
+                generation,
+                scan_run: uuid::Uuid::new_v4(),
+                revision: ScanRevision {
+                    item_id: 1,
+                    source_revision: "source".into(),
+                    projection_version: 1,
+                    analyzer_version: "analyzer".into(),
+                    model_version: "model".into(),
+                    rules_version: "rules".into(),
+                    locale: Locale::Gb,
+                },
+                target: EstateReleaseTarget {
+                    surface,
+                    output_id: uuid::Uuid::new_v4(),
+                    destination_scope: Some("Fixture private ZIP".into()),
+                },
+                finding: Finding {
+                    location: unit.location.clone(),
+                    entity: Entity::Person,
+                    start: 0,
+                    end: value.len(),
+                    value_sha256: hash(value.as_bytes()),
+                },
+                expected_output_sha256: Some(hash(value.as_bytes())),
+                disposition: EstateDisposition::Retain {
+                    actor: "Fixture reviewer".into(),
+                    approved_at: chrono::Utc::now(),
+                    exact_value: value.into(),
+                    destination_scope: "Fixture private ZIP".into(),
+                    disclosure_basis: "Fixture disclosure basis".into(),
+                },
+            },
+            unit,
+        )
+    }
+
+    #[test]
+    fn estate_scan_retention_rejects_stale_bindings_and_public_destinations() {
+        let generation = uuid::Uuid::new_v4();
+        let (mut decision, unit) = example(generation, EstateSurface::DerivedPackage);
+        let output = Some(unit.value.as_str());
+        let other_scope = EstateReleaseTarget {
+            destination_scope: Some("different destination".into()),
+            ..decision.target.clone()
+        };
+        let other_output = EstateReleaseTarget {
+            output_id: uuid::Uuid::new_v4(),
+            ..decision.target.clone()
+        };
+        assert!(decision
+            .check(
+                generation,
+                decision.scan_run,
+                &decision.revision,
+                &decision.target,
+                &unit,
+                output,
+            )
+            .is_ok());
+        assert!(decision
+            .check(
+                generation,
+                decision.scan_run,
+                &decision.revision,
+                &other_scope,
+                &unit,
+                output,
+            )
+            .is_err());
+        assert!(decision
+            .check(
+                generation,
+                decision.scan_run,
+                &decision.revision,
+                &other_output,
+                &unit,
+                output,
+            )
+            .is_err());
+        let stale_generation = uuid::Uuid::new_v4();
+        assert!(decision
+            .check(
+                stale_generation,
+                decision.scan_run,
+                &decision.revision,
+                &decision.target,
+                &unit,
+                output,
+            )
+            .is_err());
+        assert!(decision
+            .check(
+                generation,
+                uuid::Uuid::new_v4(),
+                &decision.revision,
+                &decision.target,
+                &unit,
+                output,
+            )
+            .is_err());
+        let mut revision = decision.revision.clone();
+        revision.rules_version.push('2');
+        assert!(decision
+            .check(
+                generation,
+                decision.scan_run,
+                &revision,
+                &decision.target,
+                &unit,
+                output,
+            )
+            .is_err());
+        assert!(decision
+            .check(
+                generation,
+                decision.scan_run,
+                &decision.revision,
+                &decision.target,
+                &unit,
+                Some("drift"),
+            )
+            .is_err());
+        for surface in [
+            EstateSurface::Sample,
+            EstateSurface::Card,
+            EstateSurface::Listing,
+            EstateSurface::Index,
+            EstateSurface::OcrPackage,
+        ] {
+            decision.target.surface = surface;
+            assert!(decision
+                .check(
+                    generation,
+                    decision.scan_run,
+                    &decision.revision,
+                    &decision.target,
+                    &unit,
+                    output,
+                )
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn estate_scan_identity_exception_is_bound_to_the_approved_field_and_matching_name() {
+        let generation = uuid::Uuid::new_v4();
+        let (decision, unit) = example(generation, EstateSurface::Card);
+        let names = vec![unit.value.clone()];
+        let field_hash = hash(unit.value.as_bytes());
+        let approval = EstateIdentityApproval {
+            generation,
+            surface: EstateSurface::Card,
+            field: EstateField::AuthorityStatement,
+            field_sha256: &field_hash,
+            seller_and_estate_names: &names,
+        };
+        let mut findings = vec![decision.finding];
+        findings.push(Finding {
+            entity: Entity::Email,
+            ..findings[0].clone()
+        });
+        let checked = estate_field_findings(
+            generation,
+            EstateSurface::Card,
+            EstateField::AuthorityStatement,
+            &unit,
+            &names,
+            Some(&approval),
+            &findings,
+        )
+        .unwrap();
+        assert_eq!(checked.len(), 1);
+        assert_eq!(checked[0].entity, Entity::Email);
+        for (surface, field) in [
+            (EstateSurface::Card, EstateField::Other),
+            (EstateSurface::Listing, EstateField::AuthorityStatement),
+            (
+                EstateSurface::StorageIdentifier,
+                EstateField::AuthorityStatement,
+            ),
+        ] {
+            assert!(estate_field_findings(
+                generation,
+                surface,
+                field,
+                &unit,
+                &names,
+                Some(&approval),
+                &findings
+            )
+            .is_err());
+        }
+        let changed = Unit {
+            location: unit.location,
+            value: format!("{} altered", unit.value),
+        };
+        assert!(estate_field_findings(
+            generation,
+            EstateSurface::Card,
+            EstateField::AuthorityStatement,
+            &changed,
+            &names,
+            Some(&approval),
+            &findings
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn estate_scan_checks_both_csv_values_and_preserves_a_literal_apostrophe() {
+        let generation = uuid::Uuid::new_v4();
+        for (original, inserted) in [
+            ("+44 121 234 5678", true),
+            (" +31 6 12345678", true),
+            ("'+44 121 234 5678", false),
+            ("\tabc", true),
+            ("\r", true),
+            ("rain", false),
+        ] {
+            let unit = Unit {
+                location: "csv/row/2/cell/1".into(),
+                value: original.into(),
+            };
+            let (record, delivered) = EstateCsvTransform::record(generation, &unit);
+            assert_eq!(record.inserted, inserted);
+            assert_eq!(
+                record
+                    .verify(generation, &unit.location, &delivered)
+                    .unwrap(),
+                (original, delivered.as_str())
+            );
+            assert!(record
+                .verify(uuid::Uuid::new_v4(), &unit.location, &delivered)
+                .is_err());
+            assert!(record
+                .verify(generation, &unit.location, &format!("'{delivered}"))
+                .is_err());
+        }
     }
 }

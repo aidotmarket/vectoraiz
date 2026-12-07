@@ -1,0 +1,31 @@
+version: 1
+phones: [US, GB, DE, FR, NL]
+person_labels: {en: PERSON, de: PER, fr: PER, nl: PERSON}
+headers:
+  en: [name, full name, first name, last name, customer name, surname, given name, email, email address, e mail address, phone, tel, phone number, mobile, iban, ssn, social security number, nhs number, nino, national insurance number, address, street, street address, postal code, postcode, zip code]
+  de: [name, vorname, nachname, familienname, e mail, e mail adresse, telefon, telefonnummer, handynummer, iban, steuer id, steueridentifikationsnummer, personalausweisnummer, adresse, straße, hausnummer, plz, postleitzahl]
+  fr: [nom, nom complet, prénom, nom de famille, courriel, e mail, téléphone, numéro de téléphone, portable, iban, nir, insee, numéro insee, numéro de sécurité sociale, adresse, rue, code postal]
+  nl: [naam, volledige naam, voornaam, achternaam, e mail, e mailadres, telefoon, telefoonnummer, mobiel, iban, bsn, burgerservicenummer, adres, straat, huisnummer, postcode]
+national_ids:
+  fr:
+    pattern: '(?<![\p{L}\p{N}])[12][ -]?[0-9]{2}[ -]?(?:0[1-9]|1[0-2])[ -]?(?:2[AB]|0[1-9]|[1-9][0-9])[ -]?[0-9]{3}[ -]?[0-9]{3}[ -]?[0-9]{2}(?![\p{L}\p{N}])'
+    label: 'NIR|INSEE|numéro (?:INSEE|de sécurité sociale)'
+  nl:
+    pattern: '(?<![\p{L}\p{N}])[0-9]{8,9}(?![\p{L}\p{N}])'
+    label: 'BSN|burgerservicenummer'
+addresses:
+  US:
+    - '(?<![\p{L}\p{N}])[0-9]{1,6}[A-Z]? +(?:[\p{L}\p{M}0-9][\p{L}\p{M}0-9’''.-]{0,30} +){1,6}(?:street|st\.?|road|rd\.?|avenue|ave\.?|boulevard|blvd\.?|drive|dr\.?|lane|ln\.?|court|ct\.?|way|place|pl\.?)(?:,? +(?:[\p{L}.-]{1,24} +){0,4}[0-9]{5}(?:-[0-9]{4})?)?(?![\p{L}\p{N}])'
+    - '(?<![\p{L}\p{N}])(?:address|street address|mailing address)\h*[:=]\h*\K[0-9]{1,6}\h+[\p{L}][\p{L}\p{M}0-9 ,.''’-]{1,100}(?=[\r\n;]|$)'
+  GB:
+    - '(?<![\p{L}\p{N}])[0-9]{1,6}[A-Z]? +(?:[\p{L}\p{M}0-9][\p{L}\p{M}0-9’''.-]{0,30} +){1,6}(?:street|st\.?|road|rd\.?|lane|ln\.?|avenue|ave\.?|close|drive|crescent|way|terrace|mews|place|gardens|grove)(?:,? +(?:[\p{L}.-]{1,24} +){0,4}(?:GIR|[A-Z]{1,2}[0-9][0-9A-Z]?) *[0-9][A-Z]{2})?(?![\p{L}\p{N}])'
+    - '(?<![\p{L}\p{N}])(?:address|postal address)\h*[:=]\h*\K[0-9]{1,6}\h+[\p{L}][\p{L}\p{M}0-9 ,.''’-]{1,100}(?=[\r\n;]|$)'
+  DE:
+    - '(?<![\p{L}\p{N}])(?:[\p{L}\p{M}’''.-]{1,26} +){0,3}(?:[\p{L}\p{M}’''.-]{0,36}(?:straße|strasse|str\.?|gasse|weg|allee|platz|ring|ufer|damm)) +[0-9]{1,5}[A-Z]?(?:,? +[0-9]{5}(?: +[\p{L}\p{M}.-]{2,30})?)?(?![\p{L}\p{N}])'
+    - '(?<![\p{L}\p{N}])(?:anschrift|adresse|straße)\h*[:=]\h*\K[\p{L}][\p{L}\p{M} ,.''’-]{1,70} [0-9]{1,5}[A-Z]?(?:,? [0-9]{5}(?: [\p{L}\p{M}.-]{2,30})?)?(?![\p{L}\p{N}])'
+  FR:
+    - '(?<![\p{L}\p{N}])[0-9]{1,5}(?: *bis| *ter|[A-Z])? *(?:, *)?(?:rue|avenue|av\.?|boulevard|bd\.?|allée|chemin|impasse|route|place|quai|passage) +[\p{L}][\p{L}\p{M}’''.-]{0,28}(?: +[\p{L}][\p{L}\p{M}’''.-]{0,28}){0,6}(?:,? +[0-9]{5}(?: +[\p{L}\p{M}.-]{2,30})?)?(?![\p{L}\p{N}])'
+    - '(?<![\p{L}\p{N}])(?:adresse|domicile)\h*[:=]\h*\K[0-9]{1,5}\h+[\p{L}][\p{L}\p{M}0-9 ,.''’-]{1,100}(?=[\r\n;]|$)'
+  NL:
+    - '(?<![\p{L}\p{N}])(?:[\p{L}\p{M}’''.-]{1,26} +){0,4}[\p{L}\p{M}’''.-]{0,38}(?:straat|laan|weg|plein|gracht|kade|dijk|singel|hof|steeg) +[0-9]{1,5}(?:[ -]?[A-Z])?(?:,? +[1-9][0-9]{3} *[A-Z]{2}(?: +[\p{L}\p{M}.-]{2,30})?)?(?![\p{L}\p{N}])'
+    - '(?<![\p{L}\p{N}])(?:woonadres|adres|straat)\h*[:=]\h*\K[\p{L}][\p{L}\p{M} ,.''’-]{1,70} [0-9]{1,5}[A-Z]?(?:,? [1-9][0-9]{3} *[A-Z]{2}(?: [\p{L}\p{M}.-]{2,30})?)?(?![\p{L}\p{N}])'

@@ -155,6 +155,12 @@ class ListingPreviewBuildGate(unittest.TestCase):
                 if self.feature not in line:
                     continue
                 self.assertEqual(path, root / '.github/workflows/native-ci.yml', str(path))
+                estate_invoke_test = (
+                    f'cargo test --locked -p vectoraiz --features {self.feature} '
+                    'estate_ipc_uses_real_handlers_and_restricted_capability'
+                )
+                if line.strip() == estate_invoke_test:
+                    continue
                 prefix = 'run: npm run tauri -- build --debug --ci --features smoke-test,custom-protocol,'
                 self.assertTrue(line.strip().startswith(prefix + self.feature + ' --bundles '), line)
                 self.assertIn('--config src-tauri/gen/stage1.conf.json', line)
@@ -589,7 +595,7 @@ class NoticeGenerators(unittest.TestCase):
                 with patch.object(notices, 'ROOT', root), \
                         patch.object(notices.subprocess, 'run', side_effect=generate), \
                         self.assertRaises(subprocess.CalledProcessError):
-                    notices.main()
+                    notices.main([])
                 self.assertEqual(len(calls), failing + 1)
                 self.assertEqual(output.read_text(), 'prior output')
 

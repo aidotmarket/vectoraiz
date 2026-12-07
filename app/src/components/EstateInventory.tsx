@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
+import { EstateScanReview } from "./ListingReview";
 
 type Completeness = "pending" | "complete" | "incomplete";
 type Kind = "physical_file" | "message" | "attachment" | "skipped_entry";
@@ -230,7 +231,7 @@ export function EstateInventory() {
         <thead><tr><th>Path or part</th><th>Type</th><th>Bytes</th><th>Modified (UTC)</th><th>Content date (UTC)</th><th>Status</th></tr></thead>
         <tbody>
           {page.rows.map(row => <tr key={row.item_id}>
-            <td>{row.relative_path === "" ? "Selected folder" : row.relative_path
+            <td>#{row.item_id} {row.relative_path === "" ? "Selected folder" : row.relative_path
               ?? `${row.source_path ?? "Mail"} · ${kindLabel[row.kind]} ${row.ordinal}${row.mime_part.length ? ` (${row.mime_part.join(".")})` : ""}`}</td>
             <td>{row.format}</td>
             <td>{row.size === null ? "Unknown" : number.format(row.size)}</td>
@@ -242,6 +243,8 @@ export function EstateInventory() {
       </table>
       {cursor !== null && <button onClick={() => setCursor(null)}>First entries</button>}
       {page.next_cursor !== null && <button onClick={() => setCursor(page.next_cursor)}>More entries</button>}
+      {page.roots.every(root => root.state === "complete" && root.walk === "complete")
+        && <EstateScanReview key={generation} generation={generation} />}
     </>}
   </section>;
 }

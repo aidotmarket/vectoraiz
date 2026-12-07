@@ -9,6 +9,7 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs::{self, File, Metadata},
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
@@ -145,13 +146,16 @@ pub struct Unit {
 pub struct Extraction {
     pub status: Status,
     pub units: Vec<Unit>,
+    /// Verified XLSX header cell locations and the inclusive end row of each column.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub table_columns: BTreeMap<String, u32>,
 }
 
 impl Extraction {
     pub(crate) fn with_status(status: Status) -> Self {
         Self {
             status,
-            units: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -311,6 +315,7 @@ pub(crate) fn document_projection(format: &str, input: &[u8], pdfium: Option<&Pa
             } else {
                 Status::Extracted
             },
+            table_columns: projection.estate_table_columns,
             units: projection
                 .nodes
                 .into_iter()
@@ -764,14 +769,16 @@ fn revision(meta: &Metadata) -> String {
     }
 }
 
-pub fn root_revision(path: &Path) -> Result<String> {
-    Ok(revision(&open_nofollow(path, true)?.metadata()?))
+pub fn root_revision(path: &Path, excluded: Option<&Path>) -> Result<String> {
+    Ok(revision(
+        &open_source(path, true, excluded_id(excluded)?)?.metadata()?,
+    ))
 }
 
-fn attest(path: &Path, source: &File, original: &str) -> Result<()> {
+fn attest(path: &Path, source: &File, original: &str, excluded: Option<DirectoryId>) -> Result<()> {
     ensure!(
         revision(&source.metadata()?) == original
-            && revision(&open_nofollow(path, false)?.metadata()?) == original,
+            && revision(&open_source(path, false, excluded)?.metadata()?) == original,
         "Inventory source changed"
     );
     Ok(())
@@ -813,10 +820,15 @@ fn row_path(root: &Path, row: &Row) -> Result<PathBuf> {
     Ok(root.join(relative))
 }
 
-pub fn check_physical_revision(root: &Path, row: &Row) -> Result<()> {
+pub fn check_physical_revision(root: &Path, row: &Row, excluded: Option<&Path>) -> Result<()> {
     if let Some(expected) = &row.source_revision {
         let path = row_path(root, row)?;
-        let meta = open_nofollow(&path, row.status == Status::Directory)?.metadata()?;
+        let meta = open_source(
+            &path,
+            row.status == Status::Directory,
+            excluded_id(excluded)?,
+        )?
+        .metadata()?;
         ensure!(revision(&meta) == *expected, "Inventory source changed");
     }
     Ok(())
@@ -848,12 +860,13 @@ pub fn read_projection(
         "Invalid inventory source"
     );
     let path = row_path(root, physical)?;
-    let mut source = open_source(&path, false, excluded_id(excluded)?)?;
+    let excluded = excluded_id(excluded)?;
+    let mut source = open_source(&path, false, excluded)?;
     let expected = physical
         .source_revision
         .as_deref()
         .context("missing inventory source revision")?;
-    attest(&path, &source, expected)?;
+    attest(&path, &source, expected, excluded)?;
     let projection = if let Some(span) = item.message_span {
         let actual = child_revision(expected, span, &item.mime_part, item.kind);
         ensure!(
@@ -870,7 +883,7 @@ pub fn read_projection(
         source.seek(SeekFrom::Start(span.offset))?;
         let mut bytes = vec![0; span.length as usize];
         source.read_exact(&mut bytes)?;
-        attest(&path, &source, expected)?;
+        attest(&path, &source, expected, excluded)?;
         let items = projector.message(bytes, physical.format == "mbox", check, || {})?;
         items
             .into_iter()
@@ -884,7 +897,7 @@ pub fn read_projection(
         );
         projector.document(&mut source, &physical.format, check, |_| {})?
     };
-    attest(&path, &source, expected)?;
+    attest(&path, &source, expected, excluded)?;
     check()?;
     Ok(projection)
 }
@@ -1102,7 +1115,7 @@ impl Scan<'_> {
                 walk_issue = Some(Status::SourceChanged);
             }
         }
-        if root_revision(root).ok() != identity {
+        if root_revision(root, None).ok() != identity {
             walk_issue = Some(Status::SourceChanged);
         }
         self.emit(Event::Traversal(Traversal {
@@ -1228,7 +1241,7 @@ impl Scan<'_> {
             if let Some(status) = attempted {
                 self.record_projection(status);
             }
-            let status = if attest(path, &source, &source_revision).is_err() {
+            let status = if attest(path, &source, &source_revision, self.excluded).is_err() {
                 Status::SourceChanged
             } else {
                 outcome.map_or(Status::Unreadable, |value| value.status)
@@ -1249,9 +1262,10 @@ impl Scan<'_> {
         // has read ahead. It also checks the live path on every frame.
         let pinned = source.try_clone()?;
         let check = self.check;
+        let excluded = self.excluded;
         let check_source = || {
             check()?;
-            attest(path, &pinned, &source_revision)
+            attest(path, &pinned, &source_revision, excluded)
         };
         let mut emit_message = |frame: estate_mail::FramedMessage| -> Result<()> {
             check_source()?;
@@ -1427,7 +1441,7 @@ impl Scan<'_> {
 }
 
 fn directory_matches(root: &Path, (relative, _, expected): &(PathBuf, i64, String)) -> bool {
-    root_revision(&root.join(relative)).is_ok_and(|actual| actual == *expected)
+    root_revision(&root.join(relative), None).is_ok_and(|actual| actual == *expected)
 }
 
 fn file_stats(row: &mut Row, meta: &Metadata) {

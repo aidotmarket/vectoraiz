@@ -2652,8 +2652,68 @@ mod tests {
         worker.join().unwrap();
     }
 }
+use crate::sanitize::{
+    EstateReadbackContext, EstateReadbackScans, EstateReleaseTarget, EstateReviewDecision,
+    EstateSurface,
+};
 use rusqlite::{named_params, params, Connection, OptionalExtension};
 use vz_core::estate_inventory::{self as estate, Completeness, Event, Row, Status};
+
+use vz_core::estate_scan::{self, Locale as ScanLocale, ScanRevision};
+
+const ESTATE_DECISIONS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS estate_scan_decisions_v2 (
+    item_id INTEGER NOT NULL, finding TEXT NOT NULL, target TEXT NOT NULL,
+    source_sha256 TEXT NOT NULL, output_sha256 TEXT NOT NULL, decision TEXT NOT NULL,
+    PRIMARY KEY(item_id,finding,target,source_sha256,output_sha256)
+);";
+
+pub struct EstateScanRun {
+    pub generation: Uuid,
+    pub run: Uuid,
+    pub locale: ScanLocale,
+    pub worker: PathBuf,
+    pub runtime: PathBuf,
+    pub pdfium: Option<PathBuf>,
+}
+
+type EstateScanner<'a> = dyn Fn(
+        &Path,
+        estate_scan::EstateScanJob,
+        &dyn Fn() -> Result<()>,
+    ) -> Result<estate_scan::EstateScanResult>
+    + 'a;
+
+// Inventory item IDs are positive. Item zero stores the scanner configuration
+// for the run and provides the revision for Card and Listing fields.
+fn estate_run_source_revision(generation: Uuid, run: Uuid) -> String {
+    estate_scan::hash(format!("{generation}/{run}").as_bytes())
+}
+
+pub struct EstateItemScan {
+    pub run: Uuid,
+    pub revision: ScanRevision,
+    pub findings: Vec<estate_scan::Finding>,
+}
+
+#[derive(Default, Serialize)]
+pub struct EstateScanPage {
+    run: Option<String>,
+    state: String,
+    findings: u64,
+    exclusions: u64,
+    scanned_items: u64,
+    rows: Vec<EstateScanEntry>,
+    next_cursor: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct EstateScanEntry {
+    id: i64,
+    item_id: i64,
+    entity: Option<estate_scan::Entity>,
+    location: Option<String>,
+    reason: Option<String>,
+}
 
 const ESTATE_PAGE_SIZE: i64 = 100;
 
@@ -2925,7 +2985,7 @@ impl ReviewStore {
         );
         if !active {
             Self::interrupt_estate(&db)?;
-            Self::refresh_estate_roots(&db)?;
+            self.refresh_estate_roots(&db)?;
         }
         // A live page must observe rows, totals and completion at the same
         // point. Otherwise a final root status can hide rows written after
@@ -2964,7 +3024,9 @@ impl ReviewStore {
                 Self::estate_physical_source(&db, row.item_id)?
             };
             if let Some((root, physical)) = &source {
-                if !active && estate::check_physical_revision(root, physical).is_err() {
+                if !active
+                    && estate::check_physical_revision(root, physical, Some(&self.root)).is_err()
+                {
                     Self::stale_estate_scope(&db, row.root_id, Some(physical.item_id))?;
                 }
             }
@@ -3020,7 +3082,7 @@ impl ReviewStore {
         })
     }
 
-    fn refresh_estate_roots(db: &Connection) -> Result<()> {
+    fn refresh_estate_roots(&self, db: &Connection) -> Result<()> {
         let mut select = db.prepare("SELECT root_id,path,revision FROM inventory_roots WHERE revision IS NOT NULL AND COALESCE(reason,'')!='source_changed'")?;
         let roots = select
             .query_map([], |r| {
@@ -3032,7 +3094,11 @@ impl ReviewStore {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (id, path, expected) in roots {
-            if estate::root_revision(Path::new(&path)).ok().as_deref() != Some(&expected) {
+            if estate::root_revision(Path::new(&path), Some(&self.root))
+                .ok()
+                .as_deref()
+                != Some(&expected)
+            {
                 Self::stale_estate_scope(db, id, None)?;
             }
         }
@@ -3079,7 +3145,7 @@ impl ReviewStore {
     ) -> Result<estate::Extraction> {
         check()?;
         let db = self.open_estate_database(generation)?;
-        Self::refresh_estate_roots(&db)?;
+        self.refresh_estate_roots(&db)?;
         let (root, physical) =
             Self::estate_physical_source(&db, item_id)?.ok_or(ListingError::StaleGeneration)?;
         let state: String = db.query_row(
@@ -3105,11 +3171,11 @@ impl ReviewStore {
         let projector = estate::Projector::new(worker, pdfium, scratch.path().to_owned());
         let result =
             estate::read_projection(&root, &physical, &item, &projector, Some(&self.root), check);
-        if estate::check_physical_revision(&root, &physical).is_err() {
+        if estate::check_physical_revision(&root, &physical, Some(&self.root)).is_err() {
             Self::stale_estate_scope(&db, item.root_id, Some(physical.item_id))?;
             return Err(ListingError::StaleGeneration.into());
         }
-        Self::refresh_estate_roots(&db)?;
+        self.refresh_estate_roots(&db)?;
         let state: String = db.query_row(
             "SELECT state FROM inventory_roots WHERE root_id=?1",
             [physical.root_id],
@@ -3117,6 +3183,558 @@ impl ReviewStore {
         )?;
         ensure!(state == "complete", ListingError::StaleGeneration);
         result
+    }
+
+    pub fn begin_estate_scan(&self, generation: Uuid, run: Uuid, locale: ScanLocale) -> Result<()> {
+        let db = self.open_estate_database(generation)?;
+        self.refresh_estate_scan_scope(&db)?;
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS estate_scan_v1 (
+               run TEXT PRIMARY KEY, locale TEXT NOT NULL, state TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS estate_scan_items_v1 (
+               item_id INTEGER PRIMARY KEY, revision TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS estate_scan_report_v1 (
+               id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL,
+               finding TEXT, reason TEXT, CHECK ((finding IS NULL) != (reason IS NULL))
+             );
+             CREATE INDEX IF NOT EXISTS estate_scan_report_item_v1 ON estate_scan_report_v1(item_id);
+             DROP TABLE IF EXISTS estate_scan_decisions_v1;
+             DELETE FROM estate_scan_report_v1;
+             DELETE FROM estate_scan_items_v1;
+             DELETE FROM estate_scan_v1;",
+        )?;
+        tx.execute_batch(ESTATE_DECISIONS_SCHEMA)?;
+        tx.execute("DELETE FROM estate_scan_decisions_v2", [])?;
+        tx.execute(
+            "INSERT INTO estate_scan_v1 VALUES (?1,?2,'pending')",
+            params![run.to_string(), enum_value(locale)?],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn check_estate_scope_complete(db: &Connection) -> Result<()> {
+        // Item failures can be exclusions within a complete inventory. Root
+        // state also fences write failures and wholly failed projection runs,
+        // even when a folder walk completed.
+        let incomplete: bool = db.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM inventory_roots r
+                LEFT JOIN inventory_traversals t ON t.root_id=r.root_id AND t.item_id=0
+                WHERE r.state!='complete' OR t.walk IS NOT 'complete'
+             )",
+            [],
+            |r| r.get(0),
+        )?;
+        ensure!(!incomplete, ListingError::StaleGeneration);
+        Ok(())
+    }
+
+    fn refresh_estate_scan_scope(&self, db: &Connection) -> Result<()> {
+        self.refresh_estate_roots(db)?;
+        Self::check_estate_scope_complete(db)?;
+        let mut query = db.prepare(
+            "SELECT r.path, i.payload FROM inventory_rows i
+             JOIN inventory_roots r ON r.root_id=i.root_id WHERE i.status='directory'",
+        )?;
+        let directories = query.query_map([], |row| {
+            let path = PathBuf::from(row.get::<_, String>(0)?);
+            let directory: Row =
+                serde_json::from_str(&row.get::<_, String>(1)?).map_err(estate_conversion)?;
+            Ok((path, directory))
+        })?;
+        for directory in directories {
+            let (root, directory) = directory?;
+            if directory.source_revision.is_none()
+                || estate::check_physical_revision(&root, &directory, Some(&self.root)).is_err()
+            {
+                Self::stale_estate_scope(db, directory.root_id, Some(directory.item_id))?;
+                return Err(ListingError::StaleGeneration.into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn run_estate_scan(
+        &self,
+        job: EstateScanRun,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        self.run_estate_scan_with(job, check, &|worker, request, check| {
+            vz_core::worker::run_estate_scan(worker, request, check)
+        })
+    }
+
+    fn run_estate_scan_with(
+        &self,
+        job: EstateScanRun,
+        check: &dyn Fn() -> Result<()>,
+        scan: &EstateScanner<'_>,
+    ) -> Result<()> {
+        let db = self.open_estate_database(job.generation)?;
+        let run = job.run.to_string();
+        let locale = enum_value(job.locale)?;
+        let run_revision = estate_scan::revision(
+            &job.runtime,
+            0,
+            estate_run_source_revision(job.generation, job.run),
+            job.locale,
+        )
+        .ok();
+        let process = || -> Result<()> {
+            check()?;
+            self.refresh_estate_scan_scope(&db)?;
+            let mut last = 0;
+            loop {
+                check()?;
+                let rows = db
+                    .prepare(
+                        "SELECT payload FROM inventory_rows WHERE item_id>?1
+                     AND status NOT IN ('container','directory','private_storage')
+                     ORDER BY item_id LIMIT 100",
+                    )?
+                    .query_map([last], |row| {
+                        serde_json::from_str::<Row>(&row.get::<_, String>(0)?)
+                            .map_err(estate_conversion)
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                if rows.is_empty() {
+                    break;
+                }
+                for row in rows {
+                    check()?;
+                    last = row.item_id;
+                    let result =
+                        self.scan_estate_item(&job, run_revision.as_ref(), &row, check, scan);
+                    check()?;
+                    let tx = db.unchecked_transaction()?;
+                    let current: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM estate_scan_v1 WHERE run=?1 AND state='pending' AND locale=?2)",
+                        params![run, locale], |r| r.get(0),
+                    )?;
+                    ensure!(current, ListingError::StaleGeneration);
+                    match result {
+                        Ok(scan) => {
+                            tx.execute(
+                                "INSERT INTO estate_scan_items_v1 VALUES (?1,?2)",
+                                params![row.item_id, serde_json::to_string(&scan.revision)?],
+                            )?;
+                            let mut insert = tx.prepare(
+                                "INSERT INTO estate_scan_report_v1(item_id,finding) VALUES (?1,?2)",
+                            )?;
+                            for finding in scan.findings {
+                                insert.execute(params![
+                                    row.item_id,
+                                    serde_json::to_string(&finding)?
+                                ])?;
+                            }
+                        }
+                        Err(reason) => {
+                            tx.execute(
+                                "INSERT INTO estate_scan_report_v1(item_id,reason) VALUES (?1,?2)",
+                                params![row.item_id, reason],
+                            )?;
+                        }
+                    }
+                    tx.commit()?;
+                }
+            }
+            check()?;
+            self.refresh_estate_scan_scope(&db)
+        };
+        let result = process();
+        let state = match &result {
+            Ok(()) => "complete",
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<ListingError>(),
+                    Some(ListingError::StaleGeneration)
+                ) =>
+            {
+                "stale"
+            }
+            Err(_) => "interrupted",
+        };
+        let tx = db.unchecked_transaction()?;
+        let updated = tx.execute(
+            "UPDATE estate_scan_v1 SET state=?2 WHERE run=?1 AND state='pending' AND locale=?3",
+            params![run, state, locale],
+        )?;
+        if result.is_ok() {
+            ensure!(updated == 1, ListingError::StaleGeneration);
+            if let Some(revision) = run_revision {
+                tx.execute(
+                    "INSERT INTO estate_scan_items_v1 VALUES (0,?1)",
+                    [serde_json::to_string(&revision)?],
+                )?;
+            }
+        }
+        tx.commit()?;
+        result
+    }
+
+    fn scan_estate_item(
+        &self,
+        job: &EstateScanRun,
+        run_revision: Option<&ScanRevision>,
+        row: &Row,
+        check: &dyn Fn() -> Result<()>,
+        scan: &EstateScanner<'_>,
+    ) -> std::result::Result<estate_scan::EstateScanResult, &'static str> {
+        if row.status != Status::Extracted {
+            return Err(row.status.reason());
+        }
+        let source = row
+            .source_revision
+            .as_deref()
+            .ok_or("Source revision unavailable")?;
+        let mut revision = run_revision
+            .cloned()
+            .ok_or("Offline scan runtime or model set unavailable")?;
+        revision.item_id = row.item_id;
+        revision.source_revision = source.to_owned();
+        let projection = self
+            .estate_item_projection(
+                job.generation,
+                row.item_id,
+                source,
+                job.worker.clone(),
+                job.pdfium.clone(),
+                check,
+            )
+            .map_err(|_| "Could not verify or extract this source")?;
+        if projection.status != Status::Extracted {
+            return Err(projection.status.reason());
+        }
+        let request =
+            estate_scan::EstateScanJob::from_projection(job.runtime.clone(), revision, projection)
+                .map_err(|_| "Scan input is ambiguous or exceeds resource limits")?;
+        let response = scan(&job.worker, request, check).map_err(|error| {
+            let reason = error.to_string();
+            if reason.contains("MEMORY_LIMIT") {
+                "Offline scan exceeded the memory budget"
+            } else if reason == "ESTATE_SCAN_MEMORY_ACCOUNTING_UNAVAILABLE" {
+                "Offline scanner memory accounting unavailable"
+            } else if reason.contains("worker timeout") {
+                "Offline scan timed out"
+            } else if reason == "ESTATE_SCAN_RUNTIME_UNAVAILABLE" {
+                "Offline scan runtime or model set unavailable"
+            } else {
+                "Offline scanner did not return a complete valid result"
+            }
+        })?;
+        let db = self
+            .open_estate_database(job.generation)
+            .map_err(|_| "Private scan store unavailable")?;
+        self.check_estate_scan_source(&db, row.item_id)
+            .map_err(|_| Status::SourceChanged.reason())?;
+        Ok(response)
+    }
+
+    fn check_estate_scan_source(&self, db: &Connection, item_id: i64) -> Result<()> {
+        let (root, physical) =
+            Self::estate_physical_source(db, item_id)?.ok_or(ListingError::StaleGeneration)?;
+        if estate::check_physical_revision(&root, &physical, Some(&self.root)).is_err() {
+            Self::stale_estate_scope(db, physical.root_id, Some(physical.item_id))?;
+            return Err(ListingError::StaleGeneration.into());
+        }
+        Ok(())
+    }
+
+    pub fn estate_scan_page(
+        &self,
+        generation: Uuid,
+        cursor: Option<i64>,
+        active_run: Option<Uuid>,
+        runtime: &Path,
+    ) -> Result<EstateScanPage> {
+        let db = self.open_estate_database(generation)?;
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='estate_scan_v1')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(EstateScanPage::default());
+        }
+        let (run, locale, mut state): (String, ScanLocale, String) =
+            db.query_row("SELECT run, locale, state FROM estate_scan_v1", [], |row| {
+                Ok((row.get(0)?, read_enum(row.get(1)?)?, row.get(2)?))
+            })?;
+        if state == "pending" && Some(run.parse()?) != active_run {
+            db.execute(
+                "UPDATE estate_scan_v1 SET state='interrupted' WHERE run=?1 AND state='pending'",
+                [&run],
+            )?;
+            state = "interrupted".to_owned();
+        }
+        if state == "complete" && self.refresh_estate_scan_scope(&db).is_err() {
+            state = "stale".to_owned();
+        }
+        if state == "complete" {
+            // Validate one physical source per path, including the parents of mail children.
+            let mut statement = db.prepare(
+                "SELECT payload FROM inventory_rows WHERE kind='physical_file'
+                 AND json_extract(payload,'$.source_revision') IS NOT NULL",
+            )?;
+            let physicals = statement.query_map([], |r| {
+                serde_json::from_str::<Row>(&r.get::<_, String>(0)?).map_err(estate_conversion)
+            })?;
+            for row in physicals {
+                if self.check_estate_scan_source(&db, row?.item_id).is_err() {
+                    state = "stale".to_owned();
+                    break;
+                }
+            }
+            let recorded: Option<ScanRevision> = db
+                .query_row(
+                    "SELECT revision FROM estate_scan_items_v1 ORDER BY item_id LIMIT 1",
+                    [],
+                    |row| {
+                        serde_json::from_str(&row.get::<_, String>(0)?).map_err(estate_conversion)
+                    },
+                )
+                .optional()?;
+            if let Some(recorded) = recorded {
+                if estate_scan::revision(
+                    runtime,
+                    recorded.item_id,
+                    recorded.source_revision.clone(),
+                    locale,
+                )
+                .ok()
+                .as_ref()
+                    != Some(&recorded)
+                {
+                    state = "stale".to_owned();
+                }
+            }
+        }
+        if state == "stale" {
+            db.execute(
+                "UPDATE estate_scan_v1 SET state='stale' WHERE run=?1 AND state='complete'",
+                [&run],
+            )?;
+        }
+        let mut page = EstateScanPage {
+            run: Some(run),
+            state,
+            ..Default::default()
+        };
+        if page.state != "complete" {
+            return Ok(page);
+        }
+        (page.findings, page.exclusions, page.scanned_items) = db.query_row(
+            "SELECT COUNT(finding), COUNT(reason), (SELECT COUNT(*) FROM estate_scan_items_v1 WHERE item_id>0)
+             FROM estate_scan_report_v1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let mut query = db.prepare(
+            "SELECT id,item_id,finding,reason FROM estate_scan_report_v1 WHERE id>?1 ORDER BY id LIMIT ?2",
+        )?;
+        let mut rows = query.query(params![cursor.unwrap_or(0), ESTATE_PAGE_SIZE + 1])?;
+        while let Some(row) = rows.next()? {
+            if page.rows.len() == ESTATE_PAGE_SIZE as usize {
+                page.next_cursor = page.rows.last().map(|row| row.id);
+                break;
+            }
+            let finding: Option<estate_scan::Finding> = row
+                .get::<_, Option<String>>(2)?
+                .map(|value| serde_json::from_str(&value))
+                .transpose()?;
+            page.rows.push(EstateScanEntry {
+                id: row.get(0)?,
+                item_id: row.get(1)?,
+                entity: finding.as_ref().map(|finding| finding.entity),
+                location: finding.map(|finding| finding.location),
+                reason: row.get(3)?,
+            });
+        }
+        Ok(page)
+    }
+
+    pub fn estate_item_scan(
+        &self,
+        generation: Uuid,
+        item_id: i64,
+        runtime: &Path,
+    ) -> Result<EstateItemScan> {
+        let db = self.open_estate_database(generation)?;
+        self.refresh_estate_scan_scope(&db)?;
+        self.check_estate_scan_source(&db, item_id)?;
+        let tx = db.unchecked_transaction()?;
+        let (run, revision) = Self::current_estate_scan(&tx, generation, item_id, runtime)?;
+        let mut query = tx.prepare(
+            "SELECT finding FROM estate_scan_report_v1 WHERE item_id=?1 AND finding IS NOT NULL ORDER BY id",
+        )?;
+        let findings = query
+            .query_map([item_id], |row| {
+                serde_json::from_str(&row.get::<_, String>(0)?).map_err(estate_conversion)
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(EstateItemScan {
+            run,
+            revision,
+            findings,
+        })
+    }
+
+    fn current_estate_scan(
+        db: &Connection,
+        generation: Uuid,
+        item_id: i64,
+        runtime: &Path,
+    ) -> Result<(Uuid, ScanRevision)> {
+        let run: Uuid = db
+            .query_row(
+                "SELECT run FROM estate_scan_v1 WHERE state='complete'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .ok_or(ListingError::StaleGeneration)?
+            .parse()?;
+        let revision: String = db
+            .query_row(
+                "SELECT revision FROM estate_scan_items_v1 WHERE item_id=?1",
+                [item_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(ListingError::StaleGeneration)?;
+        let revision: ScanRevision = serde_json::from_str(&revision)?;
+        ensure!(
+            revision.item_id == item_id
+                && (item_id != 0
+                    || revision.source_revision == estate_run_source_revision(generation, run))
+                && estate_scan::revision(
+                    runtime,
+                    revision.item_id,
+                    revision.source_revision.clone(),
+                    revision.locale
+                )
+                .ok()
+                .as_ref()
+                    == Some(&revision),
+            ListingError::StaleGeneration
+        );
+        Ok((run, revision))
+    }
+
+    /// Card and listing fields have no physical source item. Their scan
+    /// revision binds to the completed generation and current analysis run.
+    pub fn estate_authored_scan_revision(
+        &self,
+        generation: Uuid,
+        runtime: &Path,
+    ) -> Result<(Uuid, ScanRevision)> {
+        let db = self.open_estate_database(generation)?;
+        self.refresh_estate_scan_scope(&db)?;
+        Self::current_estate_scan(&db, generation, 0, runtime)
+    }
+
+    pub fn record_estate_scan_decision(
+        &self,
+        decision: &EstateReviewDecision,
+        target: &EstateReleaseTarget,
+        unit: &estate::Unit,
+        decoded: Option<&str>,
+        release_scan: Option<&EstateReadbackScans>,
+        runtime: &Path,
+    ) -> Result<()> {
+        let generation = decision.generation;
+        let item_id = decision.revision.item_id;
+        let db = self.open_estate_database(generation)?;
+        self.refresh_estate_scan_scope(&db)?;
+        if item_id == 0 {
+            ensure!(
+                matches!(target.surface, EstateSurface::Card | EstateSurface::Listing)
+                    && release_scan.is_some(),
+                ListingError::StaleGeneration
+            );
+        } else {
+            self.check_estate_scan_source(&db, item_id)?;
+        }
+        let tx = db.unchecked_transaction()?;
+        let (run, revision) = Self::current_estate_scan(&tx, generation, item_id, runtime)?;
+        decision.check(generation, run, &revision, target, unit, decoded)?;
+        let finding = serde_json::to_string(&decision.finding)?;
+        let exists = match release_scan {
+            Some(scan) => scan.contains(decision, unit),
+            None => tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM estate_scan_report_v1 WHERE item_id=?1 AND finding=?2)",
+                params![item_id, finding],
+                |r| r.get(0),
+            )?,
+        };
+        ensure!(exists, ListingError::StaleGeneration);
+        tx.execute_batch(ESTATE_DECISIONS_SCHEMA)?;
+        tx.execute(
+            "INSERT INTO estate_scan_decisions_v2 VALUES (?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(item_id,finding,target,source_sha256,output_sha256)
+             DO UPDATE SET decision=excluded.decision",
+            params![
+                item_id,
+                finding,
+                serde_json::to_string(target)?,
+                estate_scan::hash(unit.value.as_bytes()),
+                decision
+                    .expected_output_sha256
+                    .as_deref()
+                    .unwrap_or_default(),
+                serde_json::to_string(decision)?,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn estate_scan_decision(
+        &self,
+        context: EstateReadbackContext<'_>,
+        finding: &estate_scan::Finding,
+        unit: &estate::Unit,
+        decoded: Option<&str>,
+        runtime: &Path,
+    ) -> Result<Option<EstateReviewDecision>> {
+        let item_id = context.revision.item_id;
+        let db = self.open_estate_database(context.generation)?;
+        self.refresh_estate_scan_scope(&db)?;
+        if item_id != 0 {
+            self.check_estate_scan_source(&db, item_id)?;
+        }
+        let tx = db.unchecked_transaction()?;
+        let (run, revision) = Self::current_estate_scan(&tx, context.generation, item_id, runtime)?;
+        ensure!(
+            context.scan_run == run && context.revision == &revision,
+            ListingError::StaleGeneration
+        );
+        let output = decoded.map(|text| estate_scan::hash(text.as_bytes()));
+        let saved: Option<String> = tx.query_row(
+            "SELECT decision FROM estate_scan_decisions_v2
+             WHERE item_id=?1 AND finding=?2 AND target=?3 AND source_sha256=?4 AND output_sha256=?5",
+            params![
+                item_id, serde_json::to_string(finding)?, serde_json::to_string(context.target)?,
+                estate_scan::hash(unit.value.as_bytes()),
+                output.as_deref().unwrap_or_default(),
+            ],
+            |r| r.get(0),
+        ).optional()?;
+        let Some(saved) = saved else { return Ok(None) };
+        let decision: EstateReviewDecision = serde_json::from_str(&saved)?;
+        decision.check(
+            context.generation,
+            run,
+            &revision,
+            context.target,
+            unit,
+            decoded,
+        )?;
+        Ok(Some(decision))
     }
 
     fn estate_totals(db: &Connection, filters: &EstateFilters) -> Result<EstateTotals> {
@@ -3260,6 +3878,602 @@ fn estate_inventory_review_store_keeps_disk_and_logical_totals_and_recovers_pend
 
 #[cfg(unix)]
 #[test]
+fn review_store_estate_scan_keeps_item_failures_local() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let store = ReviewStore::open(&base.join("reviews")).unwrap();
+    let root = base.join("source");
+    let nested = root.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(root.join("message.eml"), "Subject: Fixture\n\nBody\n").unwrap();
+    fs::write(
+        root.join("missing-pdfium.pdf"),
+        include_bytes!("../../vz-core/tests/fixtures/projection-v2.pdf"),
+    )
+    .unwrap();
+    fs::write(root.join("image.png"), "OCR is a separate stage").unwrap();
+    let generation = Uuid::new_v4();
+    let worker = base.join("missing-worker");
+    let roots = [root];
+    store.begin_estate_inventory(generation, &roots).unwrap();
+    let db = store.open_estate_database(generation).unwrap();
+    let projector = estate::Projector::new(worker.clone(), None, base.clone()).with_inline_worker();
+    store
+        .scan_estate_inventory(&db, generation, &roots, &projector, &|| Ok(()))
+        .unwrap();
+
+    let inventory = store
+        .estate_inventory_page(generation, None, EstateFilters::default(), false)
+        .unwrap();
+    assert_eq!(inventory.roots[0].state, Completeness::Complete);
+    let failed = inventory
+        .rows
+        .iter()
+        .find(|entry| entry.row.status == Status::WorkerFailed)
+        .unwrap();
+    assert!(inventory.rows.iter().any(|entry| {
+        entry.row.kind == estate::Kind::Message && entry.row.status == Status::Extracted
+    }));
+
+    let run = Uuid::new_v4();
+    let locale = ScanLocale::Gb;
+    let runtime = base.join("missing-runtime");
+    store.begin_estate_scan(generation, run, locale).unwrap();
+    store
+        .run_estate_scan(
+            EstateScanRun {
+                generation,
+                run,
+                locale,
+                worker,
+                runtime: runtime.clone(),
+                pdfium: None,
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+    let report = store
+        .estate_scan_page(generation, None, None, &runtime)
+        .unwrap();
+    assert_eq!(report.state, "complete");
+    assert_eq!(report.exclusions, 3);
+    assert!(report.rows.iter().any(|row| {
+        row.item_id == failed.row.item_id
+            && row.reason.as_deref() == Some(Status::WorkerFailed.reason())
+    }));
+    assert!(report
+        .rows
+        .iter()
+        .any(|row| row.reason.as_deref() == Some(Status::NeedsOcr.reason())));
+
+    let run = Uuid::new_v4();
+    store.begin_estate_scan(generation, run, locale).unwrap();
+    // Change only a nested directory after the scan has started and written an exclusion.
+    let new_file = nested.join("new.txt");
+    let result = store.run_estate_scan(
+        EstateScanRun {
+            generation,
+            run,
+            locale,
+            worker: base.join("missing-worker"),
+            runtime: runtime.clone(),
+            pdfium: None,
+        },
+        &|| {
+            let has_exclusion: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM estate_scan_report_v1 WHERE reason IS NOT NULL)",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_exclusion && !new_file.exists() {
+                fs::write(&new_file, "Scope changed during the scan")?;
+            }
+            Ok(())
+        },
+    );
+    assert!(matches!(
+        result.unwrap_err().downcast_ref::<ListingError>(),
+        Some(ListingError::StaleGeneration)
+    ));
+    assert_eq!(
+        store
+            .estate_scan_page(generation, None, None, &runtime)
+            .unwrap()
+            .state,
+        "stale"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn estate_scan_decisions_round_trip_independent_targets_and_authored_fields() {
+    use crate::sanitize::EstateDisposition;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let store = ReviewStore::open(&base.join("reviews")).unwrap();
+    let root = base.join("source");
+    let nested = root.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    let unit = estate::Unit {
+        location: "text/1".into(),
+        value: "fixture@example.com".into(),
+    };
+    fs::write(nested.join("fixture.txt"), &unit.value).unwrap();
+    let runtime = base.join("runtime");
+    fs::create_dir(&runtime).unwrap();
+    fs::write(
+        runtime.join("models.json"),
+        r#"{"en":"sm","de":"sm","fr":"sm","nl":"sm"}"#,
+    )
+    .unwrap();
+    let generation = Uuid::new_v4();
+    let run = Uuid::new_v4();
+    let locale = ScanLocale::Gb;
+    let roots = [root];
+    store.begin_estate_inventory(generation, &roots).unwrap();
+    let db = store.open_estate_database(generation).unwrap();
+    let projector = estate::Projector::new(base.join("unused"), None, base).with_inline_worker();
+    store
+        .scan_estate_inventory(&db, generation, &roots, &projector, &|| Ok(()))
+        .unwrap();
+    let item: Row = db
+        .query_row(
+            "SELECT payload FROM inventory_rows WHERE kind='physical_file'",
+            [],
+            |r| serde_json::from_str(&r.get::<_, String>(0)?).map_err(estate_conversion),
+        )
+        .unwrap();
+    store.begin_estate_scan(generation, run, locale).unwrap();
+    let revision = estate_scan::revision(
+        &runtime,
+        item.item_id,
+        item.source_revision.unwrap(),
+        locale,
+    )
+    .unwrap();
+    let authored_revision = estate_scan::revision(
+        &runtime,
+        0,
+        estate_run_source_revision(generation, run),
+        locale,
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO estate_scan_items_v1 VALUES (0,?1)",
+        [serde_json::to_string(&authored_revision).unwrap()],
+    )
+    .unwrap();
+    let finding = estate_scan::Finding {
+        location: unit.location.clone(),
+        entity: estate_scan::Entity::Email,
+        start: 0,
+        end: unit.value.len(),
+        value_sha256: estate_scan::hash(unit.value.as_bytes()),
+    };
+    db.execute(
+        "INSERT INTO estate_scan_items_v1 VALUES (?1,?2)",
+        params![item.item_id, serde_json::to_string(&revision).unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO estate_scan_report_v1(item_id,finding) VALUES (?1,?2)",
+        params![item.item_id, serde_json::to_string(&finding).unwrap()],
+    )
+    .unwrap();
+    db.execute("UPDATE estate_scan_v1 SET state='complete'", [])
+        .unwrap();
+
+    let target = EstateReleaseTarget {
+        surface: EstateSurface::DerivedPackage,
+        output_id: Uuid::new_v4(),
+        destination_scope: Some("reviewed private ZIP".into()),
+    };
+    let approved_at = chrono::Utc::now();
+    let retention = EstateReviewDecision {
+        generation,
+        scan_run: run,
+        revision: revision.clone(),
+        target: target.clone(),
+        finding: finding.clone(),
+        expected_output_sha256: Some(finding.value_sha256.clone()),
+        disposition: EstateDisposition::Retain {
+            actor: "Fixture reviewer".into(),
+            approved_at,
+            exact_value: unit.value.clone(),
+            destination_scope: "reviewed private ZIP".into(),
+            disclosure_basis: "Fixture consent".into(),
+        },
+    };
+    store
+        .record_estate_scan_decision(
+            &retention,
+            &target,
+            &unit,
+            Some(&unit.value),
+            None,
+            &runtime,
+        )
+        .unwrap();
+    let sample_target = EstateReleaseTarget {
+        surface: EstateSurface::Sample,
+        destination_scope: None,
+        ..target.clone()
+    };
+    let omission = EstateReviewDecision {
+        target: sample_target.clone(),
+        expected_output_sha256: None,
+        disposition: EstateDisposition::Omit,
+        ..retention
+    };
+    store
+        .record_estate_scan_decision(&omission, &sample_target, &unit, None, None, &runtime)
+        .unwrap();
+    let binding = |target| EstateReadbackContext {
+        generation,
+        scan_run: run,
+        revision: &revision,
+        target,
+    };
+    let saved = store
+        .estate_scan_decision(
+            binding(&target),
+            &finding,
+            &unit,
+            Some(&unit.value),
+            &runtime,
+        )
+        .unwrap()
+        .unwrap();
+    let EstateDisposition::Retain {
+        actor,
+        approved_at: saved_at,
+        exact_value,
+        destination_scope,
+        disclosure_basis,
+    } = saved.disposition
+    else {
+        panic!("Buyer disclosure decision was replaced");
+    };
+    assert_eq!(actor, "Fixture reviewer");
+    assert_eq!(saved_at, approved_at);
+    assert_eq!(exact_value, unit.value);
+    assert_eq!(destination_scope, "reviewed private ZIP");
+    assert_eq!(disclosure_basis, "Fixture consent");
+    assert!(matches!(
+        store
+            .estate_scan_decision(binding(&sample_target), &finding, &unit, None, &runtime)
+            .unwrap()
+            .unwrap()
+            .disposition,
+        EstateDisposition::Omit
+    ));
+    assert!(store
+        .estate_scan_decision(
+            binding(&target),
+            &finding,
+            &unit,
+            Some("different output"),
+            &runtime
+        )
+        .unwrap()
+        .is_none());
+
+    let (authored_run, authored_revision) = store
+        .estate_authored_scan_revision(generation, &runtime)
+        .unwrap();
+    let authored_target = EstateReleaseTarget {
+        surface: EstateSurface::Card,
+        output_id: Uuid::new_v4(),
+        destination_scope: None,
+    };
+    let authored = estate::Unit {
+        location: "card/description".into(),
+        value: "author@example.net".into(),
+    };
+    let authored_finding = estate_scan::Finding {
+        location: authored.location.clone(),
+        end: authored.value.len(),
+        value_sha256: estate_scan::hash(authored.value.as_bytes()),
+        ..finding
+    };
+    let binding = || EstateReadbackContext {
+        generation,
+        scan_run: authored_run,
+        revision: &authored_revision,
+        target: &authored_target,
+    };
+    let evidence = EstateReadbackScans::fixture(
+        binding(),
+        &authored,
+        estate_scan::EstateScanResult {
+            revision: authored_revision.clone(),
+            findings: vec![authored_finding.clone()],
+            peak_rss_bytes: 0,
+        },
+    );
+    let decision = EstateReviewDecision {
+        generation,
+        scan_run: authored_run,
+        revision: authored_revision.clone(),
+        target: authored_target.clone(),
+        finding: authored_finding.clone(),
+        expected_output_sha256: None,
+        disposition: EstateDisposition::Omit,
+    };
+    let edited = estate::Unit {
+        location: authored.location.clone(),
+        value: format!("{} extra", authored.value),
+    };
+    assert!(store
+        .record_estate_scan_decision(&decision, &authored_target, &authored, None, None, &runtime)
+        .is_err());
+    assert!(store
+        .record_estate_scan_decision(
+            &decision,
+            &authored_target,
+            &edited,
+            None,
+            Some(&evidence),
+            &runtime
+        )
+        .is_err());
+    store
+        .record_estate_scan_decision(
+            &decision,
+            &authored_target,
+            &authored,
+            None,
+            Some(&evidence),
+            &runtime,
+        )
+        .unwrap();
+    assert!(matches!(
+        store
+            .estate_scan_decision(binding(), &authored_finding, &authored, None, &runtime)
+            .unwrap()
+            .unwrap()
+            .disposition,
+        EstateDisposition::Omit
+    ));
+    assert!(store
+        .estate_scan_decision(binding(), &authored_finding, &edited, None, &runtime)
+        .unwrap()
+        .is_none());
+
+    // Review must detect new nested sources before either inventory or scan page is opened.
+    store
+        .estate_item_scan(generation, item.item_id, &runtime)
+        .unwrap();
+    fs::write(nested.join("new.txt"), "Added after scan completion").unwrap();
+    assert!(matches!(
+        store
+            .estate_item_scan(generation, item.item_id, &runtime)
+            .err()
+            .unwrap()
+            .downcast_ref::<ListingError>(),
+        Some(ListingError::StaleGeneration)
+    ));
+    assert_eq!(
+        store
+            .estate_scan_page(generation, None, None, &runtime)
+            .unwrap()
+            .state,
+        "stale"
+    );
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires the built parser worker"]
+fn estate_scan_worker_refusals_are_item_exclusions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let store = ReviewStore::open(&base.join("reviews")).unwrap();
+    let source = base.join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("fixture.txt"), "fixture@example.com").unwrap();
+    let runtime = base.join("runtime");
+    fs::create_dir_all(runtime.join("python/bin")).unwrap();
+    fs::write(
+        runtime.join("models.json"),
+        r#"{"en":"sm","de":"sm","fr":"sm","nl":"sm"}"#,
+    )
+    .unwrap();
+    fs::write(
+        runtime.join("scan.py"),
+        include_bytes!("../../../scripts/estate-presidio/scan.py"),
+    )
+    .unwrap();
+    fs::write(
+        runtime.join("recognizers.yml"),
+        include_bytes!("../../../scripts/estate-presidio/recognizers.yml"),
+    )
+    .unwrap();
+    // The pinned Python self-test exercises the actual recognizer timeout.
+    // Reproduce its exit status at the Rust process boundary without altering
+    // the hashed scanner or adding a failure switch to the shipping runtime.
+    let interpreter = runtime.join("python/bin/python3.12");
+    fs::write(&interpreter, "#!/bin/sh\n/bin/cat >/dev/null\nexit 75\n").unwrap();
+    fs::set_permissions(&interpreter, fs::Permissions::from_mode(0o700)).unwrap();
+    let worker = PathBuf::from(std::env::var_os("VZ_ESTATE_WORKER").unwrap());
+    let locale = ScanLocale::Gb;
+    let revision = estate_scan::revision(&runtime, 1, "fixture".into(), locale).unwrap();
+    let request = estate_scan::EstateScanJob::new(
+        runtime.clone(),
+        revision,
+        vec![estate::Unit {
+            location: "text/1".into(),
+            value: "fixture@example.com".into(),
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        vz_core::worker::run_estate_scan(&worker, request, || Ok(()))
+            .unwrap_err()
+            .to_string(),
+        "ESTATE_SCAN_INVALID_OUTPUT"
+    );
+    let generation = Uuid::new_v4();
+    let roots = [source];
+    store.begin_estate_inventory(generation, &roots).unwrap();
+    store
+        .run_estate_inventory(generation, &roots, worker.clone(), None, &|| Ok(()))
+        .unwrap();
+    for (script, reason) in [
+        (
+            "#!/bin/sh\n/bin/cat >/dev/null\nexit 75\n",
+            "Offline scanner did not return a complete valid result",
+        ),
+        (
+            "#!/bin/sh\n/bin/cat >/dev/null\n: > \"${3%/*}/child-ready\"\nexec /bin/sleep 20\n",
+            "Offline scanner memory accounting unavailable",
+        ),
+    ] {
+        fs::write(&interpreter, script).unwrap();
+        let run = Uuid::new_v4();
+        store.begin_estate_scan(generation, run, locale).unwrap();
+        store
+            .run_estate_scan_with(
+                EstateScanRun {
+                    generation,
+                    run,
+                    locale,
+                    worker: worker.clone(),
+                    runtime: runtime.clone(),
+                    pdfium: None,
+                },
+                &|| Ok(()),
+                &|worker, request, check| {
+                    vz_core::worker::run_estate_scan_with_group_sample(
+                        worker,
+                        request,
+                        check,
+                        |_| (!runtime.join("child-ready").exists()).then_some(1),
+                    )
+                },
+            )
+            .unwrap();
+        let report = store
+            .estate_scan_page(generation, None, None, &runtime)
+            .unwrap();
+        assert_eq!(report.state, "complete");
+        assert_eq!(report.scanned_items, 0);
+        assert_eq!(report.exclusions, 1);
+        assert_eq!(report.rows[0].reason.as_deref(), Some(reason));
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires a hash-locked packed scanner and built parser worker"]
+fn estate_scan_authored_omission_survives_all_source_items_excluded() {
+    use crate::sanitize::{scan_estate_readback, EstateDisposition};
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let store = ReviewStore::open(&base.join("reviews")).unwrap();
+    let source = base.join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("fixture.png"), "image requiring OCR").unwrap();
+    let roots = [source];
+    let runtime = PathBuf::from(std::env::var_os("VZ_ESTATE_RUNTIME").unwrap());
+    let worker = PathBuf::from(std::env::var_os("VZ_ESTATE_WORKER").unwrap());
+    let generation = Uuid::new_v4();
+    let run = Uuid::new_v4();
+    let locale = ScanLocale::Gb;
+    store.begin_estate_inventory(generation, &roots).unwrap();
+    store
+        .run_estate_inventory(generation, &roots, worker.clone(), None, &|| Ok(()))
+        .unwrap();
+    store.begin_estate_scan(generation, run, locale).unwrap();
+    store
+        .run_estate_scan(
+            EstateScanRun {
+                generation,
+                run,
+                locale,
+                worker: worker.clone(),
+                runtime: runtime.clone(),
+                pdfium: None,
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+    let report = store
+        .estate_scan_page(generation, None, None, &runtime)
+        .unwrap();
+    assert_eq!(report.state, "complete");
+    assert_eq!(report.scanned_items, 0);
+    assert_eq!(report.exclusions, 1);
+    assert_eq!(
+        report.rows[0].reason.as_deref(),
+        Some(Status::NeedsOcr.reason())
+    );
+
+    let (scan_run, revision) = store
+        .estate_authored_scan_revision(generation, &runtime)
+        .unwrap();
+    assert_eq!(scan_run, run);
+    let target = EstateReleaseTarget {
+        surface: EstateSurface::Listing,
+        output_id: Uuid::new_v4(),
+        destination_scope: None,
+    };
+    let context = || EstateReadbackContext {
+        generation,
+        scan_run,
+        target: &target,
+        revision: &revision,
+    };
+    let unit = || estate::Unit {
+        location: "listing/description".into(),
+        value: "author@example.net".into(),
+    };
+    let scans = scan_estate_readback(
+        &worker,
+        &runtime,
+        context(),
+        estate::Extraction {
+            units: vec![unit()],
+            ..Default::default()
+        },
+        None,
+        &|| Ok(()),
+    )
+    .unwrap();
+    let finding = scans
+        .delivered()
+        .findings
+        .iter()
+        .find(|finding| finding.entity == estate_scan::Entity::Email)
+        .unwrap();
+    let decision = EstateReviewDecision {
+        generation,
+        scan_run,
+        revision: revision.clone(),
+        target: target.clone(),
+        finding: finding.clone(),
+        expected_output_sha256: None,
+        disposition: EstateDisposition::Omit,
+    };
+    store
+        .record_estate_scan_decision(&decision, &target, &unit(), None, Some(&scans), &runtime)
+        .unwrap();
+    assert!(matches!(
+        store
+            .estate_scan_decision(context(), finding, &unit(), None, &runtime)
+            .unwrap()
+            .unwrap()
+            .disposition,
+        EstateDisposition::Omit
+    ));
+}
+
+#[cfg(unix)]
+#[test]
 fn estate_inventory_rejects_private_and_overlapping_root_aliases() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().canonicalize().unwrap();
@@ -3382,6 +4596,13 @@ fn estate_inventory_attachment_write_error_fences_the_root() {
         assert_eq!(page.roots[0].walk, Completeness::Incomplete);
         assert_eq!(page.roots[0].reason, Some(Status::Interrupted));
         assert_eq!((page.totals.messages, page.totals.attachments), (1, 0));
+        let error = store
+            .begin_estate_scan(generation, Uuid::new_v4(), ScanLocale::Gb)
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ListingError>(),
+            Some(&ListingError::StaleGeneration)
+        );
         let row = &page
             .rows
             .iter()
@@ -3493,6 +4714,13 @@ fn estate_inventory_fences_wholly_failed_worker_run() {
     assert_eq!(page.roots[0].state, Completeness::Incomplete);
     assert_eq!(page.roots[0].walk, Completeness::Complete);
     assert_eq!(page.roots[0].reason, Some(Status::WorkerFailed));
+    let error = store
+        .begin_estate_scan(generation, Uuid::new_v4(), ScanLocale::Gb)
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<ListingError>(),
+        Some(&ListingError::StaleGeneration)
+    );
     for kind in [estate::Kind::PhysicalFile, estate::Kind::Message] {
         assert!(page.rows.iter().any(|entry| {
             entry.row.kind == kind

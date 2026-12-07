@@ -80,6 +80,7 @@ pub mod active_index;
 pub mod engine;
 pub mod estate_inventory;
 pub mod estate_mail;
+pub mod estate_scan;
 mod generation_seal;
 pub mod index;
 pub mod parsers;

@@ -159,3 +159,104 @@ export function ListingReview() {
     <p role="status">{message}</p>
   </section>;
 }
+
+type ScanRow = { id: number; item_id: number; entity: string | null; location: string | null; reason: string | null };
+type ScanPage = {
+  run: string | null;
+  state: "" | "pending" | "complete" | "interrupted" | "stale";
+  findings: number;
+  exclusions: number;
+  scanned_items: number;
+  rows: ScanRow[];
+  next_cursor: number | null;
+};
+
+const estateEntities: Record<string, string> = {
+  person: "Person name", email: "Email address", phone: "Phone number", iban: "IBAN",
+  address: "Address", national_id: "National identifier", personal_column: "Personal data column",
+  labelled_candidate: "Labelled identifier needs review",
+};
+
+export function EstateScanReview({ generation }: { generation: string }) {
+  const [locale, setLocale] = useState("en-US");
+  const [page, setPage] = useState<ScanPage>();
+  const [cursor, setCursor] = useState<number | null>(null);
+  const [refresh, setRefresh] = useState(0);
+  const [working, setWorking] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    let timer: number | undefined;
+    async function read() {
+      try {
+        const view = await invoke<ScanPage>("estate_scan_page", { generation, cursor });
+        if (!active) return;
+        setPage(view);
+        if (view.state === "pending") timer = window.setTimeout(read, 1000);
+      } catch (cause) {
+        if (active) setError(failure(cause));
+      }
+    }
+    void read();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [generation, cursor, refresh]);
+
+  async function start() {
+    setWorking(true);
+    setError("");
+    try {
+      await invoke("estate_scan_start", { generation, locale });
+      setPage(undefined);
+      setCursor(null);
+      setRefresh(value => value + 1);
+    } catch (cause) {
+      setError(failure(cause));
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  async function cancel() {
+    if (!page?.run) return;
+    setError("");
+    try {
+      await invoke("estate_scan_cancel", { job: page.run });
+    } catch (cause) {
+      setError(failure(cause));
+    }
+  }
+
+  return <section aria-label="Offline personal-data scan">
+    <h3>Offline personal-data scan</h3>
+    <label>Primary locale <select value={locale} onChange={event => setLocale(event.target.value)}
+      disabled={working || page?.state === "pending"}>
+      <option value="en-US">English (US)</option><option value="en-GB">English (UK)</option>
+      <option value="de-DE">German</option><option value="fr-FR">French</option><option value="nl-NL">Dutch</option>
+    </select></label>
+    <button disabled={working || page?.state === "pending"} onClick={() => void start()}>
+      {page?.run ? "Scan again" : "Start offline scan"}
+    </button>
+    {page?.state === "pending" && <button onClick={() => void cancel()}>Cancel scan</button>}
+    {error && <p role="alert">{error}</p>}
+    <div aria-live="polite">
+      {page?.state === "pending" && <p>Scanning the inventory locally…</p>}
+      {page?.state === "interrupted" && <p>Scan interrupted. Start a fresh scan to review the inventory.</p>}
+      {page?.state === "stale" && <p>The inventory or scanner changed. Refresh the inventory and scan again.</p>}
+      {page?.state === "complete" && <>
+        <p>{page.scanned_items} items scanned. {page.exclusions} items excluded.</p>
+        {page.scanned_items > 0 && <p>{page.findings ? `${page.findings} findings` : "No findings in scanned content"}</p>}
+      </>}
+    </div>
+    {!!page?.rows.length && <table>
+      <caption>Private scan report</caption>
+      <thead><tr><th>Inventory item</th><th>Location</th><th>Finding or exclusion</th></tr></thead>
+      <tbody>{page.rows.map(row => <tr key={row.id}><td>{row.item_id}</td>
+        <td>{row.location ?? "Whole item"}</td>
+        <td>{row.reason ?? estateEntities[row.entity ?? ""] ?? "Review required"}</td>
+      </tr>)}</tbody>
+    </table>}
+    {cursor !== null && <button onClick={() => setCursor(null)}>First findings</button>}
+    {page?.next_cursor != null && <button onClick={() => setCursor(page.next_cursor)}>More findings</button>}
+  </section>;
+}
