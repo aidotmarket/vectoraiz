@@ -7,6 +7,7 @@ publish.workspace = true
 
 [features]
 default = []
+test-support = []
 # Frozen original-file delivery; dedicated regression tests only.
 listing-originals = []
 # Enabled solely by scripts/pipeline-e2e.py's explicit acceptance build.

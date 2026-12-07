@@ -2951,18 +2951,11 @@ mod estate_tests {
                     let hash = bucket_pack["review"]["estate"]["zip"]["sha256"]
                         .as_str()
                         .unwrap();
-                    let fixture_request = |request: reqwest::RequestBuilder| {
-                        tauri::async_runtime::block_on(request.send())
-                            .unwrap()
-                            .error_for_status()
-                            .unwrap();
-                    };
-                    let http = reqwest::Client::new();
-                    fixture_request(http.put(&key).header("x-amz-meta-sha256", hash).body(bytes));
-                    for _ in 0..2 {
-                        assert!(invoke(&main, "estate_transfer", args.clone(), local).is_err());
-                    }
-                    fixture_request(http.delete(&key));
+                    vz_pack::with_preseeded_bucket_fixture(&key, hash, bytes, || {
+                        for _ in 0..2 {
+                            assert!(invoke(&main, "estate_transfer", args.clone(), local).is_err());
+                        }
+                    });
                 }
                 let receipt = invoke(&main, "estate_transfer", args.clone(), local).unwrap();
                 assert_eq!(

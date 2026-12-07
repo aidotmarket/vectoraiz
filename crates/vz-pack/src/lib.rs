@@ -21,6 +21,9 @@ use vz_core::{
     storage::State,
 };
 
+#[cfg(feature = "test-support")]
+pub use s3::with_preseeded_bucket_fixture;
+
 fn embedding_recipe_sha256(recipe: &Recipe) -> Result<String> {
     let mut value = serde_json::to_value(recipe)?;
     value.sort_all_objects();

@@ -592,6 +592,19 @@ fn transfer_estate(
     })
 }
 
+/// Preseed the loopback bucket fixture, run its collision assertions, then clear the object.
+#[cfg(feature = "test-support")]
+pub fn with_preseeded_bucket_fixture(key: &str, hash: &str, bytes: Vec<u8>, check: impl FnOnce()) {
+    let client = Client::new();
+    let request = |request: reqwest::blocking::RequestBuilder| {
+        request.send().unwrap().error_for_status().unwrap();
+    };
+    let put = client.put(key).header("x-amz-meta-sha256", hash);
+    request(put.body(bytes));
+    check();
+    request(client.delete(key));
+}
+
 #[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
