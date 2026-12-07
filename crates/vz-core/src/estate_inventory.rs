@@ -445,6 +445,7 @@ impl Projector {
         input: ExtractionInput,
         message: Option<Vec<u8>>,
         check: &dyn Fn() -> Result<()>,
+        mark_attempted: impl FnOnce(),
     ) -> Result<ExtractionResult> {
         check()?;
         let output = directory.join("projection.json");
@@ -453,6 +454,7 @@ impl Projector {
             pdfium: self.pdfium.clone(),
             output: output.clone(),
         };
+        mark_attempted();
         #[cfg(any(test, feature = "test-support"))]
         if self.inline {
             job.extract(message)?;
@@ -516,6 +518,7 @@ impl Projector {
             },
             None,
             check,
+            || {},
         ) {
             Ok(ExtractionResult::Document { extraction }) => Ok(extraction),
             Err(error) => {
@@ -537,6 +540,7 @@ impl Projector {
         bytes: Vec<u8>,
         mbox: bool,
         check: &dyn Fn() -> Result<()>,
+        mark_attempted: impl FnOnce(),
     ) -> Result<Vec<MailItem>> {
         let staging = tempfile::tempdir_in(&self.scratch)?;
         match self.run(
@@ -544,6 +548,7 @@ impl Projector {
             ExtractionInput::Message { mbox },
             Some(bytes),
             check,
+            mark_attempted,
         )? {
             ExtractionResult::Message { items } => Ok(items),
             _ => bail!("unexpected inventory worker response"),
@@ -864,7 +869,7 @@ pub fn read_projection(
         let mut bytes = vec![0; span.length as usize];
         source.read_exact(&mut bytes)?;
         attest(&path, &source, expected)?;
-        let items = projector.message(bytes, physical.format == "mbox", check)?;
+        let items = projector.message(bytes, physical.format == "mbox", check, || {})?;
         items
             .into_iter()
             .find(|candidate| candidate.part == item.mime_part && candidate.kind == item.kind)
@@ -1251,23 +1256,23 @@ impl Scan<'_> {
             ordinal = ordinal
                 .checked_add(1)
                 .context("Too many archive messages")?;
+            let mut attempted = false;
             let result = match frame.bytes {
-                Some(bytes) => {
-                    let result = self
-                        .projector
-                        .message(bytes, mbox, &check_source)
-                        .map_err(|error| worker_status(&error));
-                    self.record_projection(match &result {
-                        Ok(items) => items
-                            .first()
-                            .map_or(Status::Malformed, |item| item.extraction.status),
-                        Err(status) => *status,
-                    });
-                    result
-                }
+                Some(bytes) => self
+                    .projector
+                    .message(bytes, mbox, &check_source, || attempted = true)
+                    .map_err(|error| worker_status(&error)),
                 None => Err(Status::Limit),
             };
             check_source()?;
+            if attempted {
+                self.record_projection(match &result {
+                    Ok(items) => items
+                        .first()
+                        .map_or(Status::Malformed, |item| item.extraction.status),
+                    Err(status) => *status,
+                });
+            }
             self.message_rows(
                 root_id,
                 item_id,

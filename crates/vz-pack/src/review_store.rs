@@ -3409,6 +3409,62 @@ fn estate_inventory_attachment_write_error_fences_the_root() {
 
 #[cfg(unix)]
 #[test]
+fn estate_inventory_keeps_mail_staging_failure_item_level() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let store = ReviewStore::open(&base.join("reviews")).unwrap();
+    let root = base.join("source");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("message.eml"), "Subject: Fixture\n\nText").unwrap();
+    fs::write(root.join("eligible.png"), "Image coverage").unwrap();
+    let scratch = base.join("scratch");
+    fs::write(&scratch, "Not a directory").unwrap();
+
+    let roots = [root];
+    let generation = Uuid::new_v4();
+    store.begin_estate_inventory(generation, &roots).unwrap();
+    let db = store.open_estate_database(generation).unwrap();
+    let projector = estate::Projector::new(PathBuf::new(), None, scratch).with_inline_worker();
+    store
+        .scan_estate_inventory(&db, generation, &roots, &projector, &|| Ok(()))
+        .unwrap();
+
+    let page = store
+        .estate_inventory_page(generation, None, EstateFilters::default(), false)
+        .unwrap();
+    let message = &page
+        .rows
+        .iter()
+        .find(|entry| entry.row.kind == estate::Kind::Message)
+        .unwrap()
+        .row;
+    assert_eq!(message.status, Status::WorkerFailed);
+    assert_eq!(message.reason, Status::WorkerFailed.reason());
+    assert_eq!(page.roots[0].state, Completeness::Complete);
+    assert_eq!(page.roots[0].walk, Completeness::Complete);
+    assert_eq!(page.roots[0].reason, None);
+
+    let png = &page
+        .rows
+        .iter()
+        .find(|entry| entry.row.relative_path.as_deref() == Some("eligible.png"))
+        .unwrap()
+        .row;
+    let result = store
+        .estate_item_projection(
+            generation,
+            png.item_id,
+            png.source_revision.as_deref().unwrap(),
+            PathBuf::new(),
+            None,
+            &|| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(result.status, Status::NeedsOcr);
+}
+
+#[cfg(unix)]
+#[test]
 fn estate_inventory_fences_wholly_failed_worker_run() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().canonicalize().unwrap();
