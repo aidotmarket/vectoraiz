@@ -11,6 +11,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+ESTATE_MIME_CRATES = {'mailparse', 'charset', 'data-encoding', 'quoted_printable'}
 
 
 def complete_worker_notices(rust, tree):
@@ -47,6 +48,9 @@ def main():
         tree = subprocess.run(['cargo', 'tree', '--locked', '-p', 'vz-parser-worker',
                                '--edges', 'normal,build', '--prefix', 'none', '--format', '{p}'],
                               cwd=ROOT, check=True, capture_output=True, text=True).stdout
+        worker_crates = set(re.findall(r'^([\w-]+) v\S+', tree, re.MULTILINE))
+        if missing := sorted(ESTATE_MIME_CRATES - worker_crates):
+            raise SystemExit(f'Estate MIME dependencies missing from worker manifest: {missing}')
         rust.write_text(complete_worker_notices(rust.read_text(encoding='utf-8-sig'), tree), encoding='utf-8')
         with native.open('wb') as output:
             subprocess.run([sys.executable, ROOT / 'scripts/native-notices.py'], cwd=ROOT,

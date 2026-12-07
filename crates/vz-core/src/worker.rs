@@ -68,6 +68,62 @@ pub struct Request {
     #[serde(default)]
     pub generation_readback: Option<GenerationReadback>,
 }
+
+#[derive(Serialize, Deserialize)]
+pub struct EstateRequest {
+    pub estate: crate::estate_inventory::ExtractionJob,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum IncomingRequest {
+    Estate(EstateRequest),
+    SearchOrSale(Request),
+}
+
+pub fn read_estate_message(reader: impl Read) -> Result<Vec<u8>> {
+    read_bounded_bytes(reader, crate::estate_mail::MAX_MESSAGE_BYTES)
+}
+
+pub fn run_estate(
+    worker: &Path,
+    job: crate::estate_inventory::ExtractionJob,
+    message: Option<Vec<u8>>,
+    check: impl Fn() -> Result<()>,
+) -> Result<()> {
+    anyhow::ensure!(worker.is_file(), "Inventory parser worker is unavailable");
+    let mut header = Vec::new();
+    write_frame(&mut header, &EstateRequest { estate: job })?;
+    if let Some(message) = &message {
+        anyhow::ensure!(
+            message.len() <= crate::estate_mail::MAX_MESSAGE_BYTES,
+            "Message exceeds 16 MiB"
+        );
+    }
+    run_supervised(
+        command(worker),
+        Supervision {
+            memory_bytes: MEMORY_BYTES,
+            watchdog_bytes: MEMORY_BYTES,
+            office_label: Some("inventory"),
+            projection: true,
+            #[cfg(windows)]
+            pdfium_memory_status: true,
+        },
+        move |writer| {
+            writer.write_all(&header)?;
+            if let Some(message) = message {
+                writer.write_all(&(message.len() as u32).to_le_bytes())?;
+                writer.write_all(&message)?;
+            }
+            Ok(())
+        },
+        Duration::from_secs(120),
+        cfg!(target_os = "macos"),
+        check,
+    )
+    .map(|_| ())
+}
 impl Request {
     pub fn memory_bytes(&self) -> u64 {
         if self.projection.as_ref().is_some_and(|j| j.kind == "pdf")
@@ -116,16 +172,22 @@ pub fn write_frame<T: Serialize>(mut writer: impl Write, value: &T) -> Result<()
     writer.flush()?;
     Ok(())
 }
-pub fn read_frame<T: DeserializeOwned>(mut reader: impl Read) -> Result<T> {
+pub fn read_frame<T: DeserializeOwned>(reader: impl Read) -> Result<T> {
+    Ok(serde_json::from_slice(&read_bounded_bytes(
+        reader, MAX_FRAME,
+    )?)?)
+}
+
+fn read_bounded_bytes(mut reader: impl Read, max: usize) -> Result<Vec<u8>> {
     let mut prefix = [0; 4];
     reader.read_exact(&mut prefix)?;
     let length = u32::from_le_bytes(prefix) as usize;
-    if length > MAX_FRAME {
+    if length > max {
         bail!("worker frame exceeds limit");
     }
     let mut bytes = vec![0; length];
     reader.read_exact(&mut bytes)?;
-    Ok(serde_json::from_slice(&bytes)?)
+    Ok(bytes)
 }
 #[cfg(test)]
 thread_local! {
@@ -238,19 +300,59 @@ pub fn run_with_watchdog_limit(
 }
 
 fn run_command_with_watchdog(
-    mut cmd: Command,
+    cmd: Command,
     request: &Request,
     timeout: Duration,
     sandboxed: bool,
     check: impl Fn() -> Result<()>,
     memory_limit: u64,
 ) -> Result<Vec<Page>> {
+    let mut frame = Vec::new();
+    write_frame(&mut frame, request)?;
+    run_supervised(
+        cmd,
+        Supervision {
+            memory_bytes: request.memory_bytes(),
+            watchdog_bytes: memory_limit,
+            office_label: request.office_label(),
+            projection: request.projection.is_some() || request.readback.is_some(),
+            #[cfg(windows)]
+            pdfium_memory_status: request.projection.is_some(),
+        },
+        move |writer| Ok(writer.write_all(&frame)?),
+        timeout,
+        sandboxed,
+        check,
+    )
+}
+
+struct Supervision<'a> {
+    memory_bytes: u64,
+    watchdog_bytes: u64,
+    office_label: Option<&'a str>,
+    projection: bool,
     #[cfg(windows)]
-    let memory_limit = memory_limit.min(
-        request
-            .memory_bytes()
-            .saturating_sub(WINDOWS_WATCHDOG_MARGIN_BYTES),
-    );
+    pdfium_memory_status: bool,
+}
+
+fn run_supervised(
+    mut cmd: Command,
+    limits: Supervision<'_>,
+    write_request: impl FnOnce(&mut std::process::ChildStdin) -> Result<()> + Send + 'static,
+    timeout: Duration,
+    sandboxed: bool,
+    check: impl Fn() -> Result<()>,
+) -> Result<Vec<Page>> {
+    let Supervision {
+        memory_bytes,
+        watchdog_bytes: memory_limit,
+        office_label,
+        projection,
+        #[cfg(windows)]
+        pdfium_memory_status,
+    } = limits;
+    #[cfg(windows)]
+    let memory_limit = memory_limit.min(memory_bytes.saturating_sub(WINDOWS_WATCHDOG_MARGIN_BYTES));
     #[cfg(all(unix, test))]
     {
         use std::os::unix::process::CommandExt;
@@ -298,12 +400,11 @@ fn run_command_with_watchdog(
         let _ = diagnostic_tx.send(diagnostic);
     });
     #[cfg(windows)]
-    let _job = windows_limit(&child, request.memory_bytes())?;
+    let _job = windows_limit(&child, memory_bytes)?;
     let mut stdin = child.stdin.take().context("worker stdin")?;
     // A wrapper can exit before consuming the request. Inspect its status and
     // stdout before classifying a broken pipe as a document failure.
-    let request_error = write_frame(&mut stdin, request).err();
-    drop(stdin);
+    let sender_thread = std::thread::spawn(move || write_request(&mut stdin));
     let stdout = child.stdout.take().context("worker stdout")?;
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -313,21 +414,22 @@ fn run_command_with_watchdog(
     });
     let start = Instant::now();
     let mut last_usage = 0;
-    let memory_prefix = if request.projection.is_some() || request.readback.is_some() {
-        "PROJECTION"
-    } else {
-        "OFFICE"
-    };
+    let memory_prefix = if projection { "PROJECTION" } else { "OFFICE" };
     loop {
         if let Err(error) = check() {
             let _ = terminate(&mut child);
             let _ = child.wait();
+            let _ = sender_thread.join();
             return Err(error);
         }
         if let Some(status) = child.try_wait()? {
             // A descendant can keep stdout open after the worker exits. The
             // whole group goes with the worker, and collection stays bounded.
             let _ = terminate(&mut child);
+            let request_error = sender_thread
+                .join()
+                .map_err(|_| anyhow::anyhow!("worker request writer panicked"))?
+                .err();
             let remaining = timeout
                 .saturating_sub(start.elapsed())
                 .max(Duration::from_millis(250));
@@ -338,7 +440,7 @@ fn run_command_with_watchdog(
                 let diagnostic = diagnostic_rx
                     .recv_timeout(Duration::from_millis(100))
                     .unwrap_or_default();
-                if let Some(label) = request.office_label() {
+                if let Some(label) = office_label {
                     if diagnostic
                         .windows(b"memory allocation of ".len())
                         .any(|w| w == b"memory allocation of ")
@@ -346,13 +448,13 @@ fn run_command_with_watchdog(
                             .windows(b"bytes failed".len())
                             .any(|w| w == b"bytes failed")
                     {
-                        return Err(crate::failures::content(format!("{memory_prefix}_MEMORY_LIMIT_EXCEEDED: {label}: hard cap {} bytes; last observed {last_usage} bytes; allocation denied", request.memory_bytes())));
+                        return Err(crate::failures::content(format!("{memory_prefix}_MEMORY_LIMIT_EXCEEDED: {label}: hard cap {memory_bytes} bytes; last observed {last_usage} bytes; allocation denied")));
                     }
                 }
                 #[cfg(windows)]
-                if let Some(label) = request.office_label() {
-                    if windows_memory_refusal(status.code(), request.projection.is_some()) {
-                        return Err(crate::failures::content(format!("{memory_prefix}_MEMORY_LIMIT_EXCEEDED: {label}: hard cap {} bytes; last observed {last_usage} bytes; allocation denied", request.memory_bytes())));
+                if let Some(label) = office_label {
+                    if windows_memory_refusal(status.code(), pdfium_memory_status) {
+                        return Err(crate::failures::content(format!("{memory_prefix}_MEMORY_LIMIT_EXCEEDED: {label}: hard cap {memory_bytes} bytes; last observed {last_usage} bytes; allocation denied")));
                     }
                 }
                 if sandboxed
@@ -387,8 +489,9 @@ fn run_command_with_watchdog(
             let usage = last_usage;
             terminate(&mut child)?;
             child.wait()?;
+            let _ = sender_thread.join();
             return Err(crate::failures::content(
-                if let Some(label) = request.office_label() {
+                if let Some(label) = office_label {
                     format!("{memory_prefix}_MEMORY_LIMIT_EXCEEDED: {}: limit {memory_limit} bytes; last observed {usage} bytes",label)
                 } else {
                     "worker resident memory exceeds 1.5 GiB".into()
@@ -398,7 +501,8 @@ fn run_command_with_watchdog(
         if start.elapsed() >= timeout {
             terminate(&mut child)?;
             child.wait()?;
-            let prefix = if request.projection.is_some() || request.readback.is_some() {
+            let _ = sender_thread.join();
+            let prefix = if projection {
                 "PROJECTION_RESOURCE_LIMIT: "
             } else {
                 ""

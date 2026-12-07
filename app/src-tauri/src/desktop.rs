@@ -26,6 +26,19 @@ static RELEASE_INDEX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 #[derive(Default)]
 struct PendingUpdate(tokio::sync::Mutex<Option<tauri_plugin_updater::Update>>);
 
+#[derive(Default)]
+struct EstateJobs {
+    current: std::sync::Mutex<Option<EstateJob>>,
+    #[cfg(test)]
+    review_root: Option<std::path::PathBuf>,
+}
+
+struct EstateJob {
+    id: uuid::Uuid,
+    generation: uuid::Uuid,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
 #[tauri::command]
 async fn update_check<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
@@ -390,6 +403,7 @@ fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R>
         .plugin(tauri_plugin_opener::init())
         .manage(mcp_apps::Apps::default())
         .manage(PendingUpdate::default())
+        .manage(EstateJobs::default())
         .plugin(tauri_plugin_updater::Builder::new().build());
     #[cfg(feature = "smoke-test")]
     let builder = builder.on_page_load(|webview, payload| {
@@ -428,6 +442,9 @@ fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R>
         listing_sources,
         listing_rebuild,
         listing_invalidate,
+        estate_inventory_start,
+        estate_inventory_page,
+        estate_inventory_cancel,
         app_status,
         app_disclosure,
         app_connect_claude,
@@ -475,6 +492,7 @@ fn smoke_test_requested() -> bool {
     std::env::args().any(|arg| arg == "--smoke-test" || arg == "--pipeline-smoke-test")
 }
 
+#[cfg(not(test))]
 pub(crate) fn run() {
     let _ = vz_core::credentials::init();
     let mut context = tauri::generate_context!();
@@ -1781,8 +1799,197 @@ async fn pipeline_ask_cloud<R: tauri::Runtime>(
 }
 
 #[tauri::command]
-fn listing_status() -> vz_pack::listing_policy::ListingStatus {
-    vz_pack::listing_policy::system().status()
+fn listing_status() -> DesktopListingStatus {
+    let policy = vz_pack::listing_policy::system();
+    let listing = policy.status();
+    DesktopListingStatus {
+        estate_broker_preview_v1: listing.code
+            == vz_pack::listing_policy::ListingError::ReviewRequired
+            && estate_policy(policy).is_ok(),
+        listing,
+    }
+}
+
+#[derive(serde::Serialize)]
+struct DesktopListingStatus {
+    #[serde(flatten)]
+    listing: vz_pack::listing_policy::ListingStatus,
+    estate_broker_preview_v1: bool,
+}
+
+fn estate_policy(
+    policy: &vz_pack::listing_policy::ListingPolicy,
+) -> Result<vz_pack::listing_policy::PolicyLease, vz_pack::listing_policy::ListingError> {
+    use vz_pack::listing_policy::{self, ListingError};
+    let lease = policy.policy_lease()?;
+    if !cfg!(all(
+        target_os = "macos",
+        target_arch = "aarch64",
+        debug_assertions,
+        feature = "listing-preview-test-switch"
+    )) || !listing_policy::process_preview_enabled()
+        || !listing_policy::test_switch_on()
+    {
+        return Err(ListingError::PreviewDisabled);
+    }
+    lease.check(policy)?;
+    Ok(lease)
+}
+
+fn estate_failure(error: anyhow::Error) -> vz_pack::listing_commands::ListingFailure {
+    use vz_pack::listing_policy::ListingError;
+    let code = error
+        .downcast_ref::<ListingError>()
+        .copied()
+        .unwrap_or(ListingError::OperationFailed);
+    vz_pack::listing_commands::ListingFailure {
+        code,
+        reason: code.to_string(),
+    }
+}
+
+fn estate_store<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    create: bool,
+) -> anyhow::Result<vz_pack::review_store::ReviewStore> {
+    use tauri::Manager;
+    #[cfg(test)]
+    if let Some(root) = &app.state::<EstateJobs>().review_root {
+        return vz_pack::review_store::ReviewStore::open_estate(root, create);
+    }
+    let parent = app.path().app_local_data_dir()?;
+    if create {
+        std::fs::create_dir_all(&parent)?;
+    }
+    vz_pack::review_store::ReviewStore::open_estate(&parent.join("listing-reviews"), create)
+}
+
+#[derive(serde::Serialize)]
+struct EstateStart {
+    job: String,
+    generation: String,
+}
+
+#[tauri::command]
+fn estate_inventory_start<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    jobs: tauri::State<'_, EstateJobs>,
+    roots: Vec<std::path::PathBuf>,
+) -> Result<EstateStart, vz_pack::listing_commands::ListingFailure> {
+    let policy = vz_pack::listing_policy::system();
+    let lease = estate_policy(policy).map_err(|error| estate_failure(error.into()))?;
+    let validation = (|| -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !roots.is_empty() && roots.len() <= 32,
+            "Select between 1 and 32 folders"
+        );
+        for (index, root) in roots.iter().enumerate() {
+            vz_core::estate_inventory::validate_root_path(root)?;
+            anyhow::ensure!(
+                !roots[..index]
+                    .iter()
+                    .any(|other| other.starts_with(root) || root.starts_with(other)),
+                "Choose distinct folders without overlapping scopes"
+            );
+        }
+        Ok(())
+    })();
+    validation.map_err(vz_pack::listing_commands::ListingFailure::from)?;
+    let run = || -> anyhow::Result<EstateStart> {
+        use tauri::Manager;
+        let worker = vz_core::worker::executable()?;
+        let pdfium = app
+            .path()
+            .resource_dir()
+            .ok()
+            .map(|dir| dir.join("assets/pdfium/lib/libpdfium.dylib"));
+        let mut current = jobs.current.lock().unwrap();
+        anyhow::ensure!(current.is_none(), "An estate inventory is already running");
+        lease.check(policy)?;
+        let store = estate_store(&app, true)?;
+        let generation = uuid::Uuid::new_v4();
+        store.begin_estate_inventory(generation, &roots)?;
+        let id = uuid::Uuid::new_v4();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        *current = Some(EstateJob {
+            id,
+            generation,
+            cancel: cancel.clone(),
+        });
+        drop(current);
+        tauri::async_runtime::spawn_blocking(move || {
+            let check = || -> anyhow::Result<()> {
+                lease.check(policy)?;
+                anyhow::ensure!(!cancel.is_cancelled(), "Estate inventory cancelled");
+                Ok(())
+            };
+            let _ = store.run_estate_inventory(generation, &roots, worker, pdfium, &check);
+            *app.state::<EstateJobs>().current.lock().unwrap() = None;
+        });
+        Ok(EstateStart {
+            job: id.to_string(),
+            generation: generation.to_string(),
+        })
+    };
+    run().map_err(estate_failure)
+}
+
+#[tauri::command]
+async fn estate_inventory_page<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    generation: String,
+    cursor: Option<i64>,
+    filters: Option<vz_pack::review_store::EstateFilters>,
+) -> Result<vz_pack::review_store::EstatePage, vz_pack::listing_commands::ListingFailure> {
+    let policy = vz_pack::listing_policy::system();
+    let lease = estate_policy(policy).map_err(|error| estate_failure(error.into()))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Manager;
+        let result = (|| -> anyhow::Result<_> {
+            let generation = generation.parse()?;
+            let jobs = app.state::<EstateJobs>();
+            let active = jobs
+                .current
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|job| job.generation == generation);
+            let page = estate_store(&app, false)?.estate_inventory_page(
+                generation,
+                cursor,
+                filters.unwrap_or_default(),
+                active,
+            )?;
+            lease.check(policy)?;
+            Ok(page)
+        })();
+        result.map_err(estate_failure)
+    })
+    .await
+    .map_err(|error| estate_failure(error.into()))?
+}
+
+#[tauri::command]
+fn estate_inventory_cancel(
+    jobs: tauri::State<'_, EstateJobs>,
+    job: String,
+) -> Result<bool, vz_pack::listing_commands::ListingFailure> {
+    let policy = vz_pack::listing_policy::system();
+    let lease = estate_policy(policy).map_err(|error| estate_failure(error.into()))?;
+    let job = job
+        .parse::<uuid::Uuid>()
+        .map_err(|error| estate_failure(error.into()))?;
+    let current = jobs.current.lock().unwrap();
+    lease
+        .check(policy)
+        .map_err(|error| estate_failure(error.into()))?;
+    Ok(current.as_ref().is_some_and(|current| {
+        if current.id != job {
+            return false;
+        }
+        current.cancel.cancel();
+        true
+    }))
 }
 
 fn listing_context<R: tauri::Runtime>(
@@ -1950,4 +2157,290 @@ async fn listing_handoff<R: tauri::Runtime>(
     })
     .await
     .map_err(|error| ListingFailure::from(anyhow::Error::from(error)))?
+}
+
+#[cfg(test)]
+mod estate_tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use tauri::{
+        test::{self, MockRuntime},
+        Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    };
+    use vz_pack::listing_policy::{ListingError, ListingPolicy, ManagedPolicy, PolicySource};
+
+    fn invoke(
+        window: &WebviewWindow<MockRuntime>,
+        command: &str,
+        body: Value,
+        origin: &str,
+    ) -> Result<Value, Value> {
+        test::get_ipc_response(
+            window,
+            tauri::webview::InvokeRequest {
+                cmd: command.into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: origin.parse().unwrap(),
+                body: tauri::ipc::InvokeBody::Json(body),
+                headers: Default::default(),
+                invoke_key: test::INVOKE_KEY.into(),
+            },
+        )
+        .map(|body| body.deserialize().unwrap())
+    }
+
+    #[test]
+    fn estate_gate_checks_managed_policy_before_stage_one_switch() {
+        struct Managed(ManagedPolicy);
+        impl PolicySource for Managed {
+            fn read(&self) -> ManagedPolicy {
+                self.0
+            }
+        }
+        for (policy, expected) in [
+            (ManagedPolicy::Denied, ListingError::PolicyDenied),
+            (ManagedPolicy::Invalid, ListingError::PolicyUnreadable),
+        ] {
+            let policy = ListingPolicy::new(std::sync::Arc::new(Managed(policy)));
+            assert_eq!(estate_policy(&policy).err(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn estate_ipc_uses_real_handlers_and_restricted_capability() {
+        let fixtures = tempfile::tempdir().unwrap();
+        let base = fixtures.path().canonicalize().unwrap();
+        let source = base.join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("message.EML"), "Subject: Fixture\n\nBody\n").unwrap();
+        std::fs::write(source.join("empty.csv"), "").unwrap();
+        let review_root = base.join("reviews");
+        let context = crate::test_context();
+        let app = test::mock_builder()
+            .manage(EstateJobs {
+                review_root: Some(review_root.clone()),
+                ..Default::default()
+            })
+            .invoke_handler(tauri::generate_handler![
+                listing_status,
+                estate_inventory_start,
+                estate_inventory_page,
+                estate_inventory_cancel
+            ])
+            .build(context)
+            .unwrap();
+        let main = app.get_webview_window("main").unwrap_or_else(|| {
+            WebviewWindowBuilder::new(&app, "main", WebviewUrl::default())
+                .build()
+                .unwrap()
+        });
+        let other = WebviewWindowBuilder::new(&app, "estate-other", WebviewUrl::default())
+            .build()
+            .unwrap();
+        let local = "tauri://localhost";
+        let remote = "https://example.test";
+        let missing = uuid::Uuid::new_v4().to_string();
+        let status = invoke(&main, "listing_status", json!({}), local).unwrap();
+        let enabled = status["estate_broker_preview_v1"] == true;
+        let arguments = [
+            ("estate_inventory_start", json!({ "roots": [&source] })),
+            (
+                "estate_inventory_page",
+                json!({ "generation": missing, "cursor": null, "filters": {} }),
+            ),
+            ("estate_inventory_cancel", json!({ "job": missing })),
+        ];
+        for (command, args) in &arguments {
+            assert!(
+                invoke(&other, command, args.clone(), local)
+                    .unwrap_err()
+                    .is_string(),
+                "{command} must be blocked by window ACL"
+            );
+            assert!(
+                invoke(&main, command, args.clone(), remote)
+                    .unwrap_err()
+                    .is_string(),
+                "{command} must be blocked by origin ACL"
+            );
+            if !enabled {
+                let refusal = invoke(&main, command, args.clone(), local).unwrap_err();
+                assert!(
+                    matches!(
+                        refusal["code"].as_str(),
+                        Some("PREVIEW_DISABLED" | "POLICY_DENIED" | "POLICY_UNREADABLE")
+                    ),
+                    "{command}: {refusal}"
+                );
+            }
+        }
+        assert!(!review_root.exists());
+        if !cfg!(feature = "listing-preview-test-switch")
+            || std::env::var("VZ_LISTING_PREVIEW_TEST").as_deref() != Ok("1")
+        {
+            assert!(!enabled);
+            return;
+        }
+        assert!(enabled, "{status}");
+        let start = invoke(&main, arguments[0].0, arguments[0].1.clone(), local).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let page = invoke(
+                &main,
+                "estate_inventory_page",
+                json!({
+                    "generation": start["generation"], "cursor": null, "filters": {},
+                }),
+                local,
+            )
+            .unwrap();
+            if page["roots"][0]["state"] != "pending" {
+                assert_eq!(page["roots"][0]["state"], "complete", "{page}");
+                assert_eq!(page["totals"]["physical_files"], 2);
+                assert_eq!(page["totals"]["messages"], 1);
+                assert_eq!(page["totals"]["attachments"], 0);
+                assert!(page["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["kind"] == "message" && row["status"] == "extracted"));
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "inventory did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            invoke(
+                &main,
+                "estate_inventory_cancel",
+                json!({ "job": missing }),
+                local
+            )
+            .unwrap(),
+            false
+        );
+        while app.state::<EstateJobs>().current.lock().unwrap().is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::fs::write(source.join("empty.csv"), "name,value").unwrap();
+        let changed = invoke(
+            &main,
+            "estate_inventory_page",
+            json!({ "generation": start["generation"], "cursor": null, "filters": {} }),
+            local,
+        )
+        .unwrap();
+        assert_eq!(changed["roots"][0]["state"], "incomplete");
+        assert_eq!(changed["roots"][0]["reason"], "source_changed");
+        let archive_root = base.join("archive-fixture");
+        std::fs::create_dir(&archive_root).unwrap();
+        {
+            use std::io::Write;
+            let mut archive = std::fs::File::create(archive_root.join("mail.MBOX")).unwrap();
+            archive.write_all(b"From a@example.test Sat Dec  5 10:00:00 2026\nSubject: First\n\nBody\n\nFrom a@example.test Sat Dec  5 11:00:00 2026\nSubject: Oversized\n\n").unwrap();
+            for _ in 0..=vz_core::estate_mail::MAX_MESSAGE_BYTES / 65536 {
+                archive.write_all(&[b'x'; 65536]).unwrap();
+            }
+            archive
+                .write_all(
+                    b"\n\nFrom a@example.test Sat Dec  5 12:00:00 2026\nSubject: Last\n\nBody\n",
+                )
+                .unwrap();
+        }
+        let archive = invoke(
+            &main,
+            "estate_inventory_start",
+            json!({ "roots": [&archive_root] }),
+            local,
+        )
+        .unwrap();
+        loop {
+            let page = invoke(&main, "estate_inventory_page", json!({
+                "generation": archive["generation"], "cursor": null, "filters": { "kind": "message" },
+            }), local).unwrap();
+            if page["roots"][0]["state"] != "pending"
+                && app.state::<EstateJobs>().current.lock().unwrap().is_none()
+            {
+                assert_eq!(page["roots"][0]["state"], "incomplete");
+                assert_eq!(page["roots"][0]["walk"], "complete");
+                assert_eq!(page["totals"]["physical_files"], 1);
+                assert_eq!(
+                    page["totals"]["physical_bytes"],
+                    std::fs::metadata(archive_root.join("mail.MBOX"))
+                        .unwrap()
+                        .len()
+                );
+                assert_eq!(page["totals"]["messages"], 3);
+                let statuses = page["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["status"].as_str().unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(statuses, ["extracted", "limit", "extracted"]);
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let more = base.join("cancel-fixture");
+        std::fs::create_dir(&more).unwrap();
+        for index in 0..64 {
+            std::fs::write(
+                more.join(format!("{index}.eml")),
+                "Subject: Fixture\n\nBody\n",
+            )
+            .unwrap();
+        }
+        let started = loop {
+            if app.state::<EstateJobs>().current.lock().unwrap().is_none() {
+                break invoke(
+                    &main,
+                    "estate_inventory_start",
+                    json!({ "roots": [&more] }),
+                    local,
+                )
+                .unwrap();
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(
+            invoke(
+                &main,
+                "estate_inventory_cancel",
+                json!({ "job": started["job"] }),
+                local
+            )
+            .unwrap(),
+            true
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let page = invoke(
+                &main,
+                "estate_inventory_page",
+                json!({
+                    "generation": started["generation"], "cursor": null, "filters": {},
+                }),
+                local,
+            )
+            .unwrap();
+            if page["roots"][0]["state"] != "pending" {
+                assert_eq!(page["roots"][0]["state"], "incomplete");
+                assert_eq!(page["roots"][0]["reason"], "interrupted");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cancelled inventory did not stop"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
 }

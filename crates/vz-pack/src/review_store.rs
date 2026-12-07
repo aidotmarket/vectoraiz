@@ -2652,3 +2652,599 @@ mod tests {
         worker.join().unwrap();
     }
 }
+use rusqlite::{named_params, params, Connection, OptionalExtension};
+use vz_core::estate_inventory::{self as estate, Completeness, Event, Row, Status};
+
+const ESTATE_PAGE_SIZE: i64 = 100;
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EstateFilters {
+    root_id: Option<i64>,
+    kind: Option<estate::Kind>,
+    status: Option<Status>,
+    folder: Option<String>,
+    format: Option<String>,
+    content_from: Option<i64>,
+    content_to: Option<i64>,
+    folder_cursor: Option<(i64, String)>,
+    format_cursor: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct EstateRoot {
+    root_id: i64,
+    path: PathBuf,
+    state: Completeness,
+    walk: Completeness,
+    reason: Option<Status>,
+}
+
+#[derive(Serialize)]
+pub struct EstateTotals {
+    physical_files: u64,
+    physical_bytes: u64,
+    unknown_sizes: u64,
+    messages: u64,
+    attachments: u64,
+    created: (Option<i64>, Option<i64>),
+    modified: (Option<i64>, Option<i64>),
+    content: (Option<i64>, Option<i64>),
+    by_format: Vec<EstateGroup>,
+    by_folder: Vec<EstateGroup>,
+    next_format: Option<String>,
+    next_folder: Option<(i64, String)>,
+}
+
+#[derive(Serialize)]
+struct EstateGroup {
+    root_id: i64,
+    name: String,
+    files: u64,
+    bytes: u64,
+    unknown_sizes: u64,
+}
+
+#[derive(Serialize)]
+pub struct EstatePage {
+    generation: Uuid,
+    version: u32,
+    roots: Vec<EstateRoot>,
+    rows: Vec<EstateEntry>,
+    traversals: Vec<estate::Traversal>,
+    next_cursor: Option<i64>,
+    totals: EstateTotals,
+}
+
+#[derive(Serialize)]
+struct EstateEntry {
+    #[serde(flatten)]
+    row: Row,
+    source_path: Option<String>,
+}
+
+fn enum_value(value: impl Serialize) -> Result<String> {
+    match serde_json::to_value(value)? {
+        serde_json::Value::String(value) => Ok(value),
+        _ => anyhow::bail!("Invalid estate inventory status"),
+    }
+}
+
+fn read_enum<T: serde::de::DeserializeOwned>(value: String) -> rusqlite::Result<T> {
+    serde_json::from_value(serde_json::Value::String(value)).map_err(estate_conversion)
+}
+
+fn estate_conversion(error: serde_json::Error) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+}
+
+impl ReviewStore {
+    pub fn open_estate(root: &Path, create: bool) -> Result<Self> {
+        if create {
+            Self::open(root)
+        } else {
+            Self::open_existing(root)
+        }
+    }
+
+    fn estate_directory(&self, generation: Uuid) -> PathBuf {
+        self.root
+            .join(format!("estate-inventory-v{}", estate::VERSION))
+            .join(generation.to_string())
+    }
+
+    pub fn begin_estate_inventory(&self, generation: Uuid, roots: &[PathBuf]) -> Result<()> {
+        let path = self.estate_directory(generation);
+        private_directory(path.parent().context("Inventory storage path")?)?;
+        ensure!(!path.try_exists()?, "Inventory already exists");
+        private_directory(&path)?;
+        private_file(&path.join("inventory.sqlite"))?;
+        let mut db = Self::estate_database(&path)?;
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "PRAGMA user_version=1;
+             CREATE TABLE inventory_roots (
+               root_id INTEGER PRIMARY KEY, path TEXT NOT NULL, revision TEXT,
+               state TEXT NOT NULL, reason TEXT
+             );
+             CREATE TABLE inventory_rows (
+               inventory_generation TEXT NOT NULL, item_id INTEGER NOT NULL,
+               root_id INTEGER NOT NULL, parent_id INTEGER, kind TEXT NOT NULL, folder TEXT NOT NULL,
+               format TEXT NOT NULL, size INTEGER, created INTEGER, modified INTEGER,
+               content_date INTEGER, status TEXT NOT NULL, payload TEXT NOT NULL,
+               PRIMARY KEY(inventory_generation,item_id),
+               FOREIGN KEY(root_id) REFERENCES inventory_roots(root_id),
+               FOREIGN KEY(inventory_generation,parent_id) REFERENCES inventory_rows(inventory_generation,item_id)
+             );
+             CREATE INDEX inventory_physical_by_format ON inventory_rows(format) WHERE kind='physical_file';
+             CREATE INDEX inventory_physical_by_folder ON inventory_rows(root_id,folder) WHERE kind='physical_file';
+             CREATE TABLE inventory_traversals (
+               root_id INTEGER NOT NULL, item_id INTEGER NOT NULL, walk TEXT NOT NULL, reason TEXT,
+               PRIMARY KEY(root_id,item_id), FOREIGN KEY(root_id) REFERENCES inventory_roots(root_id)
+             );",
+        )?;
+        for (index, root) in roots.iter().enumerate() {
+            ensure!(
+                !root.starts_with(&self.root),
+                "Choose a scope outside private review storage"
+            );
+            let id = index as i64 + 1;
+            tx.execute(
+                "INSERT INTO inventory_roots VALUES (?1,?2,NULL,'pending',NULL)",
+                params![
+                    id,
+                    root.to_str()
+                        .context("Inventory root must be a Unicode path")?
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO inventory_traversals VALUES (?1,0,'pending',NULL)",
+                [id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn estate_database(path: &Path) -> Result<Connection> {
+        plain_directory(path)?;
+        check_private(path)?;
+        let database = path.join("inventory.sqlite");
+        check_regular(&database)?;
+        check_private(&database)?;
+        let conn =
+            Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        Ok(conn)
+    }
+
+    fn open_estate_database(&self, generation: Uuid) -> Result<Connection> {
+        let db = Self::estate_database(&self.estate_directory(generation))?;
+        let version: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        ensure!(version == estate::VERSION, "Unsupported inventory version");
+        Ok(db)
+    }
+
+    pub fn run_estate_inventory(
+        &self,
+        generation: Uuid,
+        roots: &[PathBuf],
+        worker: PathBuf,
+        pdfium: Option<PathBuf>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        let db = self.open_estate_database(generation)?;
+        let scratch = tempfile::tempdir_in(self.estate_directory(generation))?;
+        let projector = estate::Projector::new(worker, pdfium, scratch.path().to_owned());
+        let generation_key = generation.to_string();
+        let result = estate::scan(roots, Some(&self.root), &projector, check, &mut |event| {
+            check()?;
+            Self::record_estate_event(&db, &generation_key, event)
+        });
+        Self::interrupt_estate(&db)?;
+        result
+    }
+
+    fn record_estate_event(db: &Connection, generation: &str, event: Event) -> Result<()> {
+        match event {
+            Event::Row(row) => {
+                let tx = db.unchecked_transaction()?;
+                tx.execute(
+                    "INSERT INTO inventory_rows VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                    params![generation, row.item_id, row.root_id, row.parent_id, enum_value(row.kind)?,
+                        row.folder, row.format, row.size, row.created, row.modified, row.content_date,
+                        enum_value(row.status)?, serde_json::to_string(&row)?],
+                )?;
+                if row.status == Status::Container || row.kind == estate::Kind::Message {
+                    tx.execute(
+                        "INSERT INTO inventory_traversals VALUES (?1,?2,'pending',NULL)",
+                        params![row.root_id, row.item_id],
+                    )?;
+                }
+                tx.commit()?;
+            }
+            Event::Traversal(traversal) => {
+                db.execute("INSERT INTO inventory_traversals VALUES (?1,?2,?3,?4)
+                    ON CONFLICT(root_id,item_id) DO UPDATE SET walk=excluded.walk,reason=excluded.reason",
+                    params![traversal.root_id, traversal.item_id.unwrap_or(0), enum_value(traversal.walk)?,
+                        traversal.reason.map(enum_value).transpose()?])?;
+            }
+            Event::Root {
+                root_id,
+                root_revision,
+                state,
+                reason,
+            } => {
+                db.execute("UPDATE inventory_roots SET revision=?2,state=?3,reason=?4 WHERE root_id=?1 AND state='pending'",
+                    params![root_id, root_revision, enum_value(state)?, reason.map(enum_value).transpose()?])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn interrupt_estate(db: &Connection) -> Result<()> {
+        let tx = db.unchecked_transaction()?;
+        tx.execute("UPDATE inventory_roots SET state='incomplete',reason='interrupted' WHERE state='pending'", [])?;
+        tx.execute("UPDATE inventory_traversals SET walk='incomplete',reason='interrupted' WHERE walk='pending'", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn stale_estate_scope(db: &Connection, root_id: i64, item_id: Option<i64>) -> Result<()> {
+        let tx = db.unchecked_transaction()?;
+        tx.execute("UPDATE inventory_roots SET state='incomplete',reason='source_changed' WHERE root_id=?1", [root_id])?;
+        tx.execute(
+            "INSERT INTO inventory_traversals VALUES (?1,?2,'incomplete','source_changed')
+            ON CONFLICT(root_id,item_id) DO UPDATE SET walk=excluded.walk,reason=excluded.reason",
+            params![root_id, item_id.unwrap_or(0)],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn estate_inventory_page(
+        &self,
+        generation: Uuid,
+        cursor: Option<i64>,
+        filters: EstateFilters,
+        active: bool,
+    ) -> Result<EstatePage> {
+        let db = self.open_estate_database(generation)?;
+        ensure!(
+            cursor.is_none_or(|value| value >= 0),
+            "Invalid inventory cursor"
+        );
+        if !active {
+            Self::interrupt_estate(&db)?;
+            Self::refresh_estate_roots(&db)?;
+        }
+        // A live page must observe rows, totals and completion at the same
+        // point. Otherwise a final root status can hide rows written after
+        // the page's first query, and polling would stop on a partial view.
+        let snapshot = active.then(|| db.unchecked_transaction()).transpose()?;
+        let kind = filters.kind.map(enum_value).transpose()?;
+        let status = filters.status.map(enum_value).transpose()?;
+        let mut rows = {
+            let mut query = db.prepare(
+                "SELECT payload FROM inventory_rows WHERE item_id > :cursor
+                 AND (:root IS NULL OR root_id=:root) AND (:kind IS NULL OR kind=:kind)
+                 AND (:status IS NULL OR status=:status) AND (:folder IS NULL OR folder=:folder)
+                 AND (:format IS NULL OR format=:format)
+                 AND (:start IS NULL OR content_date >= :start) AND (:end IS NULL OR content_date <= :end)
+                 ORDER BY item_id LIMIT 101",
+            )?;
+            let result = query.query_map(named_params! {
+                ":cursor": cursor.unwrap_or(0), ":root": filters.root_id, ":kind": kind, ":status": status,
+                ":folder": filters.folder, ":format": filters.format, ":start": filters.content_from,
+                ":end": filters.content_to,
+            }, |row| serde_json::from_str::<Row>(&row.get::<_, String>(0)?).map_err(estate_conversion))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            result
+        };
+        let next_cursor = if rows.len() > ESTATE_PAGE_SIZE as usize {
+            rows.pop();
+            rows.last().map(|row| row.item_id)
+        } else {
+            None
+        };
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in rows {
+            let source = if active && row.relative_path.is_some() {
+                None
+            } else {
+                Self::estate_physical_source(&db, row.item_id)?
+            };
+            if let Some((root, physical)) = &source {
+                if !active && estate::check_physical_revision(root, physical).is_err() {
+                    Self::stale_estate_scope(&db, row.root_id, Some(physical.item_id))?;
+                }
+            }
+            let source_path = source.and_then(|(_, physical)| physical.relative_path);
+            entries.push(EstateEntry { row, source_path });
+        }
+        let roots = db
+            .prepare(
+                "SELECT r.root_id,r.path,r.state,t.walk,r.reason FROM inventory_roots r
+             JOIN inventory_traversals t ON t.root_id=r.root_id AND t.item_id=0 ORDER BY r.root_id",
+            )?
+            .query_map([], |r| {
+                Ok(EstateRoot {
+                    root_id: r.get(0)?,
+                    path: PathBuf::from(r.get::<_, String>(1)?),
+                    state: read_enum(r.get(2)?)?,
+                    walk: read_enum(r.get(3)?)?,
+                    reason: r.get::<_, Option<String>>(4)?.map(read_enum).transpose()?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut traversals = Vec::new();
+        for entry in &entries {
+            let row = &entry.row;
+            let info = db
+                .query_row(
+                    "SELECT walk,reason FROM inventory_traversals WHERE root_id=?1 AND item_id=?2",
+                    params![row.root_id, row.item_id],
+                    |r| {
+                        Ok(estate::Traversal {
+                            root_id: row.root_id,
+                            item_id: Some(row.item_id),
+                            walk: read_enum(r.get(0)?)?,
+                            reason: r.get::<_, Option<String>>(1)?.map(read_enum).transpose()?,
+                        })
+                    },
+                )
+                .optional()?;
+            traversals.extend(info);
+        }
+        let totals = Self::estate_totals(&db, &filters)?;
+        if let Some(snapshot) = snapshot {
+            snapshot.commit()?;
+        }
+        Ok(EstatePage {
+            generation,
+            version: estate::VERSION,
+            roots,
+            rows: entries,
+            traversals,
+            next_cursor,
+            totals,
+        })
+    }
+
+    fn refresh_estate_roots(db: &Connection) -> Result<()> {
+        let mut select = db.prepare("SELECT root_id,path,revision FROM inventory_roots WHERE revision IS NOT NULL AND COALESCE(reason,'')!='source_changed'")?;
+        let roots = select
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, path, expected) in roots {
+            if estate::root_revision(Path::new(&path)).ok().as_deref() != Some(&expected) {
+                Self::stale_estate_scope(db, id, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn estate_physical_source(db: &Connection, item_id: i64) -> Result<Option<(PathBuf, Row)>> {
+        // The parent chain is generation-local. Walk through encapsulated
+        // messages to the physical container, without returning directory rows
+        // above it as the source for a child.
+        db.query_row(
+            "WITH RECURSIVE ancestry(id,parent,root,kind,payload) AS (
+               SELECT item_id,parent_id,root_id,kind,payload FROM inventory_rows WHERE item_id=?1
+               UNION ALL
+               SELECT i.item_id,i.parent_id,i.root_id,i.kind,i.payload FROM inventory_rows i
+               JOIN ancestry a ON i.item_id=a.parent WHERE a.kind IN ('message','attachment')
+                 OR (a.kind='skipped_entry' AND json_extract(a.payload,'$.relative_path') IS NULL)
+             )
+             SELECT r.path,a.payload FROM ancestry a JOIN inventory_roots r ON a.root=r.root_id
+             WHERE a.kind='physical_file'
+               OR (a.kind='skipped_entry' AND json_extract(a.payload,'$.relative_path') IS NOT NULL) LIMIT 1",
+            [item_id],
+            |r| {
+                Ok((
+                    PathBuf::from(r.get::<_, String>(0)?),
+                    serde_json::from_str(&r.get::<_, String>(1)?).map_err(estate_conversion)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// The selection and scan stages use this fence before reading inventory
+    /// sources. Drift is durable, so reverting a path cannot revive a snapshot.
+    pub fn estate_item_projection(
+        &self,
+        generation: Uuid,
+        item_id: i64,
+        expected_revision: &str,
+        worker: PathBuf,
+        pdfium: Option<PathBuf>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<estate::Extraction> {
+        check()?;
+        let db = self.open_estate_database(generation)?;
+        Self::refresh_estate_roots(&db)?;
+        let (root, physical) =
+            Self::estate_physical_source(&db, item_id)?.ok_or(ListingError::StaleGeneration)?;
+        let state: String = db.query_row(
+            "SELECT state FROM inventory_roots WHERE root_id=?1",
+            [physical.root_id],
+            |r| r.get(0),
+        )?;
+        ensure!(state == "complete", ListingError::StaleGeneration);
+        let item: Row = db.query_row(
+            "SELECT payload FROM inventory_rows WHERE item_id=?1",
+            [item_id],
+            |r| serde_json::from_str(&r.get::<_, String>(0)?).map_err(estate_conversion),
+        )?;
+        ensure!(
+            item.source_revision.as_deref() == Some(expected_revision),
+            ListingError::StaleGeneration
+        );
+        ensure!(
+            matches!(item.status, Status::Extracted | Status::NeedsOcr),
+            "Inventory item is excluded"
+        );
+        let scratch = tempfile::tempdir_in(self.estate_directory(generation))?;
+        let projector = estate::Projector::new(worker, pdfium, scratch.path().to_owned());
+        let result = estate::read_projection(&root, &physical, &item, &projector, check);
+        if estate::check_physical_revision(&root, &physical).is_err() {
+            Self::stale_estate_scope(&db, item.root_id, Some(physical.item_id))?;
+            return Err(ListingError::StaleGeneration.into());
+        }
+        Self::refresh_estate_roots(&db)?;
+        let state: String = db.query_row(
+            "SELECT state FROM inventory_roots WHERE root_id=?1",
+            [physical.root_id],
+            |r| r.get(0),
+        )?;
+        ensure!(state == "complete", ListingError::StaleGeneration);
+        result
+    }
+
+    fn estate_totals(db: &Connection, filters: &EstateFilters) -> Result<EstateTotals> {
+        let mut totals = db.query_row(
+            "SELECT COUNT(CASE WHEN kind='physical_file' THEN 1 END),
+             COALESCE(SUM(CASE WHEN kind='physical_file' THEN size END),0),
+             COUNT(CASE WHEN kind='physical_file' AND size IS NULL THEN 1 END),
+             COUNT(CASE WHEN kind='message' THEN 1 END),COUNT(CASE WHEN kind='attachment' THEN 1 END),
+             MIN(created),MAX(created),MIN(modified),MAX(modified),MIN(content_date),MAX(content_date)
+             FROM inventory_rows", [], |r| Ok(EstateTotals {
+                physical_files: r.get(0)?, physical_bytes: r.get(1)?, unknown_sizes: r.get(2)?,
+                messages: r.get(3)?, attachments: r.get(4)?, created: (r.get(5)?, r.get(6)?),
+                modified: (r.get(7)?, r.get(8)?), content: (r.get(9)?, r.get(10)?),
+                by_format: Vec::new(), by_folder: Vec::new(), next_format: None, next_folder: None,
+             }),
+        )?;
+        let group = |r: &rusqlite::Row<'_>| {
+            Ok(EstateGroup {
+                root_id: r.get(0)?,
+                name: r.get(1)?,
+                files: r.get(2)?,
+                bytes: r.get(3)?,
+                unknown_sizes: r.get(4)?,
+            })
+        };
+        totals.by_format = db
+            .prepare(
+                "SELECT 0,format,COUNT(*),COALESCE(SUM(size),0),COUNT(*)-COUNT(size)
+             FROM inventory_rows WHERE kind='physical_file' AND format > ?1
+             GROUP BY format ORDER BY format LIMIT 101",
+            )?
+            .query_map([filters.format_cursor.as_deref().unwrap_or("")], group)?
+            .collect::<rusqlite::Result<_>>()?;
+        if totals.by_format.len() > ESTATE_PAGE_SIZE as usize {
+            totals.by_format.pop();
+            totals.next_format = totals.by_format.last().map(|g| g.name.clone());
+        }
+        let folder_cursor = filters
+            .folder_cursor
+            .as_ref()
+            .map(|(root, folder)| (*root, folder.as_str()))
+            .unwrap_or((0, ""));
+        totals.by_folder = db
+            .prepare(
+                "SELECT root_id,folder,COUNT(*),COALESCE(SUM(size),0),COUNT(*)-COUNT(size)
+             FROM inventory_rows WHERE kind='physical_file' AND (root_id,folder) > (?1,?2)
+             GROUP BY root_id,folder ORDER BY root_id,folder LIMIT 101",
+            )?
+            .query_map(params![folder_cursor.0, folder_cursor.1], group)?
+            .collect::<rusqlite::Result<_>>()?;
+        if totals.by_folder.len() > ESTATE_PAGE_SIZE as usize {
+            totals.by_folder.pop();
+            totals.next_folder = totals.by_folder.last().map(|g| (g.root_id, g.name.clone()));
+        }
+        Ok(totals)
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn estate_inventory_review_store_keeps_disk_and_logical_totals_and_recovers_pending_scope() {
+    fn row(
+        id: i64,
+        root_id: i64,
+        kind: estate::Kind,
+        parent_id: Option<i64>,
+        size: Option<u64>,
+    ) -> Row {
+        Row {
+            item_id: id,
+            root_id,
+            parent_id,
+            kind,
+            format: if root_id == 1 { "eml" } else { "txt" }.into(),
+            folder: if root_id == 1 { "folder" } else { "" }.into(),
+            relative_path: (kind == estate::Kind::PhysicalFile).then(|| "file".into()),
+            relative_path_hex: None,
+            ordinal: None,
+            size,
+            created: None,
+            modified: (kind == estate::Kind::PhysicalFile).then_some(20),
+            content_date: (kind == estate::Kind::Message).then_some(4),
+            source_revision: None,
+            message_span: None,
+            mime_part: Vec::new(),
+            status: Status::Extracted,
+            reason: Status::Extracted.reason().into(),
+        }
+    }
+
+    use estate::Kind::*;
+    let temporary = tempfile::tempdir().unwrap();
+    let base = temporary.path().canonicalize().unwrap();
+    let store = ReviewStore::open(&base.join("reviews")).unwrap();
+    let generation = Uuid::new_v4();
+    let roots = [base.join("first"), base.join("second")];
+    store.begin_estate_inventory(generation, &roots).unwrap();
+    let db = store.open_estate_database(generation).unwrap();
+    let key = generation.to_string();
+    for row in [
+        row(1, 1, PhysicalFile, None, Some(100)),
+        row(2, 1, Message, Some(1), Some(90)),
+        row(3, 1, Attachment, Some(2), Some(50)),
+        row(4, 1, Attachment, Some(2), Some(0)),
+        row(5, 1, Attachment, Some(2), None),
+        row(6, 2, PhysicalFile, None, None),
+    ] {
+        ReviewStore::record_estate_event(&db, &key, Event::Row(row)).unwrap();
+    }
+    let filters = EstateFilters {
+        kind: Some(Attachment),
+        root_id: Some(1),
+        ..Default::default()
+    };
+    let page = store
+        .estate_inventory_page(generation, Some(3), filters, false)
+        .unwrap();
+    assert_eq!(page.rows.len(), 2);
+    assert_eq!(page.rows[0].row.size, Some(0));
+    assert_eq!(page.rows[1].row.size, None);
+    assert_eq!(page.rows[0].source_path.as_deref(), Some("file"));
+    assert_eq!(
+        (
+            page.totals.physical_files,
+            page.totals.physical_bytes,
+            page.totals.unknown_sizes
+        ),
+        (2, 100, 1)
+    );
+    assert_eq!((page.totals.messages, page.totals.attachments), (1, 3));
+    assert_eq!(page.totals.modified, (Some(20), Some(20)));
+    assert_eq!(page.totals.content, (Some(4), Some(4)));
+    assert_eq!(page.totals.by_format[0].bytes, 100);
+    assert_eq!(page.totals.by_folder[1].unknown_sizes, 1);
+    assert!(page
+        .roots
+        .iter()
+        .all(|root| root.walk == Completeness::Incomplete
+            && root.reason == Some(Status::Interrupted)));
+}

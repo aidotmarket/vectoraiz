@@ -6,6 +6,7 @@ import { listen } from "@tauri-apps/api/event";
 import { version } from "../package.json";
 import { repositoryLicenceName } from "./licence";
 import { ListingReview } from "./components/ListingReview";
+import { EstateInventory } from "./components/EstateInventory";
 
 interface Progress { completed: number; failed: number; infrastructure_failed: number; failure_examples: string[]; seal_warnings?: string[]; infrastructure_examples: string[]; skipped: number; total: number; path: string; reason?: string }
 export function formatIndexProgress(p: Progress) {
@@ -226,14 +227,17 @@ export default function App() {
   const [listingTestSwitch, setListingTestSwitch] = useState(false);
   const [listingPreview, setListingPreview] = useState(false);
   const [showListingReview, setShowListingReview] = useState(false);
+  const [estatePreview, setEstatePreview] = useState(false);
+  const [showEstateInventory, setShowEstateInventory] = useState(false);
   useEffect(() => {
     let active = true;
     const refresh = () => {
-      void invoke<{reason: string; listing_authority_preview_v1?: boolean; test_switch_on?: boolean; code?: string}>("listing_status").then(status => {
+      void invoke<{reason: string; listing_authority_preview_v1?: boolean; estate_broker_preview_v1?: boolean; test_switch_on?: boolean; code?: string}>("listing_status").then(status => {
         if (active) setListingTestSwitch(status?.test_switch_on === true);
         if (active) setListingPreview(status?.listing_authority_preview_v1 === true && status.code === "REVIEW_REQUIRED");
+        if (active) setEstatePreview(status?.estate_broker_preview_v1 === true && status.listing_authority_preview_v1 === true && status.code === "REVIEW_REQUIRED");
         if (active) setListingReason(typeof status?.reason === "string" ? status.reason : "Listing is unavailable.");
-      }).catch(() => { if (active) {setListingPreview(false); setListingReason("Listing availability could not be checked. Try reopening Settings.");} });
+      }).catch(() => { if (active) {setListingPreview(false); setEstatePreview(false); setListingReason("Listing availability could not be checked. Try reopening Settings.");} });
     };
     refresh();
     const timer = window.setInterval(refresh, 5000);
@@ -714,8 +718,10 @@ export default function App() {
           <p aria-live="polite">{listingReason}</p>
           <p>Local indexing, search and answers remain available.</p>
           {listingPreview && <button onClick={() => setShowListingReview(value => !value)} aria-expanded={showListingReview}>Review what your buyer receives</button>}
+          {estatePreview && <button onClick={() => setShowEstateInventory(value => !value)} aria-expanded={showEstateInventory}>Inventory an estate</button>}
         </section>
         {listingPreview && showListingReview && <ListingReview />}
+        {estatePreview && showEstateInventory && <EstateInventory />}
         <section className="card stack" aria-label="About"><h2>About</h2>
           <p>vectorAIz <span>by ai.market</span></p>
           <p>Version {version}</p>

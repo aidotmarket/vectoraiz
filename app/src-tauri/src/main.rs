@@ -27,12 +27,18 @@ mod notices;
 #[cfg_attr(test, allow(dead_code))]
 mod settings;
 
-#[cfg(not(test))]
+#[cfg(any(not(test), target_os = "macos"))]
+#[cfg_attr(test, allow(dead_code))]
 mod desktop;
 
 #[cfg(not(test))]
 fn main() {
     desktop::run();
+}
+
+#[cfg(test)]
+fn test_context() -> tauri::Context<tauri::test::MockRuntime> {
+    tauri::generate_context!()
 }
 
 #[cfg(test)]
@@ -42,7 +48,7 @@ mod tests {
         // Resolve the production, build-generated ACL directly. Even MockRuntime
         // window construction and get_ipc_response can wait on runtime callbacks;
         // permission checks need neither a window nor an unbounded channel receive.
-        let mut context: tauri::Context<tauri::test::MockRuntime> = tauri::generate_context!();
+        let mut context = super::test_context();
         let authority = context.runtime_authority_mut();
         let local = tauri::ipc::Origin::Local;
         let remote = tauri::ipc::Origin::Remote {
@@ -56,6 +62,9 @@ mod tests {
             "pipeline_search",
             "pipeline_ask",
             "cloud_status",
+            "estate_inventory_start",
+            "estate_inventory_page",
+            "estate_inventory_cancel",
             "app_status",
             "app_disclosure",
             "app_connect_claude",

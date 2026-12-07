@@ -104,16 +104,46 @@ pub fn extract_with_pdfium(
     input: &[u8],
     library: Option<&std::path::Path>,
 ) -> Result<Projection> {
+    extract_profile(kind, input, library, false).map(|(projection, _)| projection)
+}
+
+/// C1's structured sale text. Digital segments of a PDF can be available
+/// while the file still needs C5 coverage before it can enter review.
+pub(crate) fn extract_estate(
+    kind: &str,
+    input: &[u8],
+    library: Option<&std::path::Path>,
+) -> Result<(Projection, bool)> {
+    let (mut projection, needs_ocr) = extract_profile(kind, input, library, true)?;
+    projection.nodes.retain(|node| {
+        !node.hidden
+            && !(kind == "pdf"
+                && ["(invisible render", "(off-page)", "(not-visible ActualText"]
+                    .iter()
+                    .any(|flag| node.kind.contains(flag)))
+            && (kind != "xlsx" || node.kind == "cached cell value")
+            && (!matches!(kind, "docx" | "pptx") || !node.kind.ends_with("alt text"))
+    });
+    Ok((projection, needs_ocr))
+}
+
+fn extract_profile(
+    kind: &str,
+    input: &[u8],
+    library: Option<&std::path::Path>,
+    estate: bool,
+) -> Result<(Projection, bool)> {
     ensure!(
         input.len() as u64 <= DOCUMENT_BYTES,
         "PROJECTION_INPUT_BYTES_EXCEEDED: {} / {DOCUMENT_BYTES}",
         input.len()
     );
     let mut out = Projection::new();
+    let mut needs_ocr = false;
     if ["html", "htm"].contains(&kind) {
-        html::extract(input, &mut out)?;
+        html::extract(input, &mut out, estate)?;
     } else if kind == "pdf" {
-        pdf::extract(input, library, &mut out)?;
+        needs_ocr = pdf::extract(input, library, &mut out, estate)?;
     } else if ["txt", "md", "markdown"].contains(&kind) {
         ensure!(
             !input.starts_with(b"PK")
@@ -233,7 +263,18 @@ pub fn extract_with_pdfium(
         out.nodes.iter().any(|n| !n.text.trim().is_empty()),
         "no sale projection text available; exclude document"
     );
-    Ok(out)
+    if estate
+        && kind == "pdf"
+        && out.nodes.iter().all(|node| {
+            node.text.trim().is_empty()
+                || node.kind.contains("invisible render")
+                || node.kind.contains("off-page")
+                || node.kind.contains("not-visible ActualText")
+        })
+    {
+        needs_ocr = true;
+    }
+    Ok((out, needs_ocr))
 }
 // Decode the projection graph only. Unused XML (including customXml processing
 // instructions) is private omission evidence, never a reason to parse its bytes.

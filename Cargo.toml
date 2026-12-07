@@ -13,6 +13,12 @@ publish = false
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 vz-core = { path = "crates/vz-core" }
+data-encoding = "2"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+mailparse = "=0.16.1"
+quoted_printable = "=0.5.1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tempfile = "3"
 
 # Speed up debug-build model hashing on ARM64, where sha2 uses software SHA-256
 # by default. The macOS install stand-in timeout still occurred with this speedup.
