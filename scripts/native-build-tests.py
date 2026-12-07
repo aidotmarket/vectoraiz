@@ -595,7 +595,7 @@ class NoticeGenerators(unittest.TestCase):
                 with patch.object(notices, 'ROOT', root), \
                         patch.object(notices.subprocess, 'run', side_effect=generate), \
                         self.assertRaises(subprocess.CalledProcessError):
-                    notices.main()
+                    notices.main([])
                 self.assertEqual(len(calls), failing + 1)
                 self.assertEqual(output.read_text(), 'prior output')
 

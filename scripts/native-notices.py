@@ -92,8 +92,9 @@ def print_estate_notices(runtime):
             print(dist.locate_file(path).read_text(encoding='utf-8', errors='replace'))
 
 
-parser = argparse.ArgumentParser()
-parser.add_argument('--estate-runtime', type=Path)
-args = parser.parse_args()
-if args.estate_runtime:
-    print_estate_notices(args.estate_runtime.resolve())
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--estate-runtime', type=Path)
+    args = parser.parse_args()
+    if args.estate_runtime:
+        print_estate_notices(args.estate_runtime.resolve())

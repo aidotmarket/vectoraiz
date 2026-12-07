@@ -26,7 +26,7 @@ fn main() {
                 };
                 return request.estate.extract(message).map(|()| Vec::new());
             }
-            IncomingRequest::SearchOrSale(request) => request,
+            IncomingRequest::SearchOrSale(request) => *request,
         };
         drop(input);
         if request.memory_bytes() == vz_core::worker::OFFICE_MEMORY_BYTES {

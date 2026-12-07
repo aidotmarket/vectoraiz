@@ -1092,6 +1092,14 @@ pub enum EstateSurface {
     StorageIdentifier,
 }
 
+/// Identity of the reviewed artifact or authored output and where it will go.
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct EstateReleaseTarget {
+    pub surface: EstateSurface,
+    pub output_id: uuid::Uuid,
+    pub destination_scope: Option<String>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EstateField {
@@ -1203,7 +1211,7 @@ pub struct EstateReviewDecision {
     pub generation: uuid::Uuid,
     pub scan_run: uuid::Uuid,
     pub revision: vz_core::estate_scan::ScanRevision,
-    pub surface: EstateSurface,
+    pub target: EstateReleaseTarget,
     pub finding: vz_core::estate_scan::Finding,
     pub expected_output_sha256: Option<String>,
     pub disposition: EstateDisposition,
@@ -1215,15 +1223,17 @@ impl EstateReviewDecision {
         generation: uuid::Uuid,
         run: uuid::Uuid,
         revision: &vz_core::estate_scan::ScanRevision,
+        target: &EstateReleaseTarget,
         unit: &vz_core::estate_inventory::Unit,
         decoded: Option<&str>,
-        delivery_scope: Option<&str>,
     ) -> Result<()> {
         use vz_core::estate_scan::{hash, normalize};
         ensure!(
             self.generation == generation
                 && self.scan_run == run
                 && &self.revision == revision
+                && &self.target == target
+                && !target.output_id.is_nil()
                 && self.finding.location == unit.location,
             crate::listing_policy::ListingError::StaleGeneration
         );
@@ -1238,7 +1248,7 @@ impl EstateReviewDecision {
         );
         match &self.disposition {
             EstateDisposition::Redact => ensure!(
-                self.surface != EstateSurface::OcrPackage
+                target.surface != EstateSurface::OcrPackage
                     && decoded.is_some_and(
                         |text| matched.is_empty() || !normalize(text).contains(matched)
                     ),
@@ -1254,11 +1264,11 @@ impl EstateReviewDecision {
                 destination_scope,
                 disclosure_basis,
             } => ensure!(
-                self.surface == EstateSurface::DerivedPackage
+                target.surface == EstateSurface::DerivedPackage
                     && !actor.trim().is_empty()
                     && *approved_at <= chrono::Utc::now()
                     && !destination_scope.trim().is_empty()
-                    && delivery_scope == Some(destination_scope.as_str())
+                    && target.destination_scope.as_deref() == Some(destination_scope.as_str())
                     && !disclosure_basis.trim().is_empty()
                     && !matched.is_empty()
                     && exact_value == matched
@@ -1345,19 +1355,38 @@ pub fn needs_estate_csv_prefix(value: &str) -> bool {
 /// Scan the exact decoded release units. The C3 adapter supplies table records
 /// for every decoded CSV cell, including the header. Each variant is a bounded
 /// supervised request and retains its own span coordinate space.
+pub struct EstateReadbackContext<'a> {
+    pub generation: uuid::Uuid,
+    pub scan_run: uuid::Uuid,
+    pub target: &'a EstateReleaseTarget,
+    pub revision: &'a vz_core::estate_scan::ScanRevision,
+}
+
 pub fn scan_estate_readback(
     worker: &std::path::Path,
     runtime: &std::path::Path,
-    generation: uuid::Uuid,
-    revision: &vz_core::estate_scan::ScanRevision,
+    context: EstateReadbackContext<'_>,
     units: Vec<vz_core::estate_inventory::Unit>,
     csv: Option<&BTreeMap<String, EstateCsvTransform>>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<EstateReadbackScans> {
     use vz_core::{estate_inventory::Unit, estate_scan::EstateScanJob};
-    let scan = |units| {
-        let request = EstateScanJob::new(runtime.to_owned(), revision.clone(), units)?;
-        vz_core::worker::run_estate_scan(worker, request, check)
+    let scan = |units: Vec<Unit>| {
+        let unit_hashes = units
+            .iter()
+            .map(|unit| {
+                (
+                    unit.location.clone(),
+                    vz_core::estate_scan::hash(unit.value.as_bytes()),
+                )
+            })
+            .collect();
+        let request = EstateScanJob::new(runtime.to_owned(), context.revision.clone(), units)?;
+        let result = vz_core::worker::run_estate_scan(worker, request, check)?;
+        Ok::<_, anyhow::Error>(EstateReadbackScan {
+            unit_hashes,
+            result,
+        })
     };
     let underlying = csv
         .map(|records| {
@@ -1371,7 +1400,8 @@ pub fn scan_estate_readback(
                     let record = records
                         .get(&unit.location)
                         .context("Missing CSV transform record")?;
-                    let (underlying, _) = record.verify(generation, &unit.location, &unit.value)?;
+                    let (underlying, _) =
+                        record.verify(context.generation, &unit.location, &unit.value)?;
                     Ok(Unit {
                         location: unit.location.clone(),
                         value: underlying.to_owned(),
@@ -1381,14 +1411,74 @@ pub fn scan_estate_readback(
         })
         .transpose()?;
     Ok(EstateReadbackScans {
+        generation: context.generation,
+        scan_run: context.scan_run,
+        target: context.target.clone(),
         underlying: underlying.map(scan).transpose()?,
         delivered: scan(units)?,
     })
 }
 
 pub struct EstateReadbackScans {
-    pub underlying: Option<vz_core::estate_scan::EstateScanResult>,
-    pub delivered: vz_core::estate_scan::EstateScanResult,
+    generation: uuid::Uuid,
+    scan_run: uuid::Uuid,
+    target: EstateReleaseTarget,
+    underlying: Option<EstateReadbackScan>,
+    delivered: EstateReadbackScan,
+}
+
+struct EstateReadbackScan {
+    unit_hashes: BTreeMap<String, String>,
+    result: vz_core::estate_scan::EstateScanResult,
+}
+
+impl EstateReadbackScans {
+    pub fn underlying(&self) -> Option<&vz_core::estate_scan::EstateScanResult> {
+        self.underlying.as_ref().map(|scan| &scan.result)
+    }
+
+    pub fn delivered(&self) -> &vz_core::estate_scan::EstateScanResult {
+        &self.delivered.result
+    }
+
+    pub(crate) fn contains(
+        &self,
+        decision: &EstateReviewDecision,
+        unit: &vz_core::estate_inventory::Unit,
+    ) -> bool {
+        let unit_hash = vz_core::estate_scan::hash(unit.value.as_bytes());
+        self.generation == decision.generation
+            && self.scan_run == decision.scan_run
+            && self.target == decision.target
+            && std::iter::once(&self.delivered)
+                .chain(self.underlying.as_ref())
+                .any(|scan| {
+                    scan.result.revision == decision.revision
+                        && scan.unit_hashes.get(&unit.location) == Some(&unit_hash)
+                        && scan.result.findings.contains(&decision.finding)
+                })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(
+        context: EstateReadbackContext<'_>,
+        unit: &vz_core::estate_inventory::Unit,
+        result: vz_core::estate_scan::EstateScanResult,
+    ) -> Self {
+        Self {
+            generation: context.generation,
+            scan_run: context.scan_run,
+            target: context.target.clone(),
+            underlying: None,
+            delivered: EstateReadbackScan {
+                unit_hashes: BTreeMap::from([(
+                    unit.location.clone(),
+                    vz_core::estate_scan::hash(unit.value.as_bytes()),
+                )]),
+                result,
+            },
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1678,7 +1768,11 @@ mod estate_scan_tests {
                     rules_version: "rules".into(),
                     locale: Locale::Gb,
                 },
-                surface,
+                target: EstateReleaseTarget {
+                    surface,
+                    output_id: uuid::Uuid::new_v4(),
+                    destination_scope: Some("Fixture private ZIP".into()),
+                },
                 finding: Finding {
                     location: unit.location.clone(),
                     entity: Entity::Person,
@@ -1704,14 +1798,22 @@ mod estate_scan_tests {
         let generation = uuid::Uuid::new_v4();
         let (mut decision, unit) = example(generation, EstateSurface::DerivedPackage);
         let output = Some(unit.value.as_str());
+        let other_scope = EstateReleaseTarget {
+            destination_scope: Some("different destination".into()),
+            ..decision.target.clone()
+        };
+        let other_output = EstateReleaseTarget {
+            output_id: uuid::Uuid::new_v4(),
+            ..decision.target.clone()
+        };
         assert!(decision
             .check(
                 generation,
                 decision.scan_run,
                 &decision.revision,
+                &decision.target,
                 &unit,
                 output,
-                Some("Fixture private ZIP")
             )
             .is_ok());
         assert!(decision
@@ -1719,9 +1821,19 @@ mod estate_scan_tests {
                 generation,
                 decision.scan_run,
                 &decision.revision,
+                &other_scope,
                 &unit,
                 output,
-                Some("different destination")
+            )
+            .is_err());
+        assert!(decision
+            .check(
+                generation,
+                decision.scan_run,
+                &decision.revision,
+                &other_output,
+                &unit,
+                output,
             )
             .is_err());
         let stale_generation = uuid::Uuid::new_v4();
@@ -1730,9 +1842,9 @@ mod estate_scan_tests {
                 stale_generation,
                 decision.scan_run,
                 &decision.revision,
+                &decision.target,
                 &unit,
                 output,
-                Some("Fixture private ZIP")
             )
             .is_err());
         assert!(decision
@@ -1740,9 +1852,9 @@ mod estate_scan_tests {
                 generation,
                 uuid::Uuid::new_v4(),
                 &decision.revision,
+                &decision.target,
                 &unit,
                 output,
-                Some("Fixture private ZIP")
             )
             .is_err());
         let mut revision = decision.revision.clone();
@@ -1752,9 +1864,9 @@ mod estate_scan_tests {
                 generation,
                 decision.scan_run,
                 &revision,
+                &decision.target,
                 &unit,
                 output,
-                Some("Fixture private ZIP")
             )
             .is_err());
         assert!(decision
@@ -1762,9 +1874,9 @@ mod estate_scan_tests {
                 generation,
                 decision.scan_run,
                 &decision.revision,
+                &decision.target,
                 &unit,
                 Some("drift"),
-                Some("Fixture private ZIP")
             )
             .is_err());
         for surface in [
@@ -1774,15 +1886,15 @@ mod estate_scan_tests {
             EstateSurface::Index,
             EstateSurface::OcrPackage,
         ] {
-            decision.surface = surface;
+            decision.target.surface = surface;
             assert!(decision
                 .check(
                     generation,
                     decision.scan_run,
                     &decision.revision,
+                    &decision.target,
                     &unit,
                     output,
-                    Some("Fixture private ZIP")
                 )
                 .is_err());
         }

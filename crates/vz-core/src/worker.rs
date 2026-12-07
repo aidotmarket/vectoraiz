@@ -81,7 +81,7 @@ pub struct EstateRequest {
 pub enum IncomingRequest {
     EstateScan(EstateScanRequest),
     Estate(EstateRequest),
-    SearchOrSale(Request),
+    SearchOrSale(Box<Request>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -95,6 +95,25 @@ pub fn run_estate_scan(
     job: crate::estate_scan::EstateScanJob,
     check: impl Fn() -> Result<()>,
 ) -> Result<crate::estate_scan::EstateScanResult> {
+    run_estate_scan_supervised(worker, job, check, group_resident_bytes)
+}
+
+#[cfg(feature = "test-support")]
+pub fn run_estate_scan_with_group_sample(
+    worker: &Path,
+    job: crate::estate_scan::EstateScanJob,
+    check: impl Fn() -> Result<()>,
+    group_sample: impl Fn(u32) -> Option<u64>,
+) -> Result<crate::estate_scan::EstateScanResult> {
+    run_estate_scan_supervised(worker, job, check, group_sample)
+}
+
+fn run_estate_scan_supervised(
+    worker: &Path,
+    job: crate::estate_scan::EstateScanJob,
+    check: impl Fn() -> Result<()>,
+    group_sample: impl Fn(u32) -> Option<u64>,
+) -> Result<crate::estate_scan::EstateScanResult> {
     use crate::estate_scan::WorkerResult;
     anyhow::ensure!(
         cfg!(all(
@@ -107,7 +126,7 @@ pub fn run_estate_scan(
     let request = EstateScanRequest { estate_scan: job };
     let mut frame = Vec::new();
     write_frame(&mut frame, &request)?;
-    let (output, peak): (WorkerResult, _) = run_supervised(
+    let (output, peak): (WorkerResult, _) = supervise(
         command(worker),
         Supervision {
             memory_bytes: MEMORY_BYTES,
@@ -122,6 +141,7 @@ pub fn run_estate_scan(
         Duration::from_secs(120),
         true,
         check,
+        group_sample,
     )?;
     match output {
         WorkerResult::Complete(output) => request.estate_scan.checked_result(output, peak),
@@ -400,12 +420,32 @@ struct Supervision<'a> {
 }
 
 fn run_supervised<T: DeserializeOwned + Send + 'static>(
+    cmd: Command,
+    limits: Supervision<'_>,
+    write_request: impl FnOnce(&mut std::process::ChildStdin) -> Result<()> + Send + 'static,
+    timeout: Duration,
+    sandboxed: bool,
+    check: impl Fn() -> Result<()>,
+) -> Result<(T, u64)> {
+    supervise(
+        cmd,
+        limits,
+        write_request,
+        timeout,
+        sandboxed,
+        check,
+        group_resident_bytes,
+    )
+}
+
+fn supervise<T: DeserializeOwned + Send + 'static>(
     mut cmd: Command,
     limits: Supervision<'_>,
     write_request: impl FnOnce(&mut std::process::ChildStdin) -> Result<()> + Send + 'static,
     timeout: Duration,
     sandboxed: bool,
     check: impl Fn() -> Result<()>,
+    group_sample: impl Fn(u32) -> Option<u64>,
 ) -> Result<(T, u64)> {
     let Supervision {
         memory_bytes,
@@ -486,6 +526,7 @@ fn run_supervised<T: DeserializeOwned + Send + 'static>(
     let start = Instant::now();
     let mut last_usage = 0;
     let mut peak_usage = 0;
+    let mut missed_samples = 0;
     let memory_prefix = if projection { "PROJECTION" } else { "OFFICE" };
     loop {
         if let Err(error) = check() {
@@ -544,16 +585,33 @@ fn run_supervised<T: DeserializeOwned + Send + 'static>(
                     "worker request failed: {error:#}"
                 )));
             }
+            if estate_scan && peak_usage == 0 && missed_samples != 0 {
+                bail!("ESTATE_SCAN_MEMORY_ACCOUNTING_UNAVAILABLE");
+            }
             let response = response
                 .and_then(|(_, r)| r)
                 .map_err(|e| crate::failures::content(format!("worker response failed: {e:#}")))?;
             return Ok((response, peak_usage));
         }
-        last_usage = if estate_scan {
-            group_resident_bytes(child.id())
+        let usage = if estate_scan {
+            group_sample(child.id())
         } else {
-            resident_bytes(child.id())
+            Some(resident_bytes(child.id()))
         };
+        if let Some(usage) = usage {
+            last_usage = usage;
+            missed_samples = 0;
+        } else {
+            // A child can exit between enumeration and its RSS read.
+            // Retry on the next poll, but bound unaccounted execution.
+            missed_samples += 1;
+            if missed_samples == 3 {
+                terminate(&mut child)?;
+                child.wait()?;
+                let _ = sender_thread.join();
+                bail!("ESTATE_SCAN_MEMORY_ACCOUNTING_UNAVAILABLE");
+            }
+        }
         peak_usage = peak_usage.max(last_usage);
         if last_usage > memory_limit {
             let usage = last_usage;
@@ -597,7 +655,7 @@ fn response_pages(response: Response) -> Result<Vec<Page>> {
 }
 
 #[cfg(target_os = "macos")]
-fn group_resident_bytes(group: u32) -> u64 {
+fn group_resident_bytes(group: u32) -> Option<u64> {
     unsafe extern "C" {
         fn proc_listpids(kind: u32, kind_info: u32, buffer: *mut libc::c_void, size: i32) -> i32;
     }
@@ -605,19 +663,25 @@ fn group_resident_bytes(group: u32) -> u64 {
     let mut pids = [0i32; 32];
     let capacity = std::mem::size_of_val(&pids) as i32;
     let bytes = unsafe { proc_listpids(PROC_PGRP_ONLY, group, pids.as_mut_ptr().cast(), capacity) };
-    if bytes == capacity {
-        return u64::MAX;
+    if bytes <= 0 || bytes > capacity || bytes % std::mem::size_of::<i32>() as i32 != 0 {
+        return None;
     }
-    pids.into_iter()
-        .filter(|&pid| pid > 0)
-        .map(|pid| resident_bytes(pid as u32))
-        .sum::<u64>()
-        .max(resident_bytes(group))
+    if bytes == capacity {
+        return Some(u64::MAX);
+    }
+    let pids = &pids[..bytes as usize / std::mem::size_of::<i32>()];
+    if !pids.contains(&(group as i32)) {
+        return None;
+    }
+    pids.iter().try_fold(0u64, |total, &pid| {
+        let rss = resident_bytes(pid.try_into().ok()?);
+        (pid > 0 && rss > 0).then_some(total.saturating_add(rss))
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
-fn group_resident_bytes(group: u32) -> u64 {
-    resident_bytes(group)
+fn group_resident_bytes(_group: u32) -> Option<u64> {
+    None
 }
 
 pub fn command(worker: &Path) -> Command {
@@ -799,8 +863,8 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn estate_scan_supervisor_reaps_group_on_cancel_memory_and_timeout() {
-        for cause in ["cancel", "memory", "timeout"] {
+    fn estate_scan_supervisor_reaps_group_on_cancel_memory_accounting_and_timeout() {
+        for cause in ["cancel", "memory", "accounting", "timeout"] {
             let scratch = tempfile::tempdir().unwrap();
             let marker = scratch.path().join("pids");
             let mut cmd = Command::new("/usr/bin/sandbox-exec");
@@ -815,7 +879,8 @@ mod tests {
                 marker.to_str().unwrap(),
                 if cause == "memory" { "100663296" } else { "1" },
             ]);
-            let result: Result<(Response, u64)> = run_supervised(
+            let missed_samples = std::cell::Cell::new(0);
+            let result: Result<(Response, u64)> = supervise(
                 cmd,
                 Supervision {
                     memory_bytes: MEMORY_BYTES,
@@ -837,14 +902,25 @@ mod tests {
                     }
                     Ok(())
                 },
+                |pid| {
+                    if cause == "accounting" && marker.is_file() {
+                        missed_samples.set(missed_samples.get() + 1);
+                        return None;
+                    }
+                    group_resident_bytes(pid)
+                },
             );
             let expected = match cause {
                 "cancel" => "fixture cancelled",
                 "memory" => "MEMORY_LIMIT_EXCEEDED",
+                "accounting" => "ESTATE_SCAN_MEMORY_ACCOUNTING_UNAVAILABLE",
                 _ => "worker timeout",
             };
             let error = result.err().unwrap().to_string();
             assert!(error.contains(expected), "{cause}: {error}");
+            if cause == "accounting" {
+                assert_eq!(missed_samples.get(), 3);
+            }
             let pids = std::fs::read_to_string(marker).unwrap();
             assert_eq!(pids.split_whitespace().count(), 2);
             for pid in pids

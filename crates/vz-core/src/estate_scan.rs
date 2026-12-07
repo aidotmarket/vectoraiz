@@ -47,6 +47,8 @@ pub struct EstateScanJob {
     pub revision: ScanRevision,
     pub runtime: PathBuf,
     pub units: Vec<Unit>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    column_headers: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -169,14 +171,30 @@ pub fn revision(
 }
 
 impl EstateScanJob {
-    pub fn new(runtime: PathBuf, revision: ScanRevision, mut units: Vec<Unit>) -> Result<Self> {
-        for unit in &mut units {
+    pub fn new(runtime: PathBuf, revision: ScanRevision, units: Vec<Unit>) -> Result<Self> {
+        Self::from_projection(
+            runtime,
+            revision,
+            crate::estate_inventory::Extraction {
+                units,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn from_projection(
+        runtime: PathBuf,
+        revision: ScanRevision,
+        mut projection: crate::estate_inventory::Extraction,
+    ) -> Result<Self> {
+        for unit in &mut projection.units {
             unit.value = normalize(&unit.value);
         }
         let job = Self {
             revision,
             runtime,
-            units,
+            units: projection.units,
+            column_headers: projection.column_headers,
         };
         job.validate()?;
         Ok(job)
@@ -200,6 +218,12 @@ impl EstateScanJob {
             size += unit.location.len() + unit.value.len();
             ensure!(size <= MAX_INPUT_BYTES, "Scan input exceeds limit");
         }
+        ensure!(
+            self.column_headers.iter().all(|location| {
+                locations.contains(location) && cell_location(location).is_some()
+            }),
+            "Invalid scan column header location"
+        );
         Ok(())
     }
 
@@ -219,7 +243,7 @@ impl EstateScanJob {
             "Incomplete scanner output"
         );
         let mut findings = BTreeSet::new();
-        let mut tables = BTreeMap::<(&str, &str), Vec<(u32, usize, bool, bool)>>::new();
+        let mut tables = BTreeMap::<(&str, &str), Vec<(bool, usize, bool, bool)>>::new();
         for (index, (unit, result)) in self.units.iter().zip(results).enumerate() {
             ensure!(
                 result.unit_sha256 == hash(unit.value.as_bytes()),
@@ -247,28 +271,28 @@ impl EstateScanJob {
                         entity: finding.entity,
                         start,
                         end,
-                        value_sha256: hash(unit.value[start..end].as_bytes()),
+                        value_sha256: hash(&unit.value.as_bytes()[start..end]),
                     });
                 }
             }
             if let Some((sheet, row, column)) = cell_location(&unit.location) {
                 tables.entry((sheet, column)).or_default().push((
-                    row,
+                    row == 1 || self.column_headers.contains(&unit.location),
                     index,
                     matched,
                     result.label,
                 ));
             }
         }
-        // C1 supplies coordinates and no header metadata. Treat row 1 as the
-        // header, or use explicit header semantics from the decoded adapter.
+        // Explicit XLSX table headers can occur anywhere in the worksheet.
+        // Row 1 remains the convention for CSV and unstructured sheet cells.
         for cells in tables.values() {
             let header = cells
                 .iter()
-                .any(|&(row, _, matched, label)| row == 1 && (matched || label));
+                .any(|&(is_header, _, matched, label)| is_header && (matched || label));
             let (mut nonempty, mut matched) = (0, 0);
-            for &(row, index, found, _) in cells {
-                if row != 1 && !self.units[index].value.trim().is_empty() {
+            for &(is_header, index, found, _) in cells {
+                if !is_header && !self.units[index].value.trim().is_empty() {
                     nonempty += 1;
                     matched += usize::from(found);
                 }
@@ -469,14 +493,12 @@ mod tests {
         assert_eq!(flagged, want);
     }
 
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    #[test]
-    #[ignore = "requires a hash-locked packed scanner and built parser worker"]
-    fn estate_scan_real_worker_canaries() {
+    fn shifted_table_workbook(header_row_count: u8) -> Vec<u8> {
         use std::io::Cursor;
         use zip::{write::SimpleFileOptions, ZipWriter};
-        let runtime = PathBuf::from(std::env::var_os("VZ_ESTATE_RUNTIME").unwrap());
-        let worker = PathBuf::from(std::env::var_os("VZ_ESTATE_WORKER").unwrap());
+        let table = format!(
+            r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="FixtureTable" displayName="FixtureTable" ref="A5:B7" headerRowCount="{header_row_count}"><tableColumns count="2"><tableColumn id="1" name="Email"/><tableColumn id="2" name="Phone"/></tableColumns></table>"#
+        );
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
         for (path, xml) in [
             (
@@ -497,18 +519,66 @@ mod tests {
             ),
             (
                 "xl/worksheets/sheet1.xml",
-                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
-                <row r="1"><c r="A1" t="str"><v>Phone</v></c></row>
-                <row r="2"><c r="A2" t="str"><v>+44 121 234 5678</v></c></row>
-                <row r="3"><c r="A3" t="str"><v>+31 6 12345678</v></c></row>
-                <row r="4" hidden="1"><c r="A4" t="str"><v>hidden@example.com</v></c></row>
-            </sheetData></worksheet>"#,
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData>
+                <row r="1" hidden="1"><c r="A1" t="str"><v>hidden@example.com</v></c></row>
+                <row r="4" hidden="1"><c r="A4" t="str"><v>caption</v></c></row>
+                <row r="5"><c r="A5" t="str"><v>Email</v></c><c r="B5" t="str"><v>Phone</v></c></row>
+                <row r="6"><c r="A6" t="str"><v>x</v></c><c r="B6" t="str"><v>+44 121 234 5678</v></c></row>
+                <row r="7"><c r="A7" t="str"><v>y</v></c><c r="B7" t="str"><v>+31 6 12345678</v></c></row>
+            </sheetData><tableParts count="1"><tablePart r:id="table"/></tableParts></worksheet>"#,
             ),
+            (
+                "xl/worksheets/_rels/sheet1.xml.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="table" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>"#,
+            ),
+            ("xl/tables/table1.xml", table.as_str()),
         ] {
             zip.start_file(path, SimpleFileOptions::default()).unwrap();
             zip.write_all(xml.as_bytes()).unwrap();
         }
-        let workbook = zip.finish().unwrap().into_inner();
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn estate_scan_flags_shifted_xlsx_header_and_refuses_unproven_header() {
+        use crate::estate_inventory::{document_projection, Status};
+        let workbook = shifted_table_workbook(1);
+        let projection = document_projection("xlsx", &workbook, None);
+        assert_eq!(projection.status, Status::Extracted);
+        assert_eq!(projection.column_headers.len(), 2);
+        let revision = fixture_job(Vec::new()).revision;
+        let job = EstateScanJob::from_projection(PathBuf::new(), revision, projection).unwrap();
+        let email = job
+            .units
+            .iter()
+            .position(|unit| unit.value == "Email")
+            .unwrap();
+        let result = job.checked_result(output(&job, &[email], &[]), 0).unwrap();
+        assert_eq!(
+            result
+                .findings
+                .iter()
+                .filter(|finding| finding.entity == Entity::PersonalColumn)
+                .map(|finding| finding.location.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "xl/worksheets/sheet1.xml/cell/A5",
+                "xl/worksheets/sheet1.xml/cell/A6",
+                "xl/worksheets/sheet1.xml/cell/A7",
+            ]
+        );
+        let unproven = document_projection("xlsx", &shifted_table_workbook(0), None);
+        assert_ne!(unproven.status, Status::Extracted);
+        assert!(unproven.units.is_empty());
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires a hash-locked packed scanner and built parser worker"]
+    fn estate_scan_real_worker_canaries() {
+        let runtime = PathBuf::from(std::env::var_os("VZ_ESTATE_RUNTIME").unwrap());
+        let worker = PathBuf::from(std::env::var_os("VZ_ESTATE_WORKER").unwrap());
+        let workbook = shifted_table_workbook(1);
         for (format, bytes) in [
             (
                 "csv",
@@ -516,12 +586,12 @@ mod tests {
             ),
             ("xlsx", workbook.as_slice()),
         ] {
-            let extraction = crate::estate_inventory::document_projection(format, bytes, None);
+            let mut extraction = crate::estate_inventory::document_projection(format, bytes, None);
             assert_eq!(
                 extraction.status,
                 crate::estate_inventory::Status::Extracted
             );
-            let mut units = extraction.units;
+            let units = &mut extraction.units;
             let source_locations: Vec<_> = units
                 .iter()
                 .filter(|unit| unit.value.starts_with('+'))
@@ -543,14 +613,22 @@ mod tests {
                 unit("fixture/nir-invalid", "NIR: 184021912345600"),
                 unit("fixture/bsn-invalid", "BSN: 123456783"),
             ]);
-            let job = EstateScanJob::new(
+            let job = EstateScanJob::from_projection(
                 runtime.clone(),
                 revision(&runtime, 1, "canary".into(), Locale::Fr).unwrap(),
-                units,
+                extraction,
             )
             .unwrap();
             let result = worker::run_estate_scan(&worker, job, || Ok(())).unwrap();
             assert!(result.peak_rss_bytes > 0);
+            if format == "xlsx" {
+                for cell in ["A5", "A6", "A7"] {
+                    let location = format!("xl/worksheets/sheet1.xml/cell/{cell}");
+                    assert!(result.findings.iter().any(|hit| {
+                        hit.location == location && hit.entity == Entity::PersonalColumn
+                    }));
+                }
+            }
             for (index, location) in source_locations.iter().enumerate() {
                 let phone = |location: &str, start| {
                     result.findings.iter().find(|hit| {

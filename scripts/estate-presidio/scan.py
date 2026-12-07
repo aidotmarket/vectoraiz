@@ -50,8 +50,7 @@ def read_request():
 
 class RefuseIncomplete(logging.Handler):
     def emit(self, record):
-        if record.exc_info and isinstance(record.exc_info[1], TimeoutError):
-            raise RuntimeError("recognizer timeout")
+        raise RuntimeError("recognizer reported incomplete analysis")
 
 
 def build_analyzer():
@@ -70,7 +69,8 @@ def build_analyzer():
     tldextract.extract = tldextract.TLDExtract(
         suffix_list_urls=(), cache_dir=None, fallback_to_snapshot=True)
     logger = logging.getLogger("presidio-analyzer")
-    logger.addHandler(RefuseIncomplete())
+    logger.setLevel(logging.WARNING)
+    logger.handlers[:] = [RefuseIncomplete(logging.WARNING)]
     logger.propagate = False
 
     conf = yaml.safe_load((ROOT / "recognizers.yml").read_text(encoding="utf-8"))
@@ -82,15 +82,19 @@ def build_analyzer():
         model_to_presidio_entity_mapping=mapping))
     # Set only locally resolved pipelines. The stock engine's load() can download.
     nlp.nlp = {}
+    ignored_labels = set()
     for lang, family in FAMILIES.items():
         name = f"{family}_{models[lang]}"
         path = ROOT / "python/lib/python3.12/site-packages" / name / f"{name}-3.8.0"
         if not path.is_dir():
             raise FileNotFoundError("missing pinned model")
         model = spacy.load(path)
-        if conf["person_labels"][lang] not in model.get_pipe("ner").labels:
+        model_labels = set(model.get_pipe("ner").labels)
+        if conf["person_labels"][lang] not in model_labels:
             raise ValueError("person label missing from pinned model")
+        ignored_labels.update(model_labels - mapping.keys())
         nlp.nlp[lang] = model
+    nlp.ner_model_configuration.labels_to_ignore = ignored_labels
 
     registry = RecognizerRegistry(supported_languages=list(FAMILIES))
     registry.add_nlp_recognizer(nlp)
@@ -184,6 +188,7 @@ def scan_units(request, analyzer, entities, labels, headers):
 
 def self_test():
     import requests
+    from unittest.mock import patch
 
     attempts = []
 
@@ -197,6 +202,8 @@ def self_test():
 
     sys.addaudithook(audit)
     requests.sessions.Session.send = trap
+    from presidio_analyzer import pattern_recognizer
+
     for locality, numeric in (("2A", "19"), ("2B", "18")):
         key = 97 - int(f"18402{numeric}123456") % 97
         assert valid_nir(f"1 84 02 {locality} 123 456 {key:02d}")
@@ -218,8 +225,30 @@ def self_test():
             assert entity in categories, (entity, categories)
         else:
             assert "email" not in categories and "national_id" not in categories, categories
+    people = {
+        "en": ("Alice Morgan", "Alice Morgan signed the document yesterday.", "The box is empty."),
+        "de": ("Anna Schneider", "Anna Schneider hat den Vertrag unterschrieben.", "Die Kiste ist leer."),
+        "fr": ("Marie Dupont", "Marie Dupont a signé le contrat hier.", "La boîte est vide."),
+        "nl": ("Jan de Vries", "Jan de Vries heeft het contract ondertekend.", "De doos is leeg."),
+    }
+    analyzer = engine[0]
+    for language, (name, sentence, negative) in people.items():
+        hits = analyzer.analyze(text=sentence, language=language, entities=["PERSON"])
+        assert any(sentence[hit.start:hit.end] == name for hit in hits), language
+        assert not analyzer.analyze(text=negative, language=language, entities=["PERSON"]), language
+    clean, = scan_units({"locale": "en-GB", "units": ["the box is empty."]}, *engine)
+    assert not clean["findings"] and not clean["label"]
+    for header in ("Customer Name", "Tel", "E-mail address"):
+        assert header_key(header) in engine[3]
+    assert header_key("contact centre status") not in engine[3]
+
+    # Force the pinned PatternRecognizer's real timeout path on a benign unit.
+    with patch.object(pattern_recognizer, "REGEX_TIMEOUT_SECONDS", 0):
+        assert exit_status(lambda: scan_units({"locale": "en-GB", "units": ["fixture@example.com"]},
+                                              *engine)) == 75
     assert not attempts, "network attempt during cold validation"
-    print("Registry, five phone regions, checksum/context, address and offline email checks passed.")
+    print("Offline scanner checks passed for four person models, clean controls, five phone regions, "
+          "checksums, addresses, email and recognizer timeout refusal.")
 
 
 def main():
@@ -232,16 +261,21 @@ def main():
     sys.stdout.buffer.write(payload)
 
 
+def exit_status(run):
+    try:
+        run()
+        return 0
+    except MemoryError:
+        return 73
+    except (ImportError, FileNotFoundError):
+        return 74
+    except Exception:
+        # There is deliberately no exception output with input or model text.
+        return 75
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--self-test"]:
         self_test()
     else:
-        try:
-            main()
-        except MemoryError:
-            sys.exit(73)
-        except (ImportError, FileNotFoundError):
-            sys.exit(74)
-        except Exception:
-            # There is deliberately no exception output with input or model text.
-            sys.exit(75)
+        sys.exit(exit_status(main))

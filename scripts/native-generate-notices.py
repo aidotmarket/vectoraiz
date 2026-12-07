@@ -41,10 +41,10 @@ def complete_worker_notices(rust, tree):
     return rust
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--estate-runtime', type=Path)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     native_args = ['--estate-runtime', str(args.estate_runtime.resolve())] if args.estate_runtime else []
     with tempfile.TemporaryDirectory(prefix='vz-notices-') as temporary:
         rust, native, npm = [Path(temporary) / name for name in ['rust.txt', 'native.txt', 'npm.txt']]

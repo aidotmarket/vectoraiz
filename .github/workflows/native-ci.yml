@@ -188,6 +188,7 @@ jobs:
           export VZ_ESTATE_RUNTIME="$RUNNER_TEMP/estate-comparison"
           export VZ_ESTATE_WORKER="$PWD/target/debug/vz-parser-worker"
           cargo test --locked -p vz-core --lib estate_scan_real_worker_canaries -- --ignored
+          cargo test --locked -p vz-pack --lib estate_scan_worker_refusals_are_item_exclusions -- --ignored
           cargo test --locked -p vectoraiz --features listing-preview-test-switch estate_ipc_uses_real_handlers_and_restricted_capability
       - name: Prepare stage 1 bundle inputs
         run: |

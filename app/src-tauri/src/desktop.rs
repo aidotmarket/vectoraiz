@@ -42,6 +42,25 @@ struct EstateJob {
     scan: bool,
 }
 
+struct EstateScanSlot<R: tauri::Runtime> {
+    app: tauri::AppHandle<R>,
+    id: uuid::Uuid,
+}
+
+impl<R: tauri::Runtime> Drop for EstateScanSlot<R> {
+    fn drop(&mut self) {
+        use tauri::Manager;
+        let jobs = self.app.state::<EstateJobs>();
+        let mut current = jobs
+            .current
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if current.as_ref().is_some_and(|job| job.id == self.id) {
+            *current = None;
+        }
+    }
+}
+
 #[tauri::command]
 async fn update_check<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
@@ -2033,14 +2052,15 @@ fn estate_scan_start<R: tauri::Runtime>(
             scan: true,
         });
         drop(current);
+        let slot = EstateScanSlot { app, id };
         tauri::async_runtime::spawn_blocking(move || {
+            let _slot = slot;
             let check = || -> anyhow::Result<()> {
                 lease.check(policy)?;
                 anyhow::ensure!(!cancel.is_cancelled(), "Estate scan cancelled");
                 Ok(())
             };
             let _ = store.run_estate_scan(run, &check);
-            *app.state::<EstateJobs>().current.lock().unwrap() = None;
         });
         Ok(EstateStart {
             job: id.to_string(),

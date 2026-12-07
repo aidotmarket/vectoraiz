@@ -2,7 +2,7 @@ version: 1
 phones: [US, GB, DE, FR, NL]
 person_labels: {en: PERSON, de: PER, fr: PER, nl: PERSON}
 headers:
-  en: [name, full name, first name, last name, surname, given name, email, email address, phone, phone number, mobile, iban, ssn, social security number, nhs number, nino, national insurance number, address, street, street address, postal code, postcode, zip code]
+  en: [name, full name, first name, last name, customer name, surname, given name, email, email address, e mail address, phone, tel, phone number, mobile, iban, ssn, social security number, nhs number, nino, national insurance number, address, street, street address, postal code, postcode, zip code]
   de: [name, vorname, nachname, familienname, e mail, e mail adresse, telefon, telefonnummer, handynummer, iban, steuer id, steueridentifikationsnummer, personalausweisnummer, adresse, straße, hausnummer, plz, postleitzahl]
   fr: [nom, nom complet, prénom, nom de famille, courriel, e mail, téléphone, numéro de téléphone, portable, iban, nir, insee, numéro insee, numéro de sécurité sociale, adresse, rue, code postal]
   nl: [naam, volledige naam, voornaam, achternaam, e mail, e mailadres, telefoon, telefoonnummer, mobiel, iban, bsn, burgerservicenummer, adres, straat, huisnummer, postcode]
