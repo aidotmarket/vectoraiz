@@ -594,6 +594,7 @@ pub(super) fn build(
         warnings.sort();
         warnings.dedup();
         let review = ListingReview {
+            estate: None,
             schema_version: ReviewVersion::V1,
             pack_id,
             staged_artifacts: Vec::new(),

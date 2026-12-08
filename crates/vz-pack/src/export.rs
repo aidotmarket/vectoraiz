@@ -299,6 +299,22 @@ fn folder_with_staged_check(
     )
 }
 
+fn check_folder_staging(
+    source: &Path,
+    staging: &Path,
+    device_check: impl FnOnce(&Path, &Path) -> Result<bool>,
+) -> Result<()> {
+    ensure!(
+        !staging.starts_with(source),
+        "staging must be outside every gateway source"
+    );
+    ensure!(
+        device_check(source, staging)?,
+        "staging and source are on different filesystems; one atomic rename is required"
+    );
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn folder_inner(
     pack: &Path,
@@ -319,14 +335,7 @@ fn folder_inner(
         source.is_dir() && staging.is_dir(),
         "source and staging must be directories"
     );
-    ensure!(
-        !staging.starts_with(&source),
-        "staging must be outside every gateway source"
-    );
-    ensure!(
-        device_check(&source, &staging)?,
-        "staging and source are on different filesystems; one atomic rename is required"
-    );
+    check_folder_staging(&source, &staging, device_check)?;
     let parent = source.join("vz");
     match fs::create_dir(&parent) {
         Ok(()) => (),
@@ -950,3 +959,275 @@ mod sftp_regressions;
 #[cfg(test)]
 #[path = "export_tests/common/mod.rs"]
 mod regression_common;
+
+#[allow(clippy::too_many_arguments)]
+fn stage_estate_zip(
+    root: &Path,
+    staging_parent: &Path,
+    artifact: &Path,
+    validate_stage: impl FnOnce(&Path) -> Result<()>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<(tempfile::TempDir, std::path::PathBuf)> {
+    use std::io::{Read, Write};
+
+    check_folder_staging(root, staging_parent, same_filesystem)?;
+    let stage = tempfile::Builder::new()
+        .prefix(".estate-")
+        .tempdir_in(staging_parent)?;
+    let work = stage.path().join("payload");
+    crate::review_store::private_directory(&work)?;
+    validate_stage(&work)?;
+    let staged_zip = work.join(crate::estate_pack::ZIP_NAME);
+    let mut output = crate::review_store::private_file(&staged_zip)?;
+    let mut input = fs::File::open(artifact)?;
+    let mut buffer = [0; 65536];
+    loop {
+        check()?;
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        output.write_all(&buffer[..count])?;
+    }
+    output.sync_all()?;
+    Ok((stage, staged_zip))
+}
+
+pub(crate) fn estate_folder(
+    guard: &crate::review_store::PackReview<'_>,
+    current: &crate::review_store::CurrentReview,
+    artifact: &Path,
+    expected: &crate::review::StagedArtifact,
+    root: &Path,
+    gateway: bool,
+    scope: Option<&str>,
+) -> Result<Value> {
+    use crate::{
+        review_store::{EstateDestinationCollision, EstateTransferState},
+        review_transfer::{estate_destination, estate_readback, uncertain},
+    };
+
+    vz_core::estate_inventory::validate_root_path(root)?;
+    let root = root.canonicalize()?;
+    guard.estate_destination_root(current, &root)?;
+    let destination = estate_destination(&root, current.pack_id);
+    let route = if gateway { "gateway" } else { "package" };
+    let destination_key = format!(
+        "{route}:{}",
+        destination
+            .to_str()
+            .context("Destination path must be UTF-8")?
+    );
+    ensure!(
+        scope.is_none_or(|scope| scope == format!("{route}:{}", root.display())),
+        "Destination differs from the recorded disclosure scope"
+    );
+    let parent = destination.parent().context("Estate destination parent")?;
+    let vz = parent.parent().context("Estate layout parent")?;
+    let check = || guard.check_policy();
+    let stage_copy = || {
+        let private = guard.estate_staging_root();
+        let same_volume = same_filesystem(&root, private)?;
+        let staging_parent = if same_volume {
+            private
+        } else {
+            root.parent().context(
+                "Choose a destination subfolder with a writable parent on the same filesystem",
+            )?
+        };
+        let stage = stage_estate_zip(
+            &root,
+            staging_parent,
+            artifact,
+            |work| {
+                if !same_volume {
+                    guard.estate_destination_root(current, work)?;
+                }
+                Ok(())
+            },
+            &check,
+        );
+        let stage = if same_volume {
+            stage?
+        } else {
+            stage.context("Cross-volume estate staging requires a destination subfolder with a writable parent on the same filesystem")?
+        };
+        estate_readback(&stage.1, expected, &check)?;
+        Ok::<_, anyhow::Error>(stage)
+    };
+    let mut fresh_stage = None;
+    let (intent, state) = guard.estate_intent(current, &destination_key, || {
+        ensure!(
+            fs::symlink_metadata(&destination)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            "Estate destination already exists or cannot be inspected"
+        );
+        fresh_stage = Some(stage_copy()?);
+        Ok(())
+    })?;
+    let complete = state == EstateTransferState::Complete;
+    let result = (|| {
+        for directory in [vz, parent] {
+            check()?;
+            if !directory.try_exists()? {
+                ensure!(
+                    !complete,
+                    "Previously verified estate destination is missing"
+                );
+                match fs::create_dir(directory) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            ensure!(
+                fs::symlink_metadata(directory)?.is_dir(),
+                "Estate destination directories must not be symbolic links"
+            );
+        }
+        vz_core::estate_inventory::validate_root_path(parent)?;
+        let occupied = match fs::symlink_metadata(&destination) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        if occupied && state == EstateTransferState::Fresh {
+            guard.estate_reject_collision(&intent)?;
+        }
+        if !occupied {
+            ensure!(!complete, "Previously verified estate ZIP is missing");
+            ensure!(
+                fs::read_dir(parent)?.next().is_none(),
+                "Estate destination contains unexpected members"
+            );
+            let (_stage, staged_zip) = match fresh_stage {
+                Some(stage) => stage,
+                None => stage_copy()?,
+            };
+            ensure!(
+                same_filesystem(parent, &staged_zip)?,
+                "Estate destination and staging are on different filesystems"
+            );
+            guard.check_accepted(current)?;
+            vz_core::estate_inventory::validate_root_path(parent)?;
+            // The paired root first sees these bytes at exclusive promotion.
+            match publish_folder(&staged_zip, &destination) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    guard.estate_reject_collision(&intent)?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        #[cfg(unix)]
+        for directory in [parent, vz, root.as_path()] {
+            fs::File::open(directory)?.sync_all()?;
+        }
+        vz_core::estate_inventory::validate_root_path(parent)?;
+        let entries = fs::read_dir(parent)?.collect::<std::io::Result<Vec<_>>>()?;
+        ensure!(
+            entries.len() == 1 && entries[0].file_name() == crate::estate_pack::ZIP_NAME,
+            "Estate destination contains unexpected members"
+        );
+        estate_readback(&destination, expected, &check)?;
+        let receipt = serde_json::json!({
+            "destination": destination_key,
+            "pack_id": current.pack_id,
+            "files": [expected],
+        });
+        guard.estate_completed(&intent, &receipt)?;
+        Ok(receipt)
+    })();
+    result.map_err(|error| {
+        if error.is::<EstateDestinationCollision>() {
+            error
+        } else {
+            uncertain(&destination_key, error)
+        }
+    })
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn estate_gateway_interrupted_copy_stays_outside_paired_root() {
+    use std::{cell::Cell, process::Command, time::Duration};
+
+    const CHILD: &str = "VZ_ESTATE_COPY_TEST_DIRECTORY";
+    if let Some(base) = std::env::var_os(CHILD) {
+        let base = std::path::PathBuf::from(base);
+        let chunks = Cell::new(0);
+        stage_estate_zip(
+            &base.join("gateway"),
+            &base,
+            &base.join("fixture.zip"),
+            |_| Ok(()),
+            &|| {
+                if chunks.replace(chunks.get() + 1) == 1 {
+                    fs::write(base.join("first-chunk-copied"), [])?;
+                    loop {
+                        std::thread::park();
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        panic!("child completed without pausing mid-copy");
+    }
+
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    let gateway = base.join("gateway");
+    fs::create_dir(&gateway).unwrap();
+    let artifact = base.join("fixture.zip");
+    let bytes = vec![b'x'; 200_000];
+    fs::write(&artifact, &bytes).unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "export::estate_gateway_interrupted_copy_stays_outside_paired_root",
+        ])
+        .env(CHILD, &base)
+        .spawn()
+        .unwrap();
+    let result = (|| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !base.join("first-chunk-copied").try_exists()? && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        ensure!(
+            base.join("first-chunk-copied").try_exists()?,
+            "copy fixture never paused"
+        );
+        child.kill()?;
+        Ok::<_, anyhow::Error>(())
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().unwrap();
+    result.unwrap();
+    assert!(!status.success());
+    assert_eq!(fs::read_dir(&gateway).unwrap().count(), 0);
+    let orphan = walkdir::WalkDir::new(&base)
+        .into_iter()
+        .map(|entry| entry.unwrap())
+        .find(|entry| entry.file_name() == crate::estate_pack::ZIP_NAME)
+        .unwrap();
+    assert_eq!(orphan.metadata().unwrap().len(), 65536);
+
+    let pack_id = uuid::Uuid::new_v4();
+    let destination = crate::review_transfer::estate_destination(&gateway, pack_id);
+    let (_stage, staged_zip) =
+        stage_estate_zip(&gateway, &base, &artifact, |_| Ok(()), &|| Ok(())).unwrap();
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    publish_folder(&staged_zip, &destination).unwrap();
+    let files: Vec<_> = walkdir::WalkDir::new(&gateway)
+        .into_iter()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_type().is_file())
+        .map(|entry| entry.into_path())
+        .collect();
+    assert_eq!(files, vec![destination.clone()]);
+    assert_eq!(fs::read(destination).unwrap(), bytes);
+}

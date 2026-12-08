@@ -44,6 +44,7 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_UI_W
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
 vz-core = { workspace = true, features = ["test-support"] }
+vz-pack = { path = "../../crates/vz-pack", features = ["test-support"] }
 tauri = { version = "2", features = ["test"] }
 
 [target.'cfg(target_os="macos")'.dependencies]

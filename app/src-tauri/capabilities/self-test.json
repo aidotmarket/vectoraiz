@@ -52,6 +52,13 @@
     "allow-estate-inventory-cancel",
     "allow-estate-scan-start",
     "allow-estate-scan-page",
-    "allow-estate-scan-cancel"
+    "allow-estate-scan-cancel",
+    "allow-estate-stage-review",
+    "allow-estate-stage-cancel",
+    "allow-estate-review-preview",
+    "allow-estate-review-accept",
+    "allow-estate-review-load",
+    "allow-estate-review-invalidate",
+    "allow-estate-transfer"
   ]
 }

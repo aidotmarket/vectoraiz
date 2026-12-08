@@ -1,4 +1,6 @@
 //! Minimal portable vector packs and explicitly requested S3-compatible upload.
+pub mod estate_csv;
+pub mod estate_pack;
 pub mod export;
 pub mod handoff;
 pub mod listing_commands;
@@ -18,6 +20,9 @@ use vz_core::{
     pipeline::sha256,
     storage::State,
 };
+
+#[cfg(feature = "test-support")]
+pub use s3::with_preseeded_bucket_fixture;
 
 fn embedding_recipe_sha256(recipe: &Recipe) -> Result<String> {
     let mut value = serde_json::to_value(recipe)?;

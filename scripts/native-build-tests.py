@@ -568,10 +568,12 @@ class NoticeGenerators(unittest.TestCase):
             'mailparse': '0.16.1',
             'quoted_printable': '0.5.1',
         }
+        pack_dependencies = {'csv': '1.4.0', 'regex': '1.12.2'}
         rust_notices = 'Rust licence\n' + ''.join(
-            f'- {name} {version}\n' for name, version in worker_dependencies.items())
+            f'- {name} {version}\n' for name, version in (worker_dependencies | pack_dependencies).items())
         worker_tree = ''.join(f'{name} v{version}\n' for name, version in worker_dependencies.items())
-        for failing in range(4):
+        pack_tree = ''.join(f'{name} v{version}\n' for name, version in pack_dependencies.items())
+        for failing in range(5):
             with self.subTest(generator=failing), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 output = root / 'THIRD_PARTY_NOTICES'
@@ -588,7 +590,8 @@ class NoticeGenerators(unittest.TestCase):
                     if '-o' in argv:
                         Path(argv[argv.index('-o') + 1]).write_text(rust_notices)
                     elif argv[:2] == ['cargo', 'tree']:
-                        return subprocess.CompletedProcess(argv, 0, stdout=worker_tree)
+                        tree = pack_tree if 'vz-pack' in argv else worker_tree
+                        return subprocess.CompletedProcess(argv, 0, stdout=tree)
                     else:
                         kwargs['stdout'].write(b'licence')
 

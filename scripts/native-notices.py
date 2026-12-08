@@ -43,6 +43,11 @@ print("mailparse 0.16.1 and quoted_printable 0.5.1: 0BSD. charset 0.1.5: Apache-
 print("Full licence text is included in the Rust dependency notices above.")
 
 
+print("\nEstate raw ZIP and CSV export:")
+print("csv (MIT OR Unlicense) encodes and decodes reviewed CSV. regex (MIT OR Apache-2.0) classifies Unicode format characters in the shared formula rule.")
+print("Full licence text and locked versions are included in the Rust dependency notices above.")
+
+
 def print_estate_notices(runtime):
     print("\nOffline estate scan runtime and dependencies")
     print("Astral python-build-standalone CPython 3.12.16+20261026")

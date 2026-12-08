@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::{
     fs::{self, OpenOptions},
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub(crate) fn check_input(
@@ -157,4 +157,31 @@ pub(crate) fn uncertain(destination: &str, cause: anyhow::Error) -> anyhow::Erro
         cause,
     }
     .into()
+}
+
+pub(crate) fn estate_destination(root: &Path, pack_id: uuid::Uuid) -> PathBuf {
+    root.join("vz")
+        .join(pack_id.to_string())
+        .join(crate::estate_pack::ZIP_NAME)
+}
+
+pub(crate) fn estate_readback(
+    path: &Path,
+    expected: &crate::review::StagedArtifact,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        metadata.is_file() && metadata.len() == expected.size,
+        "Estate destination size or file type changed"
+    );
+    ensure!(
+        crate::estate_pack::artifact(
+            std::fs::File::open(path)?,
+            crate::estate_pack::ZIP_NAME,
+            check
+        )? == *expected,
+        "Estate destination SHA-256 differs from the accepted ZIP"
+    );
+    Ok(())
 }

@@ -7,6 +7,7 @@ publish.workspace = true
 
 [features]
 default = []
+test-support = []
 # Frozen original-file delivery; dedicated regression tests only.
 listing-originals = []
 # Enabled solely by scripts/pipeline-e2e.py's explicit acceptance build.
@@ -18,9 +19,11 @@ listing-preview-test-switch = []
 vz-core.workspace = true
 serde_json.workspace = true
 serde.workspace = true
+csv.workspace = true
+regex.workspace = true
 uuid = { version = "1", features = ["serde", "v4"] }
 anyhow = "1"
-quick-xml = "=0.38.4"
+quick-xml = { version = "=0.38.4", features = ["serialize"] }
 arrow-array = "56.2"
 arrow-schema = "56.2"
 arrow-cast = "56.2"

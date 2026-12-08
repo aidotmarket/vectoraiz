@@ -112,3 +112,222 @@ mod tests {
         assert_eq!(stale.code, ListingError::StaleGeneration);
     }
 }
+
+pub fn require_estate(
+    policy: &ListingPolicy,
+) -> Result<crate::listing_policy::PolicyLease, ListingError> {
+    let lease = policy.policy_lease()?;
+    policy.require_preview()?;
+    if !crate::listing_policy::estate_broker_preview_on() {
+        return Err(ListingError::PreviewDisabled);
+    }
+    lease.check(policy)?;
+    Ok(lease)
+}
+
+#[derive(Serialize)]
+pub struct EstateReviewReference {
+    pub current: CurrentReview,
+    pub review: ListingReview,
+    pub member_index: crate::estate_pack::MemberIndex,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn estate_stage_review(
+    policy: &ListingPolicy,
+    store: &ReviewStore,
+    generation: uuid::Uuid,
+    selection: crate::estate_pack::EstateSelection,
+    card_edits: crate::estate_pack::CardEdits,
+    sample_choice: crate::estate_pack::SampleChoice,
+    context: crate::review_build::EstateBuildContext,
+    check: &dyn Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<EstateReviewReference> {
+    require_estate(policy)?;
+    let (current, review, member_index) = crate::review_build::raw_estate::stage(
+        store,
+        policy,
+        generation,
+        selection,
+        card_edits,
+        sample_choice,
+        context,
+        check,
+    )?;
+    Ok(EstateReviewReference {
+        current,
+        review,
+        member_index,
+    })
+}
+
+pub fn estate_load(
+    policy: &ListingPolicy,
+    store: &ReviewStore,
+    current: &CurrentReview,
+) -> anyhow::Result<EstateReviewReference> {
+    let guard = store.lock_estate(policy, current)?;
+    let (review, _, ledger, _) = guard.estate_payload(current, false)?;
+    Ok(EstateReviewReference {
+        current: current.clone(),
+        review,
+        member_index: ledger.index(),
+    })
+}
+
+pub fn estate_accept(
+    policy: &ListingPolicy,
+    store: &ReviewStore,
+    current: &CurrentReview,
+) -> anyhow::Result<ListingReview> {
+    require_estate(policy)?;
+    let guard = store.lock_estate(policy, current)?;
+    guard.estate_payload(current, false)?;
+    guard.accept(current)
+}
+
+pub fn estate_invalidate(
+    policy: &ListingPolicy,
+    store: &ReviewStore,
+    current: &CurrentReview,
+) -> anyhow::Result<()> {
+    require_estate(policy)?;
+    store
+        .lock_estate(policy, current)?
+        .invalidate_estate(current)
+}
+
+#[derive(Serialize)]
+pub struct EstatePreview {
+    pub name: String,
+    pub value: String,
+    pub next_member: Option<usize>,
+    pub sample_transform_count: u64,
+}
+
+pub fn estate_preview(
+    policy: &ListingPolicy,
+    store: &ReviewStore,
+    current: &CurrentReview,
+    member: usize,
+    sample: bool,
+) -> anyhow::Result<EstatePreview> {
+    use anyhow::{ensure, Context};
+    use std::{fs::File, io::Read};
+    require_estate(policy)?;
+    let guard = store.lock_estate(policy, current)?;
+    let (_, payload, ledger, _) = guard.estate_payload(current, false)?;
+    let mut bytes = Vec::new();
+    let (record, next_member) = if sample {
+        let record = ledger
+            .sample
+            .as_ref()
+            .context("Review has no standalone sample")?;
+        File::open(payload.join(&record.entry.name))?
+            .take(record.size + 1)
+            .read_to_end(&mut bytes)?;
+        (record, None)
+    } else {
+        let record = ledger
+            .members
+            .get(member)
+            .context("No such reviewed member")?;
+        let mut archive =
+            zip::ZipArchive::new(File::open(payload.join(crate::estate_pack::ZIP_NAME))?)?;
+        archive
+            .by_name(&record.entry.name)?
+            .take(record.size + 1)
+            .read_to_end(&mut bytes)?;
+        (
+            record,
+            (member + 1 < ledger.members.len()).then_some(member + 1),
+        )
+    };
+    ensure!(
+        record.size == bytes.len() as u64 && crate::estate_pack::hash(&bytes)? == record.sha256,
+        ListingError::StaleGeneration
+    );
+    guard.check_policy()?;
+    Ok(EstatePreview {
+        name: record.entry.name.clone(),
+        value: String::from_utf8(bytes)?,
+        next_member,
+        sample_transform_count: ledger.sample_transform_count,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EstateDestination {
+    Package {
+        directory: PathBuf,
+    },
+    Gateway {
+        gateway_source: PathBuf,
+    },
+    Bucket {
+        endpoint: String,
+        bucket: String,
+        region: String,
+    },
+}
+
+pub fn estate_transfer(
+    policy: &ListingPolicy,
+    store: &ReviewStore,
+    current: &CurrentReview,
+    target: EstateDestination,
+) -> anyhow::Result<serde_json::Value> {
+    use anyhow::{ensure, Context};
+    require_estate(policy)?;
+    let guard = store.lock_estate(policy, current)?;
+    let (review, payload, ledger, scope) = guard.estate_payload(current, true)?;
+    let profile = review.estate.context("Missing estate review")?;
+    let artifact = payload.join(crate::estate_pack::ZIP_NAME);
+    let zip = profile.zip.staged();
+    if profile.card.retentions > 0 {
+        ensure!(
+            scope.is_some(),
+            "Retained data requires a reviewed destination scope"
+        );
+    }
+    match target {
+        EstateDestination::Package { directory } => crate::export::estate_folder(
+            &guard,
+            current,
+            &artifact,
+            &zip,
+            &directory,
+            false,
+            scope.as_deref(),
+        ),
+        EstateDestination::Gateway { gateway_source } => crate::export::estate_folder(
+            &guard,
+            current,
+            &artifact,
+            &zip,
+            &gateway_source,
+            true,
+            scope.as_deref(),
+        ),
+        EstateDestination::Bucket {
+            endpoint,
+            bucket,
+            region,
+        } => {
+            for identifier in [&endpoint, &bucket, &region] {
+                crate::sanitize::check_identifier(identifier, &ledger.identity_terms)?;
+            }
+            crate::s3::upload_estate(
+                &guard,
+                current,
+                &artifact,
+                &zip,
+                &endpoint,
+                &bucket,
+                &region,
+                scope.as_deref(),
+            )
+        }
+    }
+}
