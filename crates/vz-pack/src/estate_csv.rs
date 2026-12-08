@@ -93,7 +93,8 @@ fn backend_1363_csv_fixture_parity() {
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("../tests/fixtures/estate_sample_csv_v1.json")).unwrap();
     let scratch = tempfile::tempdir().unwrap();
-    let root = scratch.path().join("input");
+    // macOS temp paths can include /var, which the no-follow scanner rejects.
+    let root = scratch.path().canonicalize().unwrap().join("input");
     fs::create_dir(&root).unwrap();
     let mut cases: Vec<(&str, bool)> = fixture["cases"]
         .as_array()
