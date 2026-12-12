@@ -17,7 +17,6 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 PDFIUM = {
     'Darwin': ('mac-arm64', '46c674298c60123f1195c2a03c65ee08c4783c84874ce4f5b3a054abb3ecaf30'),
-    'Windows': ('win-x64', '3452d11031050ec65e57f180215b57b9e6d465e3fbedafa8a77ad90885c7d23e'),
 }
 
 def fetch(url, digest, output, size=None):

@@ -1,6 +1,6 @@
 # By-hand macOS run: native-v0.0.1 → native-v0.0.2 (2026-10-22, Minerva S1817)
 
-Phase 0 exit item 2, by-hand macOS run (Gate 2 spec 4.4, Amendment 1). **Coverage: PARTIAL.** Install from the downloaded file, first-run self-test and uninstall are covered by hand; the update was covered by the app's signed updater, not by a by-hand update procedure (finding 1), so the by-hand update stays pending. Windows 10/11 runs follow on a physical PC (Max decision, Event Ledger 2ec1164d).
+Phase 0 exit item 2, by-hand macOS run (Gate 2 spec 4.4, Amendment 1). **Coverage: PARTIAL.** Install from the downloaded file, first-run self-test and uninstall are covered by hand; the update was covered by the app's signed updater, not by a by-hand update procedure (finding 1), so the by-hand update stays pending.
 
 ## Machine
 

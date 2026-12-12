@@ -22,7 +22,6 @@ Conclusion for macOS: the design's 48 KB encoded maximum opens directly in Safar
 
 ## Not covered
 
-- Windows (all browsers): UNTESTED in this round (Max 2026-10-29: Windows PC skipped, asked daily).
 - Firefox and Edge on macOS: UNTESTED.
 - The browser was already running in every run; a cold start of the browser was not tested separately.
 - Brave was measured with the Beta channel.

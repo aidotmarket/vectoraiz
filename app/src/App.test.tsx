@@ -300,7 +300,7 @@ it("disables the button while the command is pending", async () => {
   render(<App />);
   await userEvent.click(at("Diagnostics").getByRole("button", { name: "Run self-test" }));
   expect(at("Diagnostics").getByRole("button", { name: "Running…" })).toBeDisabled();
-  complete({ status: "OK", version, os: "windows", arch: "x86_64" });
+  complete({ status: "OK", version, os: "macos", arch: "aarch64" });
   await waitFor(() => expect(at("Diagnostics").getByRole("button", { name: "Run self-test" })).toBeEnabled());
 });
 
@@ -569,14 +569,6 @@ it.each(["pipeline_index", "pipeline_search", "pipeline_ask"])("clears progress 
   expect(screen.getByRole("status")).not.toHaveTextContent("Scanning…");
   expect(alert.closest("section")).toHaveAccessibleName(command === "pipeline_index" ? "Folders" : "Ask your library");
   expect(screen.getAllByRole("alert")).toHaveLength(1);
-});
-
-it.each([true, false])("shows the administrator hint only on Windows (%s)", async windows => {
-  vi.spyOn(navigator, "userAgent", "get").mockReturnValue(windows ? "Windows NT 10.0" : "Macintosh");
-  invoke.mockResolvedValue(available);
-  await renderAvailable();
-  expect(!!screen.queryByText(/Windows will ask for administrator approval/)).toBe(windows);
-  vi.restoreAllMocks();
 });
 
 

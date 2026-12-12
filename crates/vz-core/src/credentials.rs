@@ -39,14 +39,12 @@ pub fn init() -> Result<(), CredError> {
     *INIT.get_or_init(|| {
         #[cfg(target_os = "macos")]
         let store = apple_native_keyring_store::keychain::Store::new().map_err(map_error)?;
-        #[cfg(windows)]
-        let store = windows_native_keyring_store::Store::new().map_err(map_error)?;
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(target_os = "macos")]
         {
             keyring_core::set_default_store(store);
             Ok(())
         }
-        #[cfg(not(any(target_os = "macos", windows)))]
+        #[cfg(not(target_os = "macos"))]
         Err(CredError::Unavailable)
     })
 }
@@ -66,21 +64,10 @@ fn map_error(error: keyring_core::Error) -> CredError {
     }
 }
 fn entry(provider: Provider) -> Result<keyring_core::Entry, CredError> {
-    #[cfg(windows)]
-    {
-        // Persist across logons, on this computer only.
-        keyring_core::Entry::new_with_modifiers(
-            SERVICE,
-            provider.id(),
-            &std::collections::HashMap::from([("persistence", "Local")]),
-        )
-        .map_err(map_error)
-    }
-    #[cfg(not(windows))]
     keyring_core::Entry::new(SERVICE, provider.id()).map_err(map_error)
 }
 /// Synchronous trait deliberately runs only on the blocking pool. The caller
-/// serializes all operations, including Windows, with its cloud_lock.
+/// serializes all operations with its cloud_lock.
 pub trait Store: Send + Sync {
     fn store(&self, provider: Provider, key: &Secret) -> Result<(), CredError>;
     fn load(&self, provider: Provider) -> Result<Secret, CredError>;
@@ -111,13 +98,6 @@ impl Store for NativeStore {
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
-    fn cmdkey_lists_target(stdout: &[u8]) -> bool {
-        String::from_utf8_lossy(stdout).lines().any(|line| {
-            let line = line.trim();
-            line.starts_with("Target:") && line.contains("anthropic.market.ai.vectoraiz")
-        })
-    }
     use std::process::Command;
     #[cfg(target_os = "macos")]
     fn security(args: &[&str]) -> std::process::Output {
@@ -142,7 +122,7 @@ mod tests {
             eprintln!("SKIP OS credential round trip locally: disposable CI user required; no change to the developer's password store");
             return;
         }
-        #[cfg(not(any(target_os = "macos", windows)))]
+        #[cfg(not(target_os = "macos"))]
         {
             eprintln!("SKIP OS credential round trip: native desktop platforms only");
             return;
@@ -227,15 +207,6 @@ mod tests {
         ])
         .status
         .success());
-        #[cfg(windows)]
-        {
-            let result = Command::new("cmdkey")
-                .args(["/list:anthropic.market.ai.vectoraiz"])
-                .output()
-                .unwrap();
-            assert!(result.status.success());
-            assert!(cmdkey_lists_target(&result.stdout));
-        }
         child("remove");
         #[cfg(target_os = "macos")]
         assert!(!security(&[
@@ -248,15 +219,5 @@ mod tests {
         ])
         .status
         .success());
-        #[cfg(windows)]
-        {
-            let result = Command::new("cmdkey")
-                .args(["/list:anthropic.market.ai.vectoraiz"])
-                .output()
-                .unwrap();
-            // cmdkey echoes the filter in its header even when nothing matches,
-            // so only a "Target:" line counts as a stored credential.
-            assert!(!cmdkey_lists_target(&result.stdout));
-        }
     }
 }

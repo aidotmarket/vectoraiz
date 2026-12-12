@@ -19,8 +19,7 @@ impl Drop for Server {
     }
 }
 fn server(f: &Fixture, port: u16, host_key: &str) -> Option<Server> {
-    let python = std::env::var("VZ_TEST_PYTHON")
-        .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
+    let python = std::env::var("VZ_TEST_PYTHON").unwrap_or_else(|_| "python3".into());
     let spawn = Command::new(python)
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),

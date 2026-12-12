@@ -2,7 +2,7 @@
 
 Python 3, standard library (pyarrow may be used by downstream pack tooling).
 No dependency installation or model fetching happens during a measurement.
-`psutil`, if already present, supplies sampled Linux/Windows RSS; otherwise RSS
+`psutil`, if already present, supplies sampled Linux RSS; otherwise RSS
 is `unmeasured`. macOS uses `/usr/bin/time -l` (bytes). Commands run from the
 repository root. `rtk proxy` is used for subprocesses when installed.
 

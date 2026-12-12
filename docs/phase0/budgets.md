@@ -1,6 +1,6 @@
 # Phase 0 budgets (spec 4.6)
 
-Measured 2026-10-29 (S1837) on Koskadeux: Apple M3 Ultra, 256 GB RAM, macOS, Metal requested. Build: `vectoraiz-cli` release build from native `c481bbe` (chunk C1). Embedding model bge-m3 Q8_0 (the Phase 0 pick, [model-bakeoff.md](model-bakeoff.md)). Times are wall clock from `/usr/bin/time -l`; peak memory is its maximum resident set size, which counts the memory-mapped model file. Units: memory in GB (10^9 bytes, from the `time -l` byte counts); index size on disk is allocated storage from `du -k`, in GiB (2^30 bytes). Windows and 8/16 GB machines are **not measured** in this round (Max, 2026-10-29).
+Measured 2026-10-29 (S1837) on Koskadeux: Apple M3 Ultra, 256 GB RAM, macOS, Metal requested. Build: `vectoraiz-cli` release build from native `c481bbe` (chunk C1). Embedding model bge-m3 Q8_0 (the Phase 0 pick, [model-bakeoff.md](model-bakeoff.md)). Times are wall clock from `/usr/bin/time -l`; peak memory is its maximum resident set size, which counts the memory-mapped model file. Units: memory in GB (10^9 bytes, from the `time -l` byte counts); index size on disk is allocated storage from `du -k`, in GiB (2^30 bytes). 8/16 GB machines are **not measured** in this round (Max, 2026-10-29).
 
 ## Results
 

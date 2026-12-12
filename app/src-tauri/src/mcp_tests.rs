@@ -37,11 +37,7 @@ impl Fixture {
         let root = temp.path().join("index");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("recipe.json"), "{}").unwrap();
-        let bridge = temp.path().join(if cfg!(windows) {
-            "vectoraiz-mcp.exe"
-        } else {
-            "vectoraiz-mcp"
-        });
+        let bridge = temp.path().join("vectoraiz-mcp");
         std::fs::write(&bridge, b"bridge fixture").unwrap();
         let mut apps = Apps::default();
         apps.bridge_path = Some(bridge);
@@ -108,13 +104,6 @@ impl Fixture {
     async fn channel_response(&self, request: Request, response: Value) -> vz_mcp::channel::Stream {
         #[cfg(unix)]
         let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
-        #[cfg(windows)]
-        let (mut client, server) = {
-            let server = vz_mcp::channel::create_server(false).unwrap();
-            let client = vz_mcp::channel::connect().await.unwrap();
-            server.connect().await.unwrap();
-            (client, server)
-        };
         let (dir, root, ops, apps, opens) = (
             self.dir.clone(),
             self.root.clone(),

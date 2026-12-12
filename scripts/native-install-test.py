@@ -9,7 +9,6 @@ from pathlib import Path
 import platform
 import shutil
 import sqlite3
-import struct
 import subprocess
 import sys
 import tempfile
@@ -25,14 +24,9 @@ def run(*args, timeout=90):
     try:
         result = subprocess.run(list(map(str, args)), timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
-        step('TIMEOUT: collecting process diagnostics')
-        if platform.system() == 'Windows':
-            subprocess.run(['powershell.exe', '-NoProfile', '-Command',
-                            'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine | Format-List'],
-                           timeout=20, check=False)
+        step('TIMEOUT')
         raise
-    # Windows Installer may return success with reboot required/scheduled.
-    assert result.returncode in (0, 1641, 3010), f'Command failed: {result.returncode}'
+    assert result.returncode == 0, f'Command failed: {result.returncode}'
     step(f'Completed: exit {result.returncode}')
 
 
@@ -55,64 +49,28 @@ def print_scenario_failure(log_path):
     print('\n'.join(lines[-200:]), flush=True)
 
 
-def check_pe_subsystems(installed):
-    for name, expected in [('vectoraiz.exe', 2), ('vectoraiz-cli.exe', 3),
-                           ('vectoraiz-mcp.exe', 3), ('vz-parser-worker.exe', 3)]:
-        path = installed / name
-        assert path.is_file(), f'Installed executable missing: {path}'
-        with path.open('rb') as exe:
-            assert exe.read(2) == b'MZ', f'Invalid DOS header: {path}'
-            exe.seek(0x3C)
-            pe_offset, = struct.unpack('<I', exe.read(4))
-            exe.seek(pe_offset)
-            assert exe.read(4) == b'PE\0\0', f'Invalid PE signature: {path}'
-            # PE signature (4), COFF header (20), then the optional header.
-            exe.seek(pe_offset + 24 + 68)
-            subsystem, = struct.unpack('<H', exe.read(2))
-        assert subsystem == expected, f'{name}: PE subsystem {subsystem}, expected {expected}'
-        step(f'{name}: PE subsystem {subsystem} (expected {expected})')
-
-
 step('Starting fresh hosted-runner install stand-in')
 artifacts = Path('artifacts').resolve()
 data = Path.home() / 'vectorAIz'
 assert not data.exists(), 'Install test requires a fresh user data folder'
-windows = platform.system() == 'Windows'
 report = Path('installed-self-test.json').resolve()
 env = dict(os.environ, VZ_INSTALLED_SELF_TEST_REPORT=str(report))
-if windows:
-    installer, = artifacts.rglob('*.msi')
-    installed = Path(os.environ['ProgramFiles']) / 'vectorAIz'
-    # Use the native system binary, with an explicit log created before launching.
-    # Do not resolve msiexec through runner PATH or use shell elevation/UI prompts.
-    msiexec = Path(os.environ['SystemRoot']) / 'System32/msiexec.exe'
-    log = Path('msi-install.log').resolve()
-    log.touch()
-    # Use the MSI's per-machine default destination. Python quotes a spaced
-    # INSTALLDIR=... argument as a whole; msiexec requires quoting its value
-    # and can otherwise open its usage dialog even when /qn was supplied.
-    run(msiexec, '/i', installer, '/qn', '/norestart', '/l*v', log,
-        'ALLUSERS=1', timeout=240)
-    binary = installed / 'vectoraiz.exe'
-else:
-    installer, = artifacts.rglob('*.dmg')
-    mount = Path(tempfile.mkdtemp(prefix='vz-dmg-'))
-    run('hdiutil', 'attach', installer, '-nobrowse', '-mountpoint', mount)
-    installed = Path('/Applications/vectorAIz.app')
-    try:
-        run('ditto', mount / 'vectorAIz.app', installed)
-    finally:
-        run('hdiutil', 'detach', mount)
-        mount.rmdir()
-    run('codesign', '--verify', '--deep', '--strict', installed)
-    binary = installed / 'Contents/MacOS/vectoraiz'
+installer, = artifacts.rglob('*.dmg')
+mount = Path(tempfile.mkdtemp(prefix='vz-dmg-'))
+run('hdiutil', 'attach', installer, '-nobrowse', '-mountpoint', mount)
+installed = Path('/Applications/vectorAIz.app')
+try:
+    run('ditto', mount / 'vectorAIz.app', installed)
+finally:
+    run('hdiutil', 'detach', mount)
+    mount.rmdir()
+run('codesign', '--verify', '--deep', '--strict', installed)
+binary = installed / 'Contents/MacOS/vectoraiz'
 assert binary.is_file(), f'Installed executable missing: {binary}'
 step(f'Installed executable: {binary}')
 try:
-    if windows:
-        check_pe_subsystems(installed)
     # Sidecars never receive the desktop-only test switch feature.
-    cli = binary.with_name('vectoraiz-cli.exe' if windows else 'vectoraiz-cli')
+    cli = binary.with_name('vectoraiz-cli')
     step('Check installed CLI listing status with the test switch set')
     with tempfile.TemporaryDirectory(prefix='vz-cli-listing-') as cwd:
         status = subprocess.run([str(cli), 'listing-status'], cwd=cwd,
@@ -127,17 +85,10 @@ try:
         json.dumps(cli_status, indent=2), encoding='utf-8')
     # No checkout/assets in this working directory: exercise installed paths.
     with tempfile.TemporaryDirectory(prefix='vz-first-run-', ignore_cleanup_errors=True) as cwd:
-        # A per-machine app cannot write WebView2's default profile next to its
-        # executable in Program Files. Match Tauri's user-scoped production profile.
-        env['WEBVIEW2_USER_DATA_FOLDER'] = str(data / 'webview2')
         # Close every existing desktop before each launch: the single-instance
         # plugin would otherwise focus it without inheriting this environment.
         for enabled in [False, True]:
-            if windows:
-                subprocess.run(['taskkill.exe', '/F', '/IM', 'vectoraiz.exe'], check=False,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            else:
-                subprocess.run(['pkill', '-x', 'vectoraiz'], check=False)
+            subprocess.run(['pkill', '-x', 'vectoraiz'], check=False)
             launch_env = dict(env)
             launch_env.pop('VZ_LISTING_PREVIEW_TEST', None)
             if enabled:
@@ -188,7 +139,7 @@ try:
             step('Launch installed acquisition (900s) then pipeline (300s); process budget 1230s')
             child = subprocess.Popen([str(binary), '--pipeline-smoke-test', '--cpu'], cwd=cwd,
                                      env=pipeline_env, stdout=log, stderr=subprocess.STDOUT)
-            bridge = binary.with_name('vectoraiz-mcp.exe' if windows else 'vectoraiz-mcp')
+            bridge = binary.with_name('vectoraiz-mcp')
             a9 = subprocess.Popen([sys.executable, 'scripts/native-mcp-a9.py', '--bridge', str(bridge), '--control', str(control)])
             try:
                 assert a9.wait(timeout=1200) == 0, 'STOP: installed A9 failed; capture requirements must not be weakened (see a9 evidence)'
@@ -233,11 +184,9 @@ try:
     with tempfile.TemporaryDirectory(prefix='vz-migration-fixtures-', ignore_cleanup_errors=True) as fixture_dir:
         second_file = Path(fixture_dir) / second['file']
         fetcher.fetch(second['url'], second['sha256'], second_file, second['size'])
-        cli = binary.parent / ('vectoraiz-cli.exe' if windows else 'vectoraiz-cli')
+        cli = binary.parent / 'vectoraiz-cli'
         assert cli.is_file(), 'Installed same-commit CLI missing'
         for scenario in ['selected-with-records', 'single-no-selected', 'selected-without-records']:
-            # WebView2 helper processes can outlive the app briefly and hold files in
-            # the seed folder on Windows; the folder is scratch, so do not fail on cleanup.
             with tempfile.TemporaryDirectory(prefix='vz-legacy-' + scenario + '-', ignore_cleanup_errors=True) as seed_dir:
                 seed = Path(seed_dir)
                 seed_models = seed / 'models'
@@ -264,15 +213,13 @@ try:
                 if scenario == 'selected-without-records':
                     (seed_models / 'models.verified.json').unlink()
                 def logical_index():
-                    # sqlite3's context manager commits but does not close; an open
-                    # handle keeps state.sqlite locked on Windows (WinError 32).
+                    # SQLite's context manager commits without closing the connection.
                     with contextlib.closing(sqlite3.connect(legacy / 'state.sqlite')) as database:
                         documents = database.execute('SELECT doc_id,generation FROM documents ORDER BY doc_id').fetchall()
                     return (legacy.joinpath('recipe.json').read_bytes(), documents)
                 before_index = logical_index()
                 stamps = {pin['file']:(seed_models / pin['file']).stat() for pin in pins}
                 migration_env = dict(env, VZ_SMOKE_DATA_ROOT=str(seed),
-                                     WEBVIEW2_USER_DATA_FOLDER=str(seed / 'webview2'),
                                      VZ_SMOKE_MODELS=str(Path('spike/fixtures/models.tiers.json').resolve()),
                                      VZ_PIPELINE_FIXTURE=str(Path('spike/fixtures/documents').resolve()))
                 for launch in range(2):
@@ -321,7 +268,6 @@ try:
                 original = second_file if pin['sha256'] == second['sha256'] else models / pin['file']
                 shutil.copy2(original, source / pin['file'])
             import_env = dict(env, VZ_SMOKE_DATA_ROOT=str(import_root / 'library'),
-                              WEBVIEW2_USER_DATA_FOLDER=str(import_root / 'webview2'),
                               VZ_SMOKE_MODELS=str(Path('spike/fixtures/models.tiers.json').resolve()),
                               VZ_PIPELINE_FIXTURE=str(Path('spike/fixtures/documents').resolve()),
                               VZ_SMOKE_IMPORT_FOLDER=str(source), VZ_MIGRATION_SMOKE='import')
@@ -344,11 +290,7 @@ finally:
             evidence.write(f'\n\n=== {scenario_log.name} ===\n'.encode())
             evidence.write(scenario_log.read_bytes())
     step('Uninstall; preserve user data')
-    if windows:
-        run(msiexec, '/x', installer, '/qn', '/norestart',
-            '/l*v', str(Path('msi-uninstall.log').resolve()), timeout=120)
-    else:
-        shutil.rmtree(installed)
+    shutil.rmtree(installed)
 assert not binary.exists(), 'Uninstall left the executable installed'
 assert sentinel.read_bytes() == before, 'Uninstall removed or changed user data'
 for path, digest in model_hashes.items():

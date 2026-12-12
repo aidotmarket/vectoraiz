@@ -215,9 +215,7 @@ fn load_model(
 }
 impl Engines {
     pub fn pdfium_library(&self) -> PathBuf {
-        self.assets.join(if cfg!(windows) {
-            "pdfium/bin/pdfium.dll"
-        } else if cfg!(target_os = "macos") {
+        self.assets.join(if cfg!(target_os = "macos") {
             "pdfium/lib/libpdfium.dylib"
         } else {
             "pdfium/lib/libpdfium.so"

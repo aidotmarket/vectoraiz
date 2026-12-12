@@ -3,7 +3,7 @@
 **Status: COMPLETE, 25 Oct 2026 10:26–11:56 CET.** Steps 1, 3, 4, 5 and 6 passed. Step 2 did not behave as the prompt expected. Step 3 was first blocked for about 35 minutes by a stale Gatekeeper prompt in Max's own account, a test-machine problem rather than a vectorAIz fault; after that was cleared it passed.
 
 Machine: Max's MacBook (macOS 27.2, 26B5091g, Apple silicon), macOS account "Test account" (`testaccount`, uid 502, Standard). Tester: Claude via computer use from a cloud session linked to the Mac; Max handled password prompts, macOS system dialogs (which computer use cannot see or click) and two text entries. Times are Europe/Madrid (CET, UTC+01:00).
-Runbook followed: `vectoraiz-native-test-builds.md` on origin/main, section "By-hand installs on clean client machines" (macOS steps 6–7 and the Windows update/model notes in steps 9–10 as reference).
+Runbook followed: `vectoraiz-native-test-builds.md` on origin/main, section "By-hand installs on clean client machines" (macOS steps 6–7).
 Evidence: screenshots and a log excerpt in `/Users/Shared/vz-s1823-macos-evidence/` on the MacBook (27 files, written by Test account; run `chmod -R a+r /Users/Shared/vz-s1823-macos-evidence` as Test account if another account cannot read them). Diagnostic outputs `/Users/Shared/vz-diag.txt` and `/Users/Shared/vz-log.txt` and the helper `/Users/Shared/vz-log.sh` were left in place. Nothing was deleted.
 
 ## Results
@@ -60,7 +60,7 @@ Evidence: screenshots and a log excerpt in `/Users/Shared/vz-s1823-macos-evidenc
 3. **Admin prompt is "Allow administrator access for "vectorAIz"?" with Allow Access / Don't Allow**, and it repeats "Apple could not verify this app is free of malware". Test scripts that say "click Cancel" should say "Don't Allow".
 4. **Decline message shows a second, technical line** "Failed to move the new app into place" under "The update could not be installed." The forbidden "Your current version is unchanged." did not appear.
 5. **Each Install and restart downloads the 173 MB update again from zero**; a declined attempt keeps nothing.
-6. **"Checking models…" not observed on macOS**: the first capture, seconds after relaunch, already showed the final "Needed" state (correct, no models present). The Windows ~20 s false "Models needed" quirk could not be checked here because models really were missing.
+6. **"Checking models…" not observed on macOS**: the first capture, seconds after relaunch, already showed the final "Needed" state (correct, no models present).
 7. **First search after indexing took about 60–90 s** ("Running…" on the self-test button, all buttons disabled). Later searches not timed.
 8. **Ask before any index shows a raw error**: "index recipe missing; re-index required: No such file or directory (os error 2)".
 9. **Search results show "Document <id> · Page 1", not file names**; the top hit was identified by its sentence.

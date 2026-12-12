@@ -29,11 +29,8 @@ llama-cpp-2 and llama-cpp-sys-2 are both locked to 0.1.138, which bundles
 llama.cpp **244641955f6146f7e8474afff7772d427593a534** (binding source revision
 408345defbf8b385b0a6b4fec7208b1cefeb3661). They statically link the engine;
 no inference subprocess or HTTP endpoint is used. macOS builds include Metal;
-`--cpu` disables layer offload. Windows builds may enable Vulkan with
-`cargo build -p vz-cli --features vulkan` and an installed Vulkan SDK. Failure
-to load an offloaded model retries with zero offloaded layers. Windows CI compiles Vulkan with SDK 1.4.321.1 (installer SHA256
-baaa4f7ca11ed3d82aa1c102b21208915485bbaa473068c763daa425cca468bd)
-and runs CPU inference. Actual Windows GPU execution remains unverified.
+`--cpu` disables layer offload. Failure to load an offloaded model retries with
+zero offloaded layers.
 
 LanceDB 0.22.2 supplies vector search and BM25. Lance generations are immutable
 and include a per-document FTS index. SQLite FULL-synchronous WAL transactions
@@ -105,9 +102,9 @@ built or pulled. The desktop uses a private app-data index and the same
 pipeline commands over restricted local-main-window IPC. Debug smoke tests
 click indexing, search and chat controls in the real WebView.
 
-Phase 0 limitations: Windows network isolation, full format coverage,
+Phase 0 limitations include full format coverage,
 production filesystem confinement, model quality, corporate PAC/trust-store
-integration, Windows Vulkan GPU execution and OCR accuracy on a real scanned
+integration and OCR accuracy on a real scanned
 corpus are not established by a passing fixture test. Runtime assets currently
 come from the repository's provisioned `.assets` and `models.json`; distributing
 and signing these assets belongs to chunk D. The MCP binary stays a stub.

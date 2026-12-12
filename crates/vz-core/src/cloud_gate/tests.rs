@@ -282,7 +282,7 @@ impl Server {
     fn new(plan: Value) -> Self {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("plan.json"), plan.to_string()).unwrap();
-        let mut child = Command::new(if cfg!(windows) { "python" } else { "python3" })
+        let mut child = Command::new("python3")
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/models-test-server.py"))
             .arg(root.path())
             .stdout(Stdio::piped())

@@ -11,21 +11,6 @@ use std::{
 pub const MAX_FRAME: usize = 32 * 1024 * 1024;
 pub const MEMORY_BYTES: u64 = 1536 * 1024 * 1024;
 pub const OFFICE_MEMORY_BYTES: u64 = 1024 * 1024 * 1024;
-// Leave committed-memory headroom for the 10 ms supervisor poll on Windows.
-// The watchdog must refuse before the job object denies a parser allocation.
-#[cfg(windows)]
-const WINDOWS_WATCHDOG_MARGIN_BYTES: u64 = 64 * 1024 * 1024;
-// Pinned PDFium chromium/8111 core/fxcrt/fx_memory.cpp:
-// FX_OutOfMemoryTerminate raises 0xe0000008 on Windows.
-// https://pdfium.googlesource.com/pdfium/+/refs/heads/chromium/8111/core/fxcrt/fx_memory.cpp
-#[cfg(any(windows, test))]
-fn windows_memory_refusal(code: Option<i32>, projection: bool) -> bool {
-    code.is_some_and(|code| match code as u32 {
-        0xc0000017 | 0xc000009a => true,
-        0xe0000008 => projection,
-        _ => false,
-    })
-}
 
 #[derive(Serialize, Deserialize)]
 pub struct OfficeJob {
@@ -134,8 +119,6 @@ fn run_estate_scan_supervised(
             office_label: Some("estate scan"),
             projection: true,
             estate_scan: true,
-            #[cfg(windows)]
-            pdfium_memory_status: false,
         },
         move |writer| Ok(writer.write_all(&frame)?),
         Duration::from_secs(120),
@@ -178,8 +161,6 @@ pub fn run_estate(
             office_label: Some("inventory"),
             projection: true,
             estate_scan: false,
-            #[cfg(windows)]
-            pdfium_memory_status: true,
         },
         move |writer| {
             writer.write_all(&header)?;
@@ -277,11 +258,7 @@ thread_local! {
 pub fn executable() -> Result<PathBuf> {
     #[cfg(test)]
     WORKER_REQUESTS.with(|count| count.set(count.get() + 1));
-    let name = if cfg!(windows) {
-        "vz-parser-worker.exe"
-    } else {
-        "vz-parser-worker"
-    };
+    let name = "vz-parser-worker";
     let current = std::env::current_exe()?;
     let directory = current.parent().context("executable directory")?;
     // Integration tests live in target/{profile}/deps; production binaries
@@ -334,13 +311,7 @@ fn run_command(
 
 #[cfg(test)]
 pub(crate) fn crashed_readback(request: &Request, timeout: Duration) -> Result<Vec<Page>> {
-    #[cfg(windows)]
-    let mut cmd = Command::new("cmd.exe");
-    #[cfg(windows)]
-    cmd.args(["/D", "/C", "more >nul & exit /B 79"]);
-    #[cfg(not(windows))]
     let mut cmd = Command::new("/bin/sh");
-    #[cfg(not(windows))]
     cmd.args(["-c", "cat >/dev/null; exit 79"]);
     run_command(cmd, request, timeout, false)
 }
@@ -398,8 +369,6 @@ fn run_command_with_watchdog(
             office_label: request.office_label(),
             projection: request.projection.is_some() || request.readback.is_some(),
             estate_scan: false,
-            #[cfg(windows)]
-            pdfium_memory_status: request.projection.is_some(),
         },
         move |writer| Ok(writer.write_all(&frame)?),
         timeout,
@@ -415,8 +384,6 @@ struct Supervision<'a> {
     office_label: Option<&'a str>,
     projection: bool,
     estate_scan: bool,
-    #[cfg(windows)]
-    pdfium_memory_status: bool,
 }
 
 fn run_supervised<T: DeserializeOwned + Send + 'static>(
@@ -453,11 +420,7 @@ fn supervise<T: DeserializeOwned + Send + 'static>(
         office_label,
         projection,
         estate_scan,
-        #[cfg(windows)]
-        pdfium_memory_status,
     } = limits;
-    #[cfg(windows)]
-    let memory_limit = memory_limit.min(memory_bytes.saturating_sub(WINDOWS_WATCHDOG_MARGIN_BYTES));
     #[cfg(all(unix, test))]
     {
         use std::os::unix::process::CommandExt;
@@ -481,11 +444,6 @@ fn supervise<T: DeserializeOwned + Send + 'static>(
         }
     }
     cmd.env_clear();
-    // Windows needs SystemRoot to load OS DLLs. No credentials, home, proxy or PATH.
-    #[cfg(windows)]
-    if let Some(root) = std::env::var_os("SystemRoot") {
-        cmd.env("SystemRoot", root);
-    }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -504,8 +462,6 @@ fn supervise<T: DeserializeOwned + Send + 'static>(
         }
         let _ = diagnostic_tx.send(diagnostic);
     });
-    #[cfg(windows)]
-    let _job = windows_limit(&child, memory_bytes)?;
     let mut stdin = child.stdin.take().context("worker stdin")?;
     // A wrapper can exit before consuming the request. Inspect its status and
     // stdout before classifying a broken pipe as a document failure.
@@ -561,12 +517,6 @@ fn supervise<T: DeserializeOwned + Send + 'static>(
                             .windows(b"bytes failed".len())
                             .any(|w| w == b"bytes failed")
                     {
-                        return Err(crate::failures::content(format!("{memory_prefix}_MEMORY_LIMIT_EXCEEDED: {label}: hard cap {memory_bytes} bytes; last observed {last_usage} bytes; allocation denied")));
-                    }
-                }
-                #[cfg(windows)]
-                if let Some(label) = office_label {
-                    if windows_memory_refusal(status.code(), pdfium_memory_status) {
                         return Err(crate::failures::content(format!("{memory_prefix}_MEMORY_LIMIT_EXCEEDED: {label}: hard cap {memory_bytes} bytes; last observed {last_usage} bytes; allocation denied")));
                     }
                 }
@@ -694,16 +644,7 @@ pub fn command(worker: &Path) -> Command {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let cmd = Command::new(worker);
-        #[cfg(windows)]
-        let cmd = {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let mut cmd = cmd;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            cmd
-        };
-        cmd
+        Command::new(worker)
     }
 }
 /// Called before reading the request, before a parser can allocate memory.
@@ -730,40 +671,6 @@ fn apply_memory_limit_bytes(bytes: u64) -> Result<()> {
         }
     }
     Ok(())
-}
-#[cfg(windows)]
-fn windows_limit(child: &std::process::Child, bytes: u64) -> Result<impl Drop> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::{Foundation::CloseHandle, System::JobObjects::*};
-    struct Job(windows_sys::Win32::Foundation::HANDLE);
-    impl Drop for Job {
-        fn drop(&mut self) {
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
-    }
-    unsafe {
-        let job = Job(CreateJobObjectW(std::ptr::null(), std::ptr::null()));
-        if job.0.is_null() {
-            bail!("create worker job failed");
-        }
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        info.BasicLimitInformation.LimitFlags =
-            JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        info.ProcessMemoryLimit = bytes as usize;
-        if SetInformationJobObject(
-            job.0,
-            JobObjectExtendedLimitInformation,
-            &info as *const _ as _,
-            std::mem::size_of_val(&info) as u32,
-        ) == 0
-            || AssignProcessToJobObject(job.0, child.as_raw_handle() as _) == 0
-        {
-            bail!("assign worker memory job failed");
-        }
-        Ok(job)
-    }
 }
 
 /// Worker-backed parser implementing the swappable extraction boundary.
@@ -826,33 +733,7 @@ fn resident_bytes(pid: u32) -> u64 {
         .unwrap_or(0)
         * unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
 }
-#[cfg(windows)]
-fn resident_bytes(pid: u32) -> u64 {
-    use windows_sys::Win32::{
-        Foundation::CloseHandle,
-        System::{
-            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
-            Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ},
-        },
-    };
-    unsafe {
-        let process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid);
-        if process.is_null() {
-            return 0;
-        }
-        let mut counters: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
-        let size = std::mem::size_of_val(&counters) as u32;
-        counters.cb = size;
-        let ok = K32GetProcessMemoryInfo(process, &mut counters as *mut _ as _, size);
-        CloseHandle(process);
-        if ok != 0 {
-            counters.PrivateUsage as u64
-        } else {
-            0
-        }
-    }
-}
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn resident_bytes(_pid: u32) -> u64 {
     0
 }
@@ -1001,26 +882,5 @@ mod tests {
         }
         let error = failed_command("cat >/dev/null; exit 71", false);
         assert!(crate::failures::is_content(&error), "{error:#}");
-    }
-}
-
-#[cfg(test)]
-mod windows_memory_tests {
-    use super::windows_memory_refusal;
-
-    #[test]
-    fn projection_pdfium_oom_status_is_a_memory_refusal() {
-        for projection in [false, true] {
-            for code in [0xc0000017_u32, 0xc000009a] {
-                assert!(windows_memory_refusal(Some(code as i32), projection));
-            }
-            assert_eq!(
-                windows_memory_refusal(Some(0xe0000008_u32 as i32), projection),
-                projection
-            );
-            for code in [None, Some(0), Some(1), Some(0xc0000005_u32 as i32)] {
-                assert!(!windows_memory_refusal(code, projection));
-            }
-        }
     }
 }

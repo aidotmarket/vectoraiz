@@ -16,6 +16,6 @@ source.mkdir(parents=True, exist_ok=True)
 with tarfile.open(archive) as bundle:
     bundle.extractall(source, filter='data')
 folder = next(source.iterdir())
-binary = ROOT / ('.tools/minio.exe' if os.name == 'nt' else '.tools/minio')
+binary = ROOT / '.tools/minio'
 subprocess.run(['go', 'build', '-o', str(binary), '.'], cwd=folder, check=True)
 print(binary)

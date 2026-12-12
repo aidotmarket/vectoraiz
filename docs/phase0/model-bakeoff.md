@@ -96,7 +96,7 @@ Record OS, CPU, RAM, requested acceleration and measurement method with every
 result. GPU requests can fall back to CPU; inspect the run environment before
 interpreting speed. Koskadeux is M3 Ultra / 256 GB, above the target tiers:
 **8/16 GB speed figures are UNVERIFIED on Koskadeux** until measured on those
-machines. **Windows figures are UNTESTED in this round**, per Max 2026-10-29.
+machines.
 Memory footprint alone does not prove fit or speed on a smaller machine.
 
 ## Candidate provenance and licence terms
@@ -177,7 +177,7 @@ All runs indexed 298/298 documents into 13,235 chunks. Index time is end to end 
   | Qwen3.6-35B-A3B | 9/10 | 9/10 | q114 |
 
   Automatic-scorer disagreements: Ministral q012 passed both automatic checks but first says the source gives no year, then gives 2015 (false positive); Ministral q043 failed the automatic citation check though source [2] supports the answer (false negative). Qwen3-8B cited non-existent sources [6] and [32] in q069 and q084; Gemma 4 E4B refused q012 although source [1] gives the answer and cited the wrong source in q083 and q106. These match the method's known limits and do not change the picks.
-- **Speed and memory** are M3 Ultra figures with Metal requested; full offload was not confirmed (stderr empty, and the loader allows CPU fallback). Speed for 8 and 16 GB machines is UNVERIFIED (spec 4.3); Windows figures are UNTESTED in this round (Max 2026-10-29). Peak RSS counts the memory-mapped model file. On an 8 GB Mac or PC we expect Qwen3-4B (3.2 GB) to leave room for the OS, embedding model and app and Gemma 4 E4B (5.4 GB) to be tight; neither fit is verified on a small machine.
+- **Speed and memory** are M3 Ultra figures with Metal requested; full offload was not confirmed (stderr empty, and the loader allows CPU fallback). Speed for 8 and 16 GB machines is UNVERIFIED (spec 4.3). Peak RSS counts the memory-mapped model file. On an 8 GB Mac we expect Qwen3-4B (3.2 GB) to leave room for the OS, embedding model and app and Gemma 4 E4B (5.4 GB) to be tight; neither fit is verified on a small machine.
 
 ### Picks
 

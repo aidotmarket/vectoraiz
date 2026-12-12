@@ -448,11 +448,7 @@ pub(crate) async fn scan(
                 }
                 return Err(anyhow::Error::new(error).context("staged generation unavailable"));
             }
-            let library = assets.join(if cfg!(windows) {
-                "pdfium/bin/pdfium.dll"
-            } else {
-                "pdfium/lib/libpdfium.dylib"
-            });
+            let library = assets.join("pdfium/lib/libpdfium.dylib");
             let pages = worker::run(
                 &worker::executable()?,
                 &worker::Request {

@@ -39,28 +39,7 @@ impl Stamp {
             use std::os::unix::fs::MetadataExt;
             Some((metadata.dev(), metadata.ino()))
         };
-        #[cfg(windows)]
-        let identity = {
-            use std::os::windows::io::AsRawHandle;
-            #[link(name = "kernel32")]
-            unsafe extern "system" {
-                fn GetFileInformationByHandle(handle: *mut std::ffi::c_void, info: *mut u32)
-                    -> i32;
-            }
-            // BY_HANDLE_FILE_INFORMATION: attributes, three FILETIMEs, volume,
-            // size high/low, link count, file index high/low (13 DWORDs).
-            let mut info = [0u32; 13];
-            // SAFETY: live file handle and correctly sized/aligned output storage.
-            ensure!(
-                unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } != 0,
-                "Cannot read model file identity"
-            );
-            Some((
-                u64::from(info[7]),
-                (u64::from(info[11]) << 32) | u64::from(info[12]),
-            ))
-        };
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(unix))]
         let identity = None;
         Ok(Self {
             size: metadata.len(),
@@ -272,8 +251,7 @@ pub fn forget(path: &Path) -> Result<()> {
     write_records(path.parent().context("model directory")?, &entries)
 }
 
-// Open first, without following links, then inspect the opened handle. Windows
-// cloud placeholders are reparse points even when FileType::is_symlink is false.
+// Open first, without following links, then inspect the opened handle.
 pub fn regular(path: &Path, write: bool) -> Result<File> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(
@@ -292,11 +270,6 @@ pub fn regular(path: &Path, write: bool) -> Result<File> {
         const NOFOLLOW: i32 = 0x20000;
         options.custom_flags(NOFOLLOW);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
-    }
     let file = options
         .open(path)
         .with_context(|| format!("{}: not a regular file or cannot open", path.display()))?;
@@ -308,13 +281,6 @@ pub fn regular(path: &Path, write: bool) -> Result<File> {
     Ok(file)
 }
 fn is_regular(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return false;
-        } // FILE_ATTRIBUTE_REPARSE_POINT
-    }
     metadata.is_file() && !metadata.file_type().is_symlink()
 }
 

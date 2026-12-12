@@ -303,7 +303,7 @@ impl State {
                 Err(error) => Err(error.into()),
             };
         }
-        // SQLite's bundled Unix/Windows VFS supports readonly_shm: WAL reads
+        // SQLite's bundled Unix VFS supports readonly_shm: WAL reads
         // must not create or initialize shared memory. If unavailable, let the
         // caller retain the original diagnostic rather than recover this state.
         let mode = if root.join("state.sqlite-wal").try_exists()? {
@@ -689,15 +689,6 @@ pub(crate) fn recover_generations(
 
 pub(crate) fn remove_index_node(path: &Path) -> std::io::Result<()> {
     let metadata = path.symlink_metadata()?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileTypeExt;
-        if metadata.file_type().is_symlink_dir()
-            || (metadata.is_dir() && generation_seal::is_link(&metadata))
-        {
-            return std::fs::remove_dir(path);
-        }
-    }
     if metadata.is_dir() && !generation_seal::is_link(&metadata) {
         return std::fs::remove_dir_all(path);
     }

@@ -8,9 +8,7 @@ fn library() -> std::path::PathBuf {
         .unwrap_or_else(|| {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../.assets")
-                .join(if cfg!(windows) {
-                    "pdfium/bin/pdfium.dll"
-                } else if cfg!(target_os = "macos") {
+                .join(if cfg!(target_os = "macos") {
                     "pdfium/lib/libpdfium.dylib"
                 } else {
                     "pdfium/lib/libpdfium.so"

@@ -193,7 +193,7 @@ def parser(description):
     p = argparse.ArgumentParser(description=description)
     p.add_argument("--candidate", required=True)
     p.add_argument("--assets", type=Path, default=ROOT / ".assets")
-    p.add_argument("--cli", type=Path, default=ROOT / "target/debug" / ("vectoraiz-cli.exe" if os.name == "nt" else "vectoraiz-cli"))
+    p.add_argument("--cli", type=Path, default=ROOT / "target/debug" / "vectoraiz-cli")
     p.add_argument("--cpu", action="store_true")
     return p
 
@@ -255,7 +255,7 @@ def machine(cpu):
             ram = psutil.virtual_memory().total
         except ImportError:
             pass
-    return {"os": platform.platform(), "cpu": chip, "ram_bytes": ram, "acceleration": "CPU" if cpu else "Metal requested (CPU fallback possible)" if sys.platform == "darwin" else "GPU requested (CPU fallback possible)", "windows": "UNTESTED in this round", "8gb_16gb_speed": "UNVERIFIED on Koskadeux"}
+    return {"os": platform.platform(), "cpu": chip, "ram_bytes": ram, "acceleration": "CPU" if cpu else "Metal requested (CPU fallback possible)" if sys.platform == "darwin" else "GPU requested (CPU fallback possible)", "8gb_16gb_speed": "UNVERIFIED on Koskadeux"}
 
 
 def mean(values):

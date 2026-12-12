@@ -27,7 +27,7 @@ is `<source>/vz/<pack-id>/`. Existing destinations are refused.
 
 Each attempt creates a fresh `<staging>/<pack-id>.partial-<random>/` directory.
 Folder export flushes files to disk and checks every copied file's size and
-SHA-256. It compares Unix device IDs or Windows volume serials before copying.
+SHA-256. It compares filesystem device IDs before copying.
 SFTP checks remote sizes with stat and re-reads each uploaded file to hash it.
 Only after all checks pass does one directory rename expose the complete pack.
 There is no copy fallback. Folder rename failures stop export with the pack in
@@ -61,7 +61,6 @@ selects this app-specific JSON file, **not** OpenSSH's known_hosts format. The
 default is `gateway-known-hosts.json` under:
 
 - macOS: `~/Library/Application Support/com.vectoraiz.native/`
-- Windows: `%APPDATA%/com.vectoraiz.native/`
 - Other development hosts: `$XDG_DATA_HOME/com.vectoraiz.native/` or
   `~/.local/share/com.vectoraiz.native/`.
 
@@ -89,7 +88,7 @@ and encrypted key refusal. Install `paramiko==3.5.1` for local tests;
 `VZ_TEST_PYTHON` can select the interpreter. Local runs skip with an explicit message if the server cannot
 start; a local `ok` can therefore mean a skip without Paramiko (use `--nocapture`
 to see the reason). Native CI installs Paramiko and treats inability to start as
-failure on both macOS and Windows. Gateway inventory checks below remain operator work.
+failure on macOS. Gateway inventory checks below remain operator work.
 
 ## Test gateway runs
 
@@ -129,4 +128,4 @@ Folder export to network shares (SMB/NFS) that lack exclusive rename stops with
 "filesystem does not support an exclusive (no-replace) rename; nothing was copied
 into the source; the pack is in staging". There is no fallback.
 
-**Not covered:** Windows clients (untested this round), SFTP servers other than OpenSSH 9.2 (Debian 12), NFS/SMB shares as the folder target, and a scan landing at the exact moment of the rename.
+**Not covered:** SFTP servers other than OpenSSH 9.2 (Debian 12), NFS/SMB shares as the folder target, and a scan landing at the exact moment of the rename.

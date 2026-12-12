@@ -222,7 +222,6 @@ mod tests {
                 }
             } else {
                 // Never byte-read SQLite files, even with the writer closed.
-                // State also holds a Windows byte-range lock on writer.lock.
                 // Metadata failures must fail the test, not compare None == None.
                 let contents = if path.file_name().is_some_and(|name| {
                     name == "state.sqlite"
@@ -429,22 +428,10 @@ mod tests {
                 exclusive().is_err(),
                 "live State did not block exclusive access"
             );
-            // A failed exclusive attempt can itself obstruct a read-only open
-            // on Windows. Release the control probe before calling the gate.
+            // Release the control probe before calling the gate.
             observer.db.execute_batch("DETACH DATABASE probe").unwrap();
-            #[cfg(windows)]
-            assert_eq!(
-                std::fs::read(temp.0.join("writer.lock"))
-                    .unwrap_err()
-                    .raw_os_error(),
-                Some(33)
-            );
             check_preflight(&temp.0, Some(&state), expected.clone());
             drop(state);
-            #[cfg(windows)]
-            assert!(std::fs::read(temp.0.join("writer.lock"))
-                .unwrap()
-                .is_empty());
             observer
                 .db
                 .execute(
@@ -539,7 +526,7 @@ mod tests {
         assert_eq!(snapshot(&temp.0), before);
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     #[test]
     fn non_directory_root_matches_platform_filesystem_behavior() {
         let temp = Temp::new();
@@ -551,11 +538,6 @@ mod tests {
         {
             assert_eq!(exists.unwrap_err().raw_os_error(), Some(20)); // ENOTDIR
             assert_eq!(require_index(&root), Ok(()));
-        }
-        #[cfg(windows)]
-        {
-            assert!(!exists.unwrap()); // Windows maps this to NotFound.
-            assert_eq!(require_index(&root), Err("Index a folder first.".into()));
         }
         assert_eq!(snapshot(&temp.0), before);
     }

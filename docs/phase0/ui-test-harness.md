@@ -6,8 +6,7 @@ Decision (Minerva; to be confirmed at Gate 3): WebdriverIO with
 Tauri application and needs neither an external driver nor a paid CrabNebula key.
 
 [Tauri's WebDriver guidance](https://v2.tauri.app/develop/tests/webdriver/)
-recommends this service for macOS. Direct `tauri-driver` supports Windows/Linux;
-macOS has no WKWebView driver. The alternative accessibility-driver smoke test
+recommends this service for macOS, where WKWebView has no standalone driver. The alternative accessibility-driver smoke test
 needs Accessibility (TCC) permission for the runner, which hosted macOS runners
 do not grant without workarounds. See also the
 [service setup](https://github.com/webdriverio/desktop-mobile/blob/main/packages/tauri-service/docs/plugin-setup.md).
@@ -60,5 +59,4 @@ WDIO plugin; no shipping workflow or build command enables it.
 The embedded server is loopback-only (`127.0.0.1:4445`, or the port set by `TAURI_WEBDRIVER_PORT`) and unauthenticated, and `ui-test` builds must not run outside the harness.
 
 This proves first paint and real first-run IPC on macOS, not model downloads,
-inference, accessibility or a full interaction suite. Windows is not wired yet;
-the embedded provider supports extending the same harness there later.
+inference, accessibility or a full interaction suite.

@@ -262,38 +262,6 @@ where
         Ok::<_, io::Error>(())
     }
     .await;
-    #[cfg(windows)]
-    let result = async {
-        let mut server = vz_mcp::channel::create_server(true)?;
-        loop {
-            tokio::select! { biased;
-                _ = state.stop.cancelled() => break,
-                result = server.connect() => if connection_result(result).is_none() {
-                    tokio::select! {
-                        _ = state.stop.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_millis(100)) => {},
-                    }
-                    continue;
-                },
-            };
-            let next = loop {
-                if let Some(next) = connection_result(vz_mcp::channel::create_server(false)) {
-                    break next;
-                }
-                tokio::select! {
-                    _ = state.stop.cancelled() => return Ok(()),
-                    _ = tokio::time::sleep(Duration::from_millis(100)) => {},
-                }
-            };
-            let connected = std::mem::replace(&mut server, next);
-            let (dir, run) = (dir.clone(), run.clone());
-            tokio::spawn(async move {
-                serve(connected, dir, move |r, c| run(r, c)).await;
-            });
-        }
-        Ok::<_, io::Error>(())
-    }
-    .await;
     if result.is_err() {
         eprintln!("AI apps local channel unavailable");
         *state.error.lock().unwrap() = Some(

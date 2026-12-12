@@ -30,4 +30,4 @@ This implementation follows the requirement that quarantine is allowed only afte
 
 The first build attempts used a cached incompatible OpenSSL configuration; final builds use OpenSSL 3. The first full test attempt hit the existing 60-second OCR worker timeout; its isolated repeat and the next full core run passed. An initial guard-test assertion assumed invalid WAL bytes survive a corrupt-main error; SQLite consumes them there too, so the corrected test checks that the main database stays unchanged and no quarantine occurs. The first exploratory R10 run, before worker-based query planning, failed at 1.3134; it is not counted as a passing result. All failed logs are retained outside the checkout.
 
-Hosted native CI and Windows execution are not claimed. No merge or Council request was made.
+This local verification did not run hosted Native CI. No merge or Council request was made.

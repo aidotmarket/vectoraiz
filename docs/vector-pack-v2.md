@@ -63,7 +63,7 @@ refuses. There is no render/OCR fallback in this module.
 
 HTML uses an inert HTML5 tree with a 256-level traversal bound. A BOM wins over
 a declared meta charset; UTF-8 is the default, and encoding_rs handles common
-Windows/ISO encodings and UTF-16 BOMs. Unknown labels and invalid bytes refuse as
+Windows-1252 and ISO-8859 encodings and UTF-16 BOMs. Unknown labels and invalid bytes refuse as
 `PROJECTION_HTML_ENCODING_UNSUPPORTED`. Text nodes share a flow within a block,
 preserving paragraph boundaries in captured embedding input. No attributes are
 projected. Form state is a mandatory counted drop: input/textarea/select/output
@@ -92,8 +92,7 @@ Real corpus regressions include a Wikipedia page and two NASA NTRS PDFs;
 both NASA PDFs now pass the guard and text extraction. Object/xref streams and
 incremental revisions use locally generated canary fixtures. Source URLs, exact
 fixture hashes, licences and the HTML re-recording note accompany the fixtures.
-`projection-pdf-render-trap.py` builds forwarding PDFium libraries on macOS and
-Windows, verifies an exit-on-render positive control, then runs PDF regressions.
+`projection-pdf-render-trap.py` builds forwarding PDFium libraries on macOS, verifies an exit-on-render positive control, then runs PDF regressions.
 The worker PDF network trap exercises URI actions and remote file references.
 Image-codec independence tests invoke invalid image payloads with six filters,
 require surviving text and exact omitted-page counts, and classify OCR layers.
@@ -178,17 +177,8 @@ between checks. The former 67-second, 1,000-page guard probe now passes in about
 
 Projection deadlines return `PROJECTION_RESOURCE_LIMIT`; RSS watchdog refusals
 retain `PROJECTION_MEMORY_LIMIT_EXCEEDED`. A dedicated test executable bypasses
-the guard for synthetic resource probes and proves the hook ran. macOS and
-Windows CI exercise both named worker refusals, including the production
-memory limit, without aborts or crash dialogs. On Windows the watchdog runs
-64 MiB below the job-object commit cap so it can refuse before allocations are
-denied. The shipping parser contains no resource-probe hook.
-
-On Windows, two rare PDFium out-of-memory paths (an aligned-allocation failure
-and a failed C++ allocation inside PDFium) end as a generic "worker crashed"
-refusal instead of the named memory refusal. The document is still refused and
-nothing is exposed; only the seller-facing wording is generic. Reviewed
-statically, not measured.
+the guard for synthetic resource probes and proves the hook ran. macOS CI
+exercises both named worker refusals, including the production memory limit. The shipping parser contains no resource-probe hook.
 
 The corpus gate is the manifest with SHA-256
 `551b34a5eedb541be1a0b1507f66f452b1f50109e11acbc1c5ec31af4b516d04`,

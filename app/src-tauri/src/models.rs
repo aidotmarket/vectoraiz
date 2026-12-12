@@ -400,41 +400,9 @@ pub fn total_ram_bytes() -> Result<u64> {
     ensure!(result == 0 && len == 8, "Cannot read total physical RAM");
     Ok(bytes)
 }
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 pub fn total_ram_bytes() -> Result<u64> {
-    #[repr(C)]
-    struct MemoryStatus {
-        length: u32,
-        load: u32,
-        values: [u64; 7],
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
-        fn GetPhysicallyInstalledSystemMemory(kib: *mut u64) -> i32;
-    }
-    let mut installed_kib = 0u64;
-    // SAFETY: valid writable output; API returns installed RAM in KiB.
-    if unsafe { GetPhysicallyInstalledSystemMemory(&mut installed_kib) } != 0 && installed_kib > 0 {
-        return installed_kib
-            .checked_mul(1024)
-            .context("Installed RAM overflow");
-    }
-    let mut status = MemoryStatus {
-        length: std::mem::size_of::<MemoryStatus>() as u32,
-        load: 0,
-        values: [0; 7],
-    };
-    // SAFETY: MEMORYSTATUSEX layout and initialized length, valid writable pointer.
-    ensure!(
-        unsafe { GlobalMemoryStatusEx(&mut status) } != 0,
-        "Cannot read total physical RAM"
-    );
-    Ok(status.values[0])
-}
-#[cfg(not(any(target_os = "macos", windows)))]
-pub fn total_ram_bytes() -> Result<u64> {
-    bail!("Physical RAM detection is supported on macOS and Windows")
+    bail!("Physical RAM detection is supported on macOS")
 }
 
 /// Compare the complete recipe without loading or downloading a model. Reuse the
@@ -550,35 +518,7 @@ fn free_space(dir: &Path) -> Result<u64> {
     }
     Ok(data.sizes[1].saturating_mul(u64::from(data.counts[2])))
 }
-#[cfg(windows)]
-fn free_space(dir: &Path) -> Result<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetDiskFreeSpaceExW(
-            path: *const u16,
-            available: *mut u64,
-            total: *mut u64,
-            free: *mut u64,
-        ) -> i32;
-    }
-    let path: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
-    let mut available = 0;
-    // SAFETY: terminated UTF-16 path, valid output pointer; optional outputs null.
-    if unsafe {
-        GetDiskFreeSpaceExW(
-            path.as_ptr(),
-            &mut available,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    } == 0
-    {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(available)
-}
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(target_os = "macos"))]
 fn free_space(dir: &Path) -> Result<u64> {
     let output = std::process::Command::new("df")
         .arg("-Pk")

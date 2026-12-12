@@ -9,81 +9,9 @@ pub fn format_local(time: &str, locale: Option<&str>) -> String {
     platform(&local, locale).unwrap_or_else(|| local.format("%Y-%m-%d %H:%M").to_string())
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 fn platform(_: &DateTime<Local>, _: Option<&str>) -> Option<String> {
     None
-}
-
-#[cfg(windows)]
-fn platform(time: &DateTime<Local>, locale: Option<&str>) -> Option<String> {
-    use chrono::{Datelike, Timelike};
-    use windows_sys::Win32::{
-        Foundation::SYSTEMTIME,
-        Globalization::{GetDateFormatEx, GetTimeFormatEx, DATE_SHORTDATE, TIME_NOSECONDS},
-    };
-    let locale = locale.map(|s| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>());
-    let name = locale.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
-    let time = SYSTEMTIME {
-        wYear: time.year() as u16,
-        wMonth: time.month() as u16,
-        wDayOfWeek: time.weekday().num_days_from_sunday() as u16,
-        wDay: time.day() as u16,
-        wHour: time.hour() as u16,
-        wMinute: time.minute() as u16,
-        wSecond: time.second() as u16,
-        wMilliseconds: 0,
-    };
-    // Null locale selects the user default; omit LOCALE_NOUSEROVERRIDE so
-    // regional customisations (including the hour cycle) remain effective.
-    unsafe {
-        let date_len = GetDateFormatEx(
-            name,
-            DATE_SHORTDATE,
-            &time,
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null(),
-        );
-        let clock_len = GetTimeFormatEx(
-            name,
-            TIME_NOSECONDS,
-            &time,
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            0,
-        );
-        if date_len <= 0 || clock_len <= 0 {
-            return None;
-        }
-        let mut date = vec![0; date_len as usize];
-        let mut clock = vec![0; clock_len as usize];
-        if GetDateFormatEx(
-            name,
-            DATE_SHORTDATE,
-            &time,
-            std::ptr::null(),
-            date.as_mut_ptr(),
-            date_len,
-            std::ptr::null(),
-        ) == 0
-            || GetTimeFormatEx(
-                name,
-                TIME_NOSECONDS,
-                &time,
-                std::ptr::null(),
-                clock.as_mut_ptr(),
-                clock_len,
-            ) == 0
-        {
-            return None;
-        }
-        Some(format!(
-            "{} {}",
-            String::from_utf16_lossy(&date[..date.len() - 1]),
-            String::from_utf16_lossy(&clock[..clock.len() - 1])
-        ))
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -176,7 +104,7 @@ mod tests {
             .to_rfc3339();
         for locale in ["en-US", "en-GB"] {
             let text = format_local(&time, Some(locale));
-            #[cfg(any(windows, target_os = "macos"))]
+            #[cfg(target_os = "macos")]
             {
                 let numbers: Vec<_> = text
                     .split(|c: char| !c.is_ascii_digit())
@@ -198,7 +126,7 @@ mod tests {
                 assert!(!text.contains(":37"), "{text}");
                 assert_eq!(text.matches(':').count(), 1, "{text}");
             }
-            #[cfg(not(any(windows, target_os = "macos")))]
+            #[cfg(not(target_os = "macos"))]
             assert_eq!(text, "2026-11-04 15:04");
         }
         assert_eq!(format_local("invalid", None), "");

@@ -83,8 +83,6 @@ fn same_bridge_revocation_cancellation_and_handoff_both_eras() {
         .prefix("vz-mcp-")
         .tempdir_in("/tmp")
         .unwrap();
-    #[cfg(windows)]
-    let home = tempfile::tempdir().unwrap();
     #[cfg(unix)]
     let listener = runtime
         .block_on(vz_mcp::channel::bind_at(
@@ -93,8 +91,6 @@ fn same_bridge_revocation_cancellation_and_handoff_both_eras() {
                 .join("Library/Application Support/vectorAIz/mcp.sock"),
         ))
         .unwrap();
-    #[cfg(windows)]
-    let mut listener = runtime.block_on(async { vz_mcp::channel::create_server(true).unwrap() });
     for modern in [true, false] {
         // Real stdout backpressure, beyond Tokio's 2 MiB buffer. Read only a
         // prefix until the bridge has processed cancellation and another call.
@@ -117,12 +113,6 @@ fn same_bridge_revocation_cancellation_and_handoff_both_eras() {
             runtime.block_on(async {
                 #[cfg(unix)]
                 let mut stream = listener.accept().await.unwrap().0;
-                #[cfg(windows)]
-                let mut stream = {
-                    listener.connect().await.unwrap();
-                    let next = vz_mcp::channel::create_server(false).unwrap();
-                    std::mem::replace(&mut listener, next)
-                };
                 vz_mcp::channel::read_frame(&mut stream, vz_mcp::REQUEST_CAP)
                     .await
                     .unwrap();
@@ -142,12 +132,6 @@ fn same_bridge_revocation_cancellation_and_handoff_both_eras() {
             runtime.block_on(async {
                 #[cfg(unix)]
                 let mut stream = listener.accept().await.unwrap().0;
-                #[cfg(windows)]
-                let mut stream = {
-                    listener.connect().await.unwrap();
-                    let next = vz_mcp::channel::create_server(false).unwrap();
-                    std::mem::replace(&mut listener, next)
-                };
                 let request = vz_mcp::channel::read_frame(&mut stream, vz_mcp::REQUEST_CAP)
                     .await
                     .unwrap();
@@ -199,12 +183,6 @@ fn same_bridge_revocation_cancellation_and_handoff_both_eras() {
         runtime.block_on(async {
             #[cfg(unix)]
             let mut stream = listener.accept().await.unwrap().0;
-            #[cfg(windows)]
-            let mut stream = {
-                listener.connect().await.unwrap();
-                let next = vz_mcp::channel::create_server(false).unwrap();
-                std::mem::replace(&mut listener, next)
-            };
             let bytes = vz_mcp::channel::read_frame(&mut stream, vz_mcp::REQUEST_CAP).await.unwrap();
             let request: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(request["args"], json!({}));
@@ -231,12 +209,6 @@ fn same_bridge_revocation_cancellation_and_handoff_both_eras() {
             runtime.block_on(async {
                 #[cfg(unix)]
                 let mut stream=tokio::time::timeout(Duration::from_secs(5),listener.accept()).await.unwrap().unwrap().0;
-                #[cfg(windows)]
-                let mut stream={
-                    tokio::time::timeout(Duration::from_secs(5),listener.connect()).await.unwrap().unwrap();
-                    let next=vz_mcp::channel::create_server(false).unwrap();
-                    std::mem::replace(&mut listener,next)
-                };
                 let request=vz_mcp::channel::read_frame(&mut stream,vz_mcp::REQUEST_CAP).await.unwrap();
                 assert_eq!(serde_json::from_slice::<Value>(&request).unwrap()["client"],"a".repeat(32));
                 if phase=="lock_wait" || phase=="after_tool" {

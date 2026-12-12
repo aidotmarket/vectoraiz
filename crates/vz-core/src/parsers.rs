@@ -304,7 +304,7 @@ fn pdf(request: &Request) -> Result<Vec<Page>> {
                 .map_err(|e| crate::failures::infrastructure(anyhow::Error::msg(e)))?;
             pages.push(page(i as u32 + 1, text));
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(all(unix, not(target_os = "macos")))]
         pages.push(Page {
             page: i as u32 + 1,
             text: String::new(),
@@ -337,7 +337,7 @@ impl crate::Ocr for AppleVision {
             };
             run().map_err(|e| format!("{e:#}"))
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             let _ = image;
             Err("needs OCR".into())

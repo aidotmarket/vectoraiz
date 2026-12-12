@@ -245,19 +245,15 @@ fn office_memory_cap_has_named_refusal() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
-fn pages_without_text_use_platform_ocr_policy() {
+fn blank_pdf_page_uses_apple_vision() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let library = root.join(".assets").join(if cfg!(windows) {
-        "pdfium/bin/pdfium.dll"
-    } else {
-        "pdfium/lib/libpdfium.dylib"
-    });
+    let library = root.join(".assets").join("pdfium/lib/libpdfium.dylib");
     assert!(library.exists(), "fetch pinned PDFium before cargo test");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("blank.pdf");
-    // A valid page with no text objects exercises render-to-Vision on macOS,
-    // and the explicit needs-OCR marker on Windows. No image is committed.
+    // A valid page with no text objects exercises render-to-Vision.
     let objects = [
         "<</Type/Catalog/Pages 2 0 R>>",
         "<</Type/Pages/Kids[3 0 R]/Count 1>>",
@@ -294,7 +290,7 @@ fn pages_without_text_use_platform_ocr_policy() {
     .unwrap();
     assert_eq!(pages.len(), 1);
     assert_eq!(pages[0].page, 1);
-    assert_eq!(pages[0].needs_ocr, cfg!(windows));
+    assert!(!pages[0].needs_ocr);
 }
 
 #[test]
@@ -504,13 +500,7 @@ fn projection_pdf_resource_network_trap() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let library = std::env::var_os("VZ_TEST_PDFIUM")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            root.join(".assets").join(if cfg!(windows) {
-                "pdfium/bin/pdfium.dll"
-            } else {
-                "pdfium/lib/libpdfium.dylib"
-            })
-        });
+        .unwrap_or_else(|| root.join(".assets").join("pdfium/lib/libpdfium.dylib"));
     run(
         Path::new(env!("CARGO_BIN_EXE_vz-parser-worker")),
         &Request {
@@ -538,7 +528,7 @@ fn projection_pdf_resource_network_trap() {
     );
 }
 
-// Runs on macOS and Windows CI. The fixture hook exists only in the test probe;
+// Runs on macOS CI. The fixture hook exists only in the test probe;
 // the shipping parser never accepts resource-probe bytes as PDF input.
 #[test]
 fn projection_resource_exhaustion_is_a_named_seller_refusal() {

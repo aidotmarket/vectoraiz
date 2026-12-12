@@ -114,11 +114,6 @@ pub fn verify_peer(stream: &Stream) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
-mod windows;
-#[cfg(windows)]
-pub use windows::*;
-
 #[cfg(test)]
 mod tests {
     use super::*;

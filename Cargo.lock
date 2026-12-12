@@ -11058,7 +11058,6 @@ dependencies = [
  "vz-core",
  "vz-mcp",
  "vz-pack",
- "windows-sys 0.61.2",
  "zip 2.6.1",
 ]
 
@@ -11157,8 +11156,6 @@ dependencies = [
  "unicode-normalization",
  "uuid",
  "walkdir",
- "windows-native-keyring-store",
- "windows-sys 0.61.2",
  "zeroize",
  "zip 4.6.1",
 ]
@@ -11173,7 +11170,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -11207,7 +11203,6 @@ dependencies = [
  "uuid",
  "vz-core",
  "walkdir",
- "windows-sys 0.61.2",
  "zip 4.6.1",
 ]
 
@@ -11610,18 +11605,6 @@ name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
-
-[[package]]
-name = "windows-native-keyring-store"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "063426e76fdec7438d56bb777f67e318a84a25c707b07e575cb8b78e10c028f8"
-dependencies = [
- "byteorder",
- "keyring-core",
- "windows-sys 0.61.2",
- "zeroize",
-]
 
 [[package]]
 name = "windows-numerics"

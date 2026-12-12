@@ -141,32 +141,27 @@ def main():
         command('gh', 'run', 'download', args.run_id, '--repo', SOURCE,
                 '--pattern', 'native-installers-*', '--dir', temporary)
         manifests = list(Path(temporary).rglob('build-*.json'))
-        assert len(manifests) == 2, 'Expected both runner artifact manifests'
-        targets = set()
-        for path in manifests:
-            build = json.loads(path.read_text())
-            assert build['version'] == args.version and build['source_sha'] == args.commit, 'Artifact provenance/version mismatch'
-            assert build['updater_signed'] is False
-            assert build['updater_public_key'] == public, 'Artifact embedded public key differs from app configuration'
-            targets.add(build['target'])
-            for name, digest in build['files'].items():
-                assert Path(name).name == name, 'Unsafe artifact filename'
-                file = path.parent / name
-                assert sha256(file) == digest, f'Artifact hash mismatch: {name}'
-                assert not (output / name).exists(), f'Duplicate asset: {name}'
-                shutil.copy2(file, output / name)
-        assert targets == {'aarch64-apple-darwin', 'x86_64-pc-windows-msvc'}
+        assert len(manifests) == 1, 'Expected one Apple Silicon artifact manifest'
+        path, = manifests
+        build = json.loads(path.read_text())
+        assert build['target'] == 'aarch64-apple-darwin', 'Expected the Apple Silicon build'
+        assert build['version'] == args.version and build['source_sha'] == args.commit, 'Artifact provenance/version mismatch'
+        assert build['updater_signed'] is False
+        assert build['updater_public_key'] == public, 'Artifact embedded public key differs from app configuration'
+        for name, digest in build['files'].items():
+            assert Path(name).name == name, 'Unsafe artifact filename'
+            file = path.parent / name
+            assert sha256(file) == digest, f'Artifact hash mismatch: {name}'
+            assert not (output / name).exists(), f'Duplicate asset: {name}'
+            shutil.copy2(file, output / name)
     mac, = output.glob('*.app.tar.gz')
-    windows, = output.glob('*.msi')
     dmg, = output.glob('*.dmg')
-    platforms = {}
     tag = f'native-v{args.version}'
     with tempfile.TemporaryDirectory(prefix='vz-signing-') as signing:
         environment, verification_public = signing_environment(args.dry_run, public, Path(signing))
-        for target, file in [('darwin-aarch64', mac), ('windows-x86_64', windows)]:
-            signature = sign_and_verify(file, environment, verification_public, args.version)
-            platforms[target] = {'signature': signature,
-                                 'url': f'https://github.com/{DEST}/releases/download/{tag}/{file.name}'}
+        signature = sign_and_verify(mac, environment, verification_public, args.version)
+    platforms = {'darwin-aarch64': {'signature': signature,
+                                    'url': f'https://github.com/{DEST}/releases/download/{tag}/{mac.name}'}}
     del environment
     manifest = {'version': args.version, 'notes': f'Source: {SOURCE}@{args.commit}',
                 'pub_date': datetime.now(timezone.utc).isoformat(), 'platforms': platforms}

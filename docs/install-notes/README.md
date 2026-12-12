@@ -1,1 +1,3 @@
-Stage 1 macOS and Windows install notes will be added in chunk D.
+# Native desktop installation
+
+See the [Apple Silicon macOS install notes](macos.md).
