@@ -31,20 +31,13 @@
       "requireSignedVersion": true,
       "endpoints": [
         "https://github.com/aidotmarket/vectoraiz-test-builds/releases/latest/download/latest.json"
-      ],
-      "windows": {
-        "installMode": "passive",
-        "installerArgs": [
-          "/norestart"
-        ]
-      }
+      ]
     }
   },
   "bundle": {
     "active": false,
     "icon": [
-      "gen/icon.png",
-      "gen/icon.ico"
+      "gen/icon.png"
     ],
     "publisher": "AIMARKET LLC",
     "copyright": "\u00a9 AIMARKET LLC",

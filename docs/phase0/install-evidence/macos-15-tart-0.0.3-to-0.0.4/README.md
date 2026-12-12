@@ -34,7 +34,7 @@ Timeline as written during the run: `timeline.txt`.
 ## Findings (not fixed in this record)
 
 1. **Index folder stalls on "Scanning…"** (third sighting in a VM, after the 0.0.1 and 0.0.2 runs). This time the process was sampled during the stall (`sample-index-stall.txt`): no thread was inside `pipeline_index` or `vz_core`, only idle tokio and WebKit threads, so the indexing command does not appear to be running at all. The typed path still cannot be read back, because the field text has the same colour as the field background (finding 3 of the 0.0.2→0.0.3 record). Still unconfirmed on real hardware.
-2. **No administrator prompt during the in-app update.** The VM user `admin` is an administrator and owns `/Applications/vectorAIz.app`, so macOS replaced the app without asking. The spec's cancel case (cancel the prompt, app stays on 0.0.3 and offers a retry) could not be exercised here; it needs a standard-user account, or Windows UAC on Max's PC.
+2. **No administrator prompt during the in-app update.** The VM user `admin` is an administrator and owns `/Applications/vectorAIz.app`, so macOS replaced the app without asking. The spec's cancel case (cancel the prompt, app stays on 0.0.3 and offers a retry) could not be exercised here; it needs a standard-user account.
 3. **Install and restart was accepted while "Scanning…" was shown.** Operator observation, with screenshot 16: the update downloaded and installed although an index run appeared to be in progress. Because of finding 1 it is not shown whether a pipeline task was actually running.
 4. As in the earlier runs, the administrator-password sheet needed an **OK** click.
 

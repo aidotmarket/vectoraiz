@@ -30,7 +30,7 @@ impl Server {
     fn new(plan: Value) -> Self {
         let root = Temp::new();
         fs::write(root.0.join("plan.json"), plan.to_string()).unwrap();
-        let python = if cfg!(windows) { "python" } else { "python3" };
+        let python = "python3";
         let mut child = Command::new(python)
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/models-test-server.py"))
             .arg(&root.0)
@@ -369,42 +369,6 @@ fn failed_promotion_removes_only_owned_stage() {
     assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
 }
 
-#[cfg(windows)]
-#[test]
-fn windows_sharing_failure_preserves_valid_installed_model_for_both_sources() {
-    use std::os::windows::fs::OpenOptionsExt;
-    let server = Server::new(json!([{}]));
-    let dir = Temp::new();
-    let source = Temp::new();
-    let pin = server.pin();
-    fs::write(dir.0.join(&pin.file), [b'x'; 100]).unwrap();
-    fs::write(source.0.join(&pin.file), [b'x'; 100]).unwrap();
-    // Permit reads but deny delete/rename, as another application can on Windows.
-    let _held = OpenOptions::new()
-        .read(true)
-        .share_mode(1)
-        .open(dir.0.join(&pin.file))
-        .unwrap();
-    let client = server.client();
-    let ops = Operations::default();
-    for source in [
-        Source::Download(&client),
-        Source::Import(regular(&source.0.join(&pin.file), false).unwrap()),
-    ] {
-        let error = runtime()
-            .block_on(stage_verify_promote(
-                &dir.0,
-                &pin,
-                source,
-                ops.start(),
-                &mut |_| {},
-            ))
-            .unwrap_err();
-        assert!(error.to_string().contains("could not promote"));
-        assert_eq!(fs::read(dir.0.join(&pin.file)).unwrap(), [b'x'; 100]);
-        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
-    }
-}
 #[test]
 fn import_links_and_non_regular_files_are_refused() {
     let dir = Temp::new();
@@ -413,18 +377,6 @@ fn import_links_and_non_regular_files_are_refused() {
     let link = dir.0.join("link");
     #[cfg(unix)]
     std::os::unix::fs::symlink(&target, &link).unwrap();
-    #[cfg(windows)]
-    {
-        // Directory junctions require no symlink privilege and carry the same
-        // FILE_ATTRIBUTE_REPARSE_POINT that cloud placeholders carry.
-        let status = Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&link)
-            .arg(&dir.0)
-            .status()
-            .unwrap();
-        assert!(status.success());
-    }
     assert!(format!("{:#}", regular(&link, false).unwrap_err()).contains("not a regular file"));
     assert!(regular(&dir.0, false)
         .unwrap_err()
@@ -432,77 +384,6 @@ fn import_links_and_non_regular_files_are_refused() {
         .contains("not a regular file"));
 }
 
-#[cfg(windows)]
-#[test]
-fn non_symlink_file_reparse_point_reports_not_a_regular_file() {
-    use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn DeviceIoControl(
-            handle: *mut std::ffi::c_void,
-            code: u32,
-            input: *const std::ffi::c_void,
-            input_size: u32,
-            output: *mut std::ffi::c_void,
-            output_size: u32,
-            returned: *mut u32,
-            overlapped: *mut std::ffi::c_void,
-        ) -> i32;
-    }
-    let dir = Temp::new();
-    let path = dir.0.join("placeholder.gguf");
-    let file = OpenOptions::new()
-        .create_new(true)
-        .read(true)
-        .write(true)
-        .open(&path)
-        .unwrap();
-    // A user-defined GUID reparse tag produces a real file reparse point without
-    // requiring a cloud provider or symlink privilege. Like OneDrive's tag, it
-    // is not a symlink: only the FILE_ATTRIBUTE_REPARSE_POINT check catches it.
-    #[repr(C)]
-    struct Reparse {
-        tag: u32,
-        length: u16,
-        reserved: u16,
-        guid: [u8; 16],
-    }
-    let reparse = Reparse {
-        tag: 0x42,
-        length: 0,
-        reserved: 0,
-        guid: [0x42; 16],
-    };
-    let mut returned = 0;
-    // SAFETY: valid file handle, correctly sized input, optional outputs null.
-    let result = unsafe {
-        DeviceIoControl(
-            file.as_raw_handle(),
-            0x000900a4,
-            (&reparse as *const Reparse).cast(),
-            std::mem::size_of::<Reparse>() as u32,
-            std::ptr::null_mut(),
-            0,
-            &mut returned,
-            std::ptr::null_mut(),
-        )
-    };
-    assert_ne!(
-        result,
-        0,
-        "FSCTL_SET_REPARSE_POINT: {}",
-        std::io::Error::last_os_error()
-    );
-    drop(file);
-    let metadata = fs::symlink_metadata(&path).unwrap();
-    assert!(metadata.is_file());
-    assert!(!metadata.file_type().is_symlink());
-    assert_ne!(metadata.file_attributes() & 0x400, 0);
-    assert!(regular(&path, false)
-        .unwrap_err()
-        .to_string()
-        .contains("not a regular file"));
-}
 #[test]
 fn status_checks_size_and_hash_and_space_counts_only_remaining_bytes() {
     let dir = Temp::new();
@@ -519,7 +400,7 @@ fn status_checks_size_and_hash_and_space_counts_only_remaining_bytes() {
     fs::write(dir.0.join(&pin.file), [b'x'; 100]).unwrap();
     assert_eq!(status(&dir.0, &[pin.clone()])["ready"], true);
     // Same-size rewrite: the verification record keys on size + mtime + file identity, so an
-    // in-place rewrite inside one filesystem timestamp tick (seen on Windows CI) would be trusted
+    // in-place rewrite inside one filesystem timestamp tick would be trusted
     // by design. Move the mtime forward explicitly so the test does not depend on clock granularity.
     let path = dir.0.join(&pin.file);
     let before = fs::metadata(&path).unwrap().modified().unwrap();
@@ -598,8 +479,7 @@ fn empty_index_request_preserves_seeded_rows_generation_files_and_search() {
         ("", "Choose a folder to index"),
         ("   ", "Choose a folder to index"),
     ] {
-        // Snapshot only while SQLite is closed: Windows locks portions of an
-        // open database, and reopening/searching may update its bookkeeping.
+        // Snapshot only while SQLite is closed. Reopening or searching may update its bookkeeping.
         let before = index_snapshot(&dir.0).unwrap();
         assert_eq!(validate_index_request(folder).unwrap_err(), message);
         assert_eq!(index_snapshot(&dir.0).unwrap(), before);

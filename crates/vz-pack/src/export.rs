@@ -71,13 +71,6 @@ fn hash_file(path: &Path) -> Result<(u64, String)> {
 }
 
 fn regular(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return false;
-        }
-    }
     !metadata.file_type().is_symlink()
 }
 
@@ -160,29 +153,6 @@ fn report(id: &str, mode: &str, files: &[PackFile], destination: String, start: 
 fn same_filesystem(a: &Path, b: &Path) -> Result<bool> {
     use std::os::unix::fs::MetadataExt;
     Ok(fs::metadata(a)?.dev() == fs::metadata(b)?.dev())
-}
-
-#[cfg(windows)]
-fn same_filesystem(a: &Path, b: &Path) -> Result<bool> {
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
-    };
-    fn volume(path: &Path) -> Result<u32> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path)?;
-        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-        // The directory handle is live and the output buffer has the required size.
-        ensure!(
-            unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } != 0,
-            "cannot read volume serial: {}",
-            std::io::Error::last_os_error()
-        );
-        Ok(unsafe { info.assume_init() }.dwVolumeSerialNumber)
-    }
-    Ok(volume(a)? == volume(b)?)
 }
 
 /// Export to existing source/staging directories. Interrupted partials are left alone.
@@ -496,7 +466,6 @@ pub(crate) fn publish_folder(stage: &Path, destination: &Path) -> std::io::Resul
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) fn publish_folder(stage: &Path, destination: &Path) -> std::io::Result<()> {
-    // Windows refuses replacing an existing directory with MoveFileExW.
     fs::rename(stage, destination)
 }
 
@@ -536,18 +505,14 @@ pub struct SftpOptions {
 
 fn home() -> Result<PathBuf> {
     Ok(PathBuf::from(
-        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-            .context("home directory unavailable")?,
+        std::env::var_os("HOME").context("home directory unavailable")?,
     ))
 }
 
 pub fn default_known_hosts() -> Result<PathBuf> {
     #[cfg(target_os = "macos")]
     let base = home()?.join("Library/Application Support/com.vectoraiz.native");
-    #[cfg(windows)]
-    let base = PathBuf::from(std::env::var_os("APPDATA").context("APPDATA unavailable")?)
-        .join("com.vectoraiz.native");
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(target_os = "macos"))]
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .unwrap_or(home()?.join(".local/share"))

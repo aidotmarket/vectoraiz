@@ -299,87 +299,6 @@ fn self_test<R: tauri::Runtime>(
     result
 }
 
-// The pinned single-instance plugin sends WM_COPYDATA and exits during setup.
-// Hand foreground rights to its existing receiver BEFORE that signal. A launch
-// from Explorer can grant rights that the background first instance lacks.
-#[cfg(windows)]
-fn allow_single_instance_foreground(identifier: &str) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId,
-    };
-    let wide = |value: String| value.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
-    // These names are the Windows receiver names in pinned plugin 2.4.0
-    // (without its optional semver feature).
-    let class = wide(format!("{identifier}-sic"));
-    let title = wide(format!("{identifier}-siw"));
-    // SAFETY: both strings are NUL-terminated and live through FindWindowW;
-    // GetWindowThreadProcessId writes into a valid local u32.
-    unsafe {
-        let receiver = FindWindowW(class.as_ptr(), title.as_ptr());
-        if !receiver.is_null() {
-            let mut pid = 0;
-            GetWindowThreadProcessId(receiver, &mut pid);
-            if pid != 0 {
-                let granted = AllowSetForegroundWindow(pid) != 0;
-                let error = if granted {
-                    None
-                } else {
-                    Some(std::io::Error::last_os_error().to_string())
-                };
-                #[cfg(feature = "smoke-test")]
-                if std::env::args().any(|a| a == "--single-instance-test") {
-                    if let Some(path) = std::env::var_os("VZ_SINGLE_INSTANCE_HANDOFF") {
-                        std::fs::write(path, serde_json::json!({"pid": std::process::id(), "target_pid": pid, "granted": granted, "error": error}).to_string()).expect("write foreground handoff report");
-                    }
-                }
-                if let Some(error) = error {
-                    eprintln!("Single-instance foreground permission refused: {error}");
-                }
-            }
-        }
-    }
-}
-
-// Tao's parent-window focus cache is cleared when WebView2 takes keyboard
-// focus. Check the actual foreground queue, including its focused child, rather
-// than treating that normal child focus as a failed single-instance activation.
-#[cfg(windows)]
-fn single_instance_windows_focus<R: tauri::Runtime>(
-    window: &tauri::WebviewWindow<R>,
-) -> serde_json::Value {
-    use windows_sys::Win32::{
-        Foundation::HWND,
-        UI::WindowsAndMessaging::{GetForegroundWindow, GetGUIThreadInfo, IsChild, GUITHREADINFO},
-    };
-    let hwnd: HWND = match window.hwnd() {
-        Ok(hwnd) => hwnd.0,
-        Err(error) => return serde_json::json!({"focused": false, "error": error.to_string()}),
-    };
-    // SAFETY: GUITHREADINFO is zero-initialized with the required cbSize and a
-    // valid writable pointer. HWNDs are only passed back to Win32 for queries.
-    unsafe {
-        let foreground = GetForegroundWindow();
-        let mut gui: GUITHREADINFO = std::mem::zeroed();
-        gui.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
-        let queried = GetGUIThreadInfo(0, &mut gui) != 0; // current foreground queue
-        let focus_in_window = queried
-            && !gui.hwndFocus.is_null()
-            && (gui.hwndFocus == hwnd || IsChild(hwnd, gui.hwndFocus) != 0);
-        let foreground_after = GetForegroundWindow();
-        serde_json::json!({
-            "focused": foreground == hwnd && foreground_after == hwnd && focus_in_window,
-            "window_hwnd": hwnd as usize,
-            "foreground_hwnd": foreground as usize,
-            "foreground_after_hwnd": foreground_after as usize,
-            "gui_query_ok": queried,
-            "active_hwnd": gui.hwndActive as usize,
-            "keyboard_focus_hwnd": gui.hwndFocus as usize,
-            "keyboard_focus_in_window": focus_in_window,
-            "framework_focused": window.is_focused().unwrap_or(false),
-        })
-    }
-}
-
 fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     #[cfg(all(feature = "ui-test", debug_assertions))]
     let builder = builder.plugin(tauri_plugin_wdio_webdriver::init()).plugin(
@@ -400,13 +319,8 @@ fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R>
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
                     loop {
                         let minimized = window.is_minimized().unwrap_or(true);
-                        #[cfg(windows)]
-                        let native_focus = single_instance_windows_focus(&window);
-                        #[cfg(windows)]
-                        let focused = native_focus["focused"].as_bool().unwrap_or(false);
-                        #[cfg(not(windows))]
                         let focused = window.is_focused().unwrap_or(false);
-                        #[cfg(all(feature = "smoke-test", not(windows)))]
+                        #[cfg(feature = "smoke-test")]
                         let native_focus = serde_json::Value::Null;
                         let visible = window.is_visible().unwrap_or(false);
                         if (!minimized && visible && focused && focus_request_accepted)
@@ -559,8 +473,6 @@ pub(crate) fn run() {
                 Some(tauri::utils::config::BackgroundThrottlingPolicy::Disabled);
         }
     }
-    #[cfg(windows)]
-    allow_single_instance_foreground(&context.config().identifier);
     configure(tauri::Builder::default().setup(|app| {
         vz_pack::listing_policy::system().refresh();
         if let Ok(data) = data_root(app.handle()) {
@@ -636,11 +548,7 @@ fn installed_assets<R: tauri::Runtime>(
     use tauri::Manager;
     let assets = model_dir(app)?;
     let resources = app.path().resource_dir().map_err(|e| e.to_string())?;
-    let relative = if cfg!(windows) {
-        "pdfium/bin/pdfium.dll"
-    } else {
-        "pdfium/lib/libpdfium.dylib"
-    };
+    let relative = "pdfium/lib/libpdfium.dylib";
     let library = assets.join(relative);
     crate::bundled_library::refresh(&resources.join("assets").join(relative), &library)
         .map_err(|e| e.to_string())?;
@@ -664,11 +572,7 @@ fn pipeline_paths<R: tauri::Runtime>(
     }
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let assets = model_dir(app)?;
-    let relative = if cfg!(windows) {
-        "pdfium/bin/pdfium.dll"
-    } else {
-        "pdfium/lib/libpdfium.dylib"
-    };
+    let relative = "pdfium/lib/libpdfium.dylib";
     crate::bundled_library::refresh(&cwd.join(".assets").join(relative), &assets.join(relative))
         .map_err(|e| e.to_string())?;
     Ok((state, assets, selected))
@@ -794,7 +698,6 @@ async fn app_connect_claude<R: tauri::Runtime>(
     use tauri_plugin_opener::OpenerExt;
     let opened = mcp_apps::open_extension(
         &result,
-        cfg!(windows),
         |path| {
             app.opener()
                 .open_path(path, None::<&str>)
@@ -860,18 +763,10 @@ fn reveal_extension<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     path: &std::path::Path,
 ) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let _ = app;
-        mcp_apps::reveal_extension(path)
-    }
-    #[cfg(not(windows))]
-    {
-        use tauri_plugin_opener::OpenerExt;
-        app.opener()
-            .reveal_item_in_dir(path)
-            .map_err(|e| e.to_string())
-    }
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .reveal_item_in_dir(path)
+        .map_err(|e| e.to_string())
 }
 // Fixed destinations only: no webview navigation or caller-supplied URL/path.
 #[tauri::command]
@@ -2153,11 +2048,7 @@ async fn listing_sources<R: tauri::Runtime>(
     let (_, library, source) = listing_context(&app)?;
     let pdfium = model_dir(&app)
         .map_err(|e| vz_pack::listing_commands::ListingFailure::from(anyhow::anyhow!(e)))?
-        .join(if cfg!(windows) {
-            "pdfium/bin/pdfium.dll"
-        } else {
-            "pdfium/lib/libpdfium.dylib"
-        });
+        .join("pdfium/lib/libpdfium.dylib");
     tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
         let pack_id = uuid::Uuid::new_v4();
         let sources = vz_pack::review_build::candidates_with_pdfium(&library, &source, Some(&pdfium))?;

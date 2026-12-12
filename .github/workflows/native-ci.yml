@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, windows-2022]
+        os: [macos-15]
     runs-on: ${{ matrix.os }}
     env:
       PYTHONUTF8: '1'
@@ -22,13 +22,10 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_BUILD_JOBS: '3'
-      NATIVE_FEATURES: ''
       SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     defaults:
       run:
-        # Git Bash prepends /usr/bin, whose link.exe shadows the MSVC linker.
-        # Preserve the developer environment's PATH for every Windows Rust step.
-        shell: ${{ matrix.os == 'windows-2022' && 'pwsh' || 'bash' }}
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - name: Verify byte-sensitive fixture checkout
@@ -51,13 +48,6 @@ jobs:
         with:
           go-version: '1.24.2'
           cache: false
-      - name: Initialize Windows compiler environment
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
-      - name: Install pinned Windows Vulkan SDK
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./scripts/install-vulkan.ps1
       - name: Install protocol compiler
         run: python scripts/install-protoc.py
       - name: Install pipeline example dependencies
@@ -71,7 +61,7 @@ jobs:
       - uses: actions/cache/restore@v4
         id: minio-cache
         with:
-          path: ${{ runner.os == 'Windows' && '.tools/minio.exe' || '.tools/minio' }}
+          path: .tools/minio
           key: minio-${{ runner.os }}-${{ runner.arch }}-go1.24.2-${{ hashFiles('scripts/minio-test-server.py') }}
       - name: Build pinned MinIO
         if: steps.minio-cache.outputs.cache-hit != 'true'
@@ -79,7 +69,7 @@ jobs:
       - uses: actions/cache/save@v4
         if: steps.minio-cache.outputs.cache-hit != 'true'
         with:
-          path: ${{ runner.os == 'Windows' && '.tools/minio.exe' || '.tools/minio' }}
+          path: .tools/minio
           key: ${{ steps.minio-cache.outputs.cache-primary-key }}
       - name: Install pinned Rust
         run: rustup show active-toolchain
@@ -118,7 +108,7 @@ jobs:
       - name: Rust format
         run: cargo fmt --all --check
       - name: Rust lint
-        run: cargo clippy --locked --all-targets ${{ env.NATIVE_FEATURES }} -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       # Restore the Rust cache before placing the non-Cargo OCR helper beside workers.
       - name: Build Apple Vision helper
         if: runner.os == 'macOS'
@@ -129,19 +119,19 @@ jobs:
         run: cargo test --locked -p vz-parser-worker --test supervision projection_resource_exhaustion_is_a_named_seller_refusal -- --exact --nocapture
       - name: Rust tests
         timeout-minutes: 35
-        run: python scripts/rust-tests.py ${{ env.NATIVE_FEATURES }}
+        run: python scripts/rust-tests.py
       - name: PDF projection render trap (positive control and regressions)
-        run: python scripts/projection-pdf-render-trap.py --library .assets/${{ runner.os == 'Windows' && 'pdfium/bin/pdfium.dll' || 'pdfium/lib/libpdfium.dylib' }} --scratch ${{ runner.temp }}/projection-render-trap
+        run: python scripts/projection-pdf-render-trap.py --library .assets/pdfium/lib/libpdfium.dylib --scratch ${{ runner.temp }}/projection-render-trap
       - name: Frozen originals regression tests (test only)
         run: cargo test --locked -p vz-pack --features listing-originals office_
       - name: Validate generated MCPB manifest (pinned 2.1.2)
         run: npx --yes @anthropic-ai/mcpb@2.1.2 validate target/mcpb-manifest.json
       - name: Build CLI workers and Tauri debug app
-        run: cargo build --locked --workspace --features vectoraiz/smoke-test,vectoraiz/custom-protocol ${{ env.NATIVE_FEATURES }}
+        run: cargo build --locked --workspace --features vectoraiz/smoke-test,vectoraiz/custom-protocol
       - name: Listing authority handoff harness
         run: cargo test --locked -p vz-pack --features listing-preview-harness --test authority_handoff
       - name: Validate both MCP eras against pinned official schemas
-        run: python scripts/native-mcp-protocol.py --bridge target/debug/vectoraiz-mcp${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: python scripts/native-mcp-protocol.py --bridge target/debug/vectoraiz-mcp
       - name: Pipeline and MinIO acceptance (CPU)
         env:
           VZ_MINIO_ENDPOINT: local-test-server
@@ -159,27 +149,14 @@ jobs:
           mkdir "$RUNNER_TEMP/estate-empty-cache"
           XDG_CACHE_HOME="$RUNNER_TEMP/estate-empty-cache" /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' "$RUNNER_TEMP/estate-comparison/python/bin/python3.12" -IB "$RUNNER_TEMP/estate-comparison/scan.py" --self-test
       - name: Generate third-party notices
-        run: |
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            python scripts/native-generate-notices.py --estate-runtime "$RUNNER_TEMP/estate-comparison"
-          else
-            python scripts/native-generate-notices.py
-          fi
-        shell: bash
-      # Workspace acceptance enables Vulkan, but the stage 1 desktop is built
-      # without it. Sidecars must likewise run on a fresh machine without the SDK.
-      - name: Build standalone CPU sidecars for Windows installer
-        if: runner.os == 'Windows'
-        env:
-          CARGO_PROFILE_DEV_STRIP: 'true'
-        run: cargo build --locked -p vz-parser-worker -p vz-cli -p vz-mcp
+        run: python scripts/native-generate-notices.py --estate-runtime "$RUNNER_TEMP/estate-comparison"
       # Keep the macOS workspace feature selection used by smoke and rebuild
       # only the shipped sidecars with stripping enabled.
       - name: Build stage 1 sidecars for macOS
         if: runner.os == 'macOS'
         env:
           CARGO_PROFILE_DEV_STRIP: 'true'
-        run: cargo build --locked --workspace --features vectoraiz/smoke-test,vectoraiz/custom-protocol ${{ env.NATIVE_FEATURES }} --bin vz-parser-worker --bin vectoraiz-cli --bin vectoraiz-mcp
+        run: cargo build --locked --workspace --features vectoraiz/smoke-test,vectoraiz/custom-protocol --bin vz-parser-worker --bin vectoraiz-cli --bin vectoraiz-mcp
       - name: Exercise estate scan worker and denied IPC
         if: runner.os == 'macOS'
         env:
@@ -193,13 +170,7 @@ jobs:
           cargo test --locked -p vz-pack --lib estate_scan_authored_omission_survives_all_source_items_excluded -- --ignored
           cargo test --locked -p vectoraiz --features listing-preview-test-switch estate_ipc_uses_real_handlers_and_restricted_capability
       - name: Prepare stage 1 bundle inputs
-        run: |
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            python scripts/native-package.py prepare --estate-runtime "$RUNNER_TEMP/estate-comparison"
-          else
-            python scripts/native-package.py prepare
-          fi
-        shell: bash
+        run: python scripts/native-package.py prepare --estate-runtime "$RUNNER_TEMP/estate-comparison"
       # Phase 0 intentionally packages the tested debug profile, with smoke-test
       # support for first-run UI acceptance. Production optimization is a later gate.
       - name: Package ad-hoc macOS app (no updater signing key)
@@ -208,12 +179,6 @@ jobs:
           CARGO_PROFILE_DEV_STRIP: 'true'
         working-directory: app
         run: npm run tauri -- build --debug --ci --features smoke-test,custom-protocol,listing-preview-test-switch --bundles app --config src-tauri/gen/stage1.conf.json
-      - name: Package unsigned per-machine Windows MSI
-        if: runner.os == 'Windows'
-        env:
-          CARGO_PROFILE_DEV_STRIP: 'true'
-        working-directory: app
-        run: npm run tauri -- build --debug --ci --features smoke-test,custom-protocol,listing-preview-test-switch --bundles msi --config src-tauri/gen/stage1.conf.json
       - name: Collect installers and unsigned update archives
         run: python scripts/native-package.py collect
       - name: Read back signed estate comparison resources
@@ -240,10 +205,8 @@ jobs:
           retention-days: 3
           path: |
             minio-test.log
-            windows-test-dependents.log
             mcp-protocol-*.jsonl
             target/mcpb-manifest.json
-            target/mcpb-acl.json
           if-no-files-found: ignore
   install:
     timeout-minutes: 40
@@ -252,7 +215,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, windows-2022]
+        os: [macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -265,22 +228,8 @@ jobs:
           path: artifacts
       - name: Install pinned MCP schema validator
         run: python -m pip install jsonschema==4.26.0
-      - name: Record runner AFD provider manifest and event templates
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          wevtutil gp Microsoft-Windows-Winsock-AFD /ge /gm > a9-afd-manifest.txt
-          if ($LASTEXITCODE -ne 0) { throw 'AFD manifest command failed' }
-          wevtutil gp Microsoft-Windows-Winsock-AFD /ge /gm /f:xml > a9-afd-manifest.xml
-          if ($LASTEXITCODE -ne 0) { throw 'AFD XML manifest command failed' }
-          $provider = Get-WinEvent -ListProvider Microsoft-Windows-Winsock-AFD
-          $events = @($provider.Events | ForEach-Object {
-            @{id=$_.Id; version=$_.Version; task=$_.Task.Name; opcode=$_.Opcode.Value; template=$_.Template}
-          })
-          @{provider=$provider.Name; guid=$provider.Id.ToString(); events=$events} | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 a9-afd-schema.json
       - name: Install downloaded artifact, first-run model acquisition and pipeline, uninstall preserving data
-        # Capture runs after acquisition, in native-install-test.py, on both OSes.
+        # Capture runs after acquisition, in native-install-test.py, on macOS.
         timeout-minutes: 35
         run: python scripts/native-install-test.py
       - uses: actions/upload-artifact@v4
@@ -297,12 +246,7 @@ jobs:
             installed-pipeline.log
             installed-loaded-models.json
             installed-single-instance.json
-            msi-install.log
-            msi-uninstall.log
             ${{ github.workspace }}/a9-*
-            ${{ github.workspace }}/a9.etl
-            ${{ github.workspace }}/a9.csv
-            ${{ github.workspace }}/a9.xml
             ${{ github.workspace }}/a9.pcapng
           if-no-files-found: warn
   ui-test-macos:

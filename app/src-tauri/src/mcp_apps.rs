@@ -451,11 +451,7 @@ pub fn bridge() -> Result<PathBuf, String> {
     Ok(exe
         .parent()
         .ok_or("App location unavailable")?
-        .join(if cfg!(windows) {
-            "vectoraiz-mcp.exe"
-        } else {
-            "vectoraiz-mcp"
-        }))
+        .join("vectoraiz-mcp"))
 }
 pub fn entry(bridge: &Path, client: &str) -> Value {
     json!({"command":bridge,"args":["--client",client]})
@@ -467,55 +463,13 @@ pub fn client_path(dir: &Path) -> PathBuf {
         .join("ai-apps")
         .join("claude-desktop.client")
 }
-// Shell selection takes one absolute item PIDL with cidl=0. It never invokes
-// ShellExecute (and therefore cannot dispatch a .mcpb handler as a fallback).
-#[cfg(windows)]
-pub fn reveal_extension(path: &std::path::Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::{
-        System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
-        UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems},
-    };
-    let path = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
-    let path = windows_reveal_path(&path.to_string_lossy());
-    let wide: Vec<u16> = std::ffi::OsStr::new(&path)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    std::thread::spawn(move || unsafe {
-        let initialized = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
-        if initialized < 0 {
-            return Err(std::io::Error::from_raw_os_error(initialized).to_string());
-        }
-        let item = ILCreateFromPathW(wide.as_ptr());
-        let result = if item.is_null() {
-            Err(std::io::Error::last_os_error().to_string())
-        } else {
-            let result = SHOpenFolderAndSelectItems(item, 0, std::ptr::null(), 0);
-            ILFree(item);
-            if result < 0 {
-                Err(std::io::Error::from_raw_os_error(result).to_string())
-            } else {
-                Ok(())
-            }
-        };
-        CoUninitialize();
-        result
-    })
-    .join()
-    .unwrap_or_else(|e| std::panic::resume_unwind(e))
-}
-#[cfg(any(windows, test))]
-use crate::desktop_pipeline::display_path as windows_reveal_path;
-
 /// Opening is best effort: the response always retains the drag/install fallback.
 pub fn open_extension(
     value: &Value,
-    windows: bool,
     open: impl FnOnce(&str) -> Result<(), String>,
     reveal: impl FnOnce(&str) -> Result<(), String>,
 ) -> &'static str {
-    let reveal_file = windows || value["moved"] == true;
+    let reveal_file = value["moved"] == true;
     if let Some(path) = value["bundle"].as_str() {
         let _ = if reveal_file {
             reveal(path)
@@ -540,7 +494,7 @@ pub fn manifest(bridge: &Path, client: &Path) -> Value {
         "version":env!("CARGO_PKG_VERSION"),"description":"Search your vectorAIz library from Claude.",
         "author":{"name":"ai.market"},"server":{"type":"binary","entry_point":bridge.file_name().unwrap().to_str().unwrap(),
         "mcp_config":{"command":bridge,"args":["--client-file",client]}},
-        "compatibility":{"platforms":[if cfg!(windows) {"win32"} else if cfg!(target_os="macos") {"darwin"} else {"linux"}]}})
+        "compatibility":{"platforms":[if cfg!(target_os="macos") {"darwin"} else {"linux"}]}})
 }
 fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
@@ -552,7 +506,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;
     }
     // NamedTempFile uses create_new and mode 0600 on Unix. persist atomically replaces
-    // an existing destination (including on Windows); neither file is truncated.
+    // an existing destination without truncating either file.
     let mut temp = tempfile::NamedTempFile::new_in(folder)?;
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
@@ -593,11 +547,7 @@ mod extension_tests {
     fn atomic_private_client_and_manifest_bundle() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("models");
-        let bridge = root.path().join(if cfg!(windows) {
-            "vectoraiz-mcp.exe"
-        } else {
-            "vectoraiz-mcp"
-        });
+        let bridge = root.path().join("vectoraiz-mcp");
         std::fs::write(&bridge, b"bridge fixture").unwrap();
         let a = "a".repeat(32);
         let b = "b".repeat(32);
@@ -656,163 +606,30 @@ mod extension_tests {
         assert_eq!(write_extension(&dir, &moved, &b).unwrap()["moved"], true);
     }
     #[test]
-    fn a8_windows_reveal_uses_normal_shell_paths() {
-        for (input, expected) in [
-            (
-                r"\\?\C:\Users\Max\vectorAIz\ai-apps\vectoraiz-claude.mcpb",
-                r"C:\Users\Max\vectorAIz\ai-apps\vectoraiz-claude.mcpb",
-            ),
-            (
-                r"\\?\UNC\server\share\vectoraiz-claude.mcpb",
-                r"\\server\share\vectoraiz-claude.mcpb",
-            ),
-            (
-                r"C:\a folder\vectoraiz-claude.mcpb",
-                r"C:\a folder\vectoraiz-claude.mcpb",
-            ),
-        ] {
-            assert_eq!(windows_reveal_path(input), expected);
-        }
-    }
-    #[test]
     fn open_or_reveal_choice_and_failure_keep_fallback() {
-        for windows in [false, true] {
-            for moved in [false, true] {
-                let value = json!({"bundle":"bundle.mcpb", "moved":moved});
-                let expected_reveal = windows || moved;
-                let calls = std::cell::Cell::new(0);
-                let opened = open_extension(
-                    &value,
-                    windows,
-                    |path| {
-                        assert!(!expected_reveal);
-                        calls.set(calls.get() + 1);
-                        assert_eq!(path, "bundle.mcpb");
-                        Err("no handler".into())
-                    },
-                    |path| {
-                        assert!(expected_reveal);
-                        calls.set(calls.get() + 1);
-                        assert_eq!(path, "bundle.mcpb");
-                        Err("no handler".into())
-                    },
-                );
-                assert_eq!(calls.get(), 1);
-                assert_eq!(opened, if expected_reveal { "reveal" } else { "install" });
-                assert_eq!(value["bundle"], "bundle.mcpb");
-            }
-        }
-    }
-    // icacls prints the requested filename, then one principal:(flags)(rights)
-    // per line, followed by a blank line and its processing summary.
-    fn private_acl_entries(acl: &str, name: &str, user: &str) -> Result<Vec<Value>, String> {
-        let rules = acl.strip_prefix(name).ok_or("missing icacls path header")?;
-        let mut entries = Vec::new();
-        let mut allows = 0;
-        for line in rules.lines().take_while(|line| !line.trim().is_empty()) {
-            let (principal, flags) = line.trim().split_once(":(").ok_or("invalid ACL entry")?;
-            let permissions = format!("({flags}");
-            let allow = !permissions.contains("(DENY)");
-            if allow {
-                allows += 1;
-                if !["NT AUTHORITY\\SYSTEM", "BUILTIN\\Administrators", user]
-                    .iter()
-                    .any(|allowed| principal.eq_ignore_ascii_case(allowed))
-                {
-                    return Err(format!("unexpected access-allow principal: {principal}"));
-                }
-            }
-            entries.push(json!({"principal": principal, "allow": allow,
-                "inherited": permissions.contains("(I)"), "permissions": permissions}));
-        }
-        if allows == 0 {
-            return Err("no access-allow entries observed".into());
-        }
-        Ok(entries)
-    }
-    #[test]
-    fn private_acl_accepts_explicit_and_inherited_entries() {
-        let acl = "client NT AUTHORITY\\SYSTEM:(F)\n  BUILTIN\\Administrators:(I)(F)\n  HOST\\alice:(F)\n\nSuccessfully processed 1 files";
-        for acl in [acl.to_owned(), acl.replace('\n', "\r\n")] {
-            let entries = private_acl_entries(&acl, "client", "host\\alice").unwrap();
-            assert_eq!(entries.len(), 3);
-            assert_eq!(entries[0]["inherited"], false);
-            assert_eq!(entries[1]["inherited"], true);
-        }
-        assert!(private_acl_entries("client \n\n", "client", "host\\alice").is_err());
-    }
-    #[test]
-    fn private_acl_rejects_every_other_allow_principal() {
-        for principal in [
-            "Everyone",
-            "BUILTIN\\Users",
-            "NT AUTHORITY\\Authenticated Users",
-            "HOST\\another-user",
-        ] {
-            for flags in ["(F)", "(I)(RX)", "(OI)(CI)(IO)(F)"] {
-                let acl = format!("client HOST\\alice:(F)\n  {principal}:{flags}\n\n");
-                assert!(private_acl_entries(&acl, "client", "host\\alice").is_err());
-            }
-        }
-        let acl = "client HOST\\alice:(F)\n  Everyone:(I)(DENY)(W)\n\n";
-        assert!(private_acl_entries(acl, "client", "host\\alice").is_ok());
-    }
-    #[cfg(windows)]
-    #[test]
-    fn client_file_and_folder_have_user_only_acl() {
-        let output = std::process::Command::new("whoami").output().unwrap();
-        assert!(output.status.success(), "whoami failed");
-        let user = String::from_utf8(output.stdout).unwrap();
-        let user = user.trim();
-        assert!(!user.is_empty(), "whoami returned no current user");
-        let profile = std::env::var_os("USERPROFILE").unwrap();
-        let root = tempfile::tempdir_in(profile).unwrap();
-        let client = root.path().join("ai-apps").join("claude-desktop.client");
-        atomic_write(&client, b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
-        let mut observations = Vec::new();
-        let mut failures = Vec::new();
-        let mut observe = |stage: &str, path: &Path| {
-            // A relative filename makes the header independent of path separators.
-            let name = path.file_name().unwrap().to_str().unwrap();
-            let output = std::process::Command::new("icacls")
-                .current_dir(path.parent().unwrap())
-                .arg(name)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "ACL observation failed for {}: {}",
-                path.display(),
-                String::from_utf8_lossy(&output.stderr)
+        for moved in [false, true] {
+            let value = json!({"bundle":"bundle.mcpb", "moved":moved});
+            let expected_reveal = moved;
+            let calls = std::cell::Cell::new(0);
+            let opened = open_extension(
+                &value,
+                |path| {
+                    assert!(!expected_reveal);
+                    calls.set(calls.get() + 1);
+                    assert_eq!(path, "bundle.mcpb");
+                    Err("no handler".into())
+                },
+                |path| {
+                    assert!(expected_reveal);
+                    calls.set(calls.get() + 1);
+                    assert_eq!(path, "bundle.mcpb");
+                    Err("no handler".into())
+                },
             );
-            let acl = String::from_utf8(output.stdout).expect("icacls output must be UTF-8");
-            let entries = private_acl_entries(&acl, name, user);
-            if let Err(error) = &entries {
-                failures.push(format!("{}: {error}: {acl}", path.display()));
-            }
-            observations.push(json!({"stage": stage, "path": path, "current_user": user,
-                "icacls": acl, "entries": entries.as_ref().ok(), "error": entries.as_ref().err()}));
-        };
-        observe("atomic_write", &client);
-        observe("folder", client.parent().unwrap());
-        // Diagnose creation versus rename without modifying the production writer.
-        // tempfile 3.27 uses OpenOptions (no custom security descriptor), then
-        // SetFileAttributesW + MoveFileExW(REPLACE_EXISTING) on the same volume.
-        let temp = tempfile::NamedTempFile::new_in(client.parent().unwrap()).unwrap();
-        observe("before_persist", temp.path());
-        let persisted = client.with_file_name("acl-probe");
-        temp.persist(&persisted).unwrap();
-        observe("after_persist", &persisted);
-        atomic_write(&client, b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
-        observe("atomic_replace", &client);
-        let target = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("target")
-            .join("mcpb-acl.json");
-        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-        std::fs::write(target, serde_json::to_vec_pretty(&observations).unwrap()).unwrap();
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
+            assert_eq!(calls.get(), 1);
+            assert_eq!(opened, if expected_reveal { "reveal" } else { "install" });
+            assert_eq!(value["bundle"], "bundle.mcpb");
+        }
     }
     #[test]
     fn generated_manifest_for_pinned_ci_validator() {

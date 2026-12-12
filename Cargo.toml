@@ -27,10 +27,7 @@ tempfile = "3"
 [profile.dev.package."sha2@0.10"]
 opt-level = 3
 
-# llama-cpp-sys-2 0.1.138 builds native C++ in Release, but its build script
-# adds msvcrtd when cfg(debug_assertions) is set. Mixing that debug heap with
-# Release CRT allocations triggers a modal _free_dbg assertion before libtest.
-# Keep the binding build script aligned with its native Release runtime; the
-# test profile inherits this package override. Workspace test assertions remain on.
+# Keep the llama.cpp binding build script aligned with its native Release build.
+# Workspace test assertions remain enabled.
 [profile.dev.package.llama-cpp-sys-2]
 debug-assertions = false

@@ -151,7 +151,7 @@ fn managed_deny_precedes_preview_and_store_access() {
     debug_assertions,
     feature = "listing-preview-harness",
     not(feature = "listing-originals"),
-    any(target_os = "macos", windows)
+    target_os = "macos"
 ))]
 #[test]
 fn import_marker_idempotency() {

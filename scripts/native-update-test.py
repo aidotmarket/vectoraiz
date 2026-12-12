@@ -41,34 +41,25 @@ def main():
 
 
 def exercise(before, after):
-    windows = platform.system() == 'Windows'
     data = Path.home() / 'vectorAIz'
     assert not data.exists(), 'Requires fresh hosted runner'
     artifacts = Path('update-artifacts').resolve()
     run('gh', 'release', 'download', f'native-v{before}', '--repo', REPO,
-        '--pattern', '*.msi' if windows else '*.dmg', '--dir', artifacts)
+        '--pattern', '*.dmg', '--dir', artifacts)
     # The updater feed must be the expected published to_version before changing anything.
     import urllib.request
     with urllib.request.urlopen(ENDPOINT, timeout=30) as response:
         assert json.load(response)['version'] == after, 'Latest is not to_version'
-    if windows:
-        installer, = artifacts.glob('*.msi')
-        msiexec = Path(os.environ['SystemRoot']) / 'System32/msiexec.exe'
-        installed = Path(os.environ['ProgramFiles']) / 'vectorAIz'
-        run(msiexec, '/i', installer, '/qn', '/norestart', '/l*v',
-            Path('update-install.log').resolve(), 'ALLUSERS=1')
-        binary = installed / 'vectoraiz.exe'
-    else:
-        installer, = artifacts.glob('*.dmg')
-        with tempfile.TemporaryDirectory(prefix='vz-update-mount-') as mount:
-            run('hdiutil', 'attach', installer, '-nobrowse', '-mountpoint', mount)
-            installed = Path('/Applications/vectorAIz.app')
-            try:
-                run('ditto', Path(mount) / installed.name, installed)
-            finally:
-                run('hdiutil', 'detach', mount)
-        binary = installed / 'Contents/MacOS/vectoraiz'
-    env = dict(os.environ, WEBVIEW2_USER_DATA_FOLDER=str(data / 'webview2'))
+    installer, = artifacts.glob('*.dmg')
+    with tempfile.TemporaryDirectory(prefix='vz-update-mount-') as mount:
+        run('hdiutil', 'attach', installer, '-nobrowse', '-mountpoint', mount)
+        installed = Path('/Applications/vectorAIz.app')
+        try:
+            run('ditto', Path(mount) / installed.name, installed)
+        finally:
+            run('hdiutil', 'detach', mount)
+    binary = installed / 'Contents/MacOS/vectoraiz'
+    env = dict(os.environ)
 
     def self_test(version):
         report = Path(f'update-self-test-{version}.json').resolve()
@@ -87,7 +78,6 @@ def exercise(before, after):
         with Path('update-updater.log').open('w') as log:
             run(binary, '--update-test', timeout=300, env=dict(env, VZ_UPDATE_TO_VERSION=after),
                 stdout=log, stderr=subprocess.STDOUT)
-        # Windows updater launches msiexec asynchronously and exits the old app.
         deadline = time.monotonic() + 180
         while True:
             try:
@@ -99,15 +89,8 @@ def exercise(before, after):
                 time.sleep(5)
         assert sentinel.read_bytes() == preserved
     finally:
-        if windows:
-            # ProductCode changes across releases; uninstall using the new MSI.
-            run('gh', 'release', 'download', f'native-v{after}', '--repo', REPO,
-                '--pattern', '*.msi', '--dir', artifacts / 'updated')
-            updated, = (artifacts / 'updated').glob('*.msi')
-            run(msiexec, '/x', updated, '/qn', '/norestart', '/l*v', Path('update-uninstall.log').resolve())
-        else:
-            import shutil
-            shutil.rmtree(installed)
+        import shutil
+        shutil.rmtree(installed)
     assert not binary.exists()
     assert sentinel.read_bytes() == preserved
 

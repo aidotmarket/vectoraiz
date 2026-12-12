@@ -252,8 +252,6 @@ pub fn system() -> &'static ListingPolicy {
     let policy = POLICY.get_or_init(|| ListingPolicy::new(Arc::new(OsPolicy)));
     if process_preview_enabled() {
         MONITOR.get_or_init(|| {
-            #[cfg(windows)]
-            std::thread::spawn(move || watch_registry(policy));
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 policy.refresh();
@@ -261,54 +259,6 @@ pub fn system() -> &'static ListingPolicy {
         });
     }
     policy
-}
-
-/// Windows exposes registry notifications. Watch the parent subtree so creating
-/// or deleting the policy key is observed too. Polling remains active if opening
-/// the notification handle or waiting fails. macOS CFPreferences provides no
-/// corresponding public per-key notification; it uses the refresh fallback.
-#[cfg(windows)]
-fn watch_registry(policy: &'static ListingPolicy) {
-    use windows_sys::Win32::{
-        Foundation::ERROR_SUCCESS,
-        System::Registry::{
-            RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY_LOCAL_MACHINE, KEY_NOTIFY,
-            KEY_WOW64_64KEY, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
-        },
-    };
-    let path = "SOFTWARE\\Policies"
-        .encode_utf16()
-        .chain(Some(0))
-        .collect::<Vec<_>>();
-    // SAFETY: a query/notification-only HKLM handle, owned by this thread and
-    // closed on wait failure. Synchronous notification uses no event handle.
-    unsafe {
-        let mut key = std::ptr::null_mut();
-        if RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            path.as_ptr(),
-            0,
-            KEY_NOTIFY | KEY_WOW64_64KEY,
-            &mut key,
-        ) != ERROR_SUCCESS
-        {
-            return;
-        }
-        loop {
-            if RegNotifyChangeKeyValue(
-                key,
-                1,
-                REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_CHANGE_NAME,
-                std::ptr::null_mut(),
-                0,
-            ) != ERROR_SUCCESS
-            {
-                break;
-            }
-            policy.refresh();
-        }
-        RegCloseKey(key);
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -366,62 +316,7 @@ fn read_os_policy() -> ManagedPolicy {
     }
 }
 
-#[cfg(windows)]
-fn read_os_policy() -> ManagedPolicy {
-    use windows_sys::Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS},
-        System::Registry::{
-            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE,
-            KEY_WOW64_64KEY, REG_DWORD,
-        },
-    };
-    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
-    let path = wide(r"SOFTWARE\Policies\vectorAIz");
-    let name = wide("listing_allowed");
-    // SAFETY: buffers and output handles live for each Win32 call. Query only,
-    // explicit machine/64-bit view; no HKCU fallback and no ACL mutation.
-    unsafe {
-        let mut key = std::ptr::null_mut();
-        let opened = RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            path.as_ptr(),
-            0,
-            KEY_QUERY_VALUE | KEY_WOW64_64KEY,
-            &mut key,
-        );
-        if opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND {
-            return ManagedPolicy::Unmanaged;
-        }
-        if opened != ERROR_SUCCESS {
-            return ManagedPolicy::Invalid;
-        }
-        let mut kind = 0;
-        let mut value = 0_u32;
-        let mut size = 4;
-        let read = RegQueryValueExW(
-            key,
-            name.as_ptr(),
-            std::ptr::null(),
-            &mut kind,
-            (&mut value as *mut u32).cast(),
-            &mut size,
-        );
-        RegCloseKey(key);
-        if read == ERROR_FILE_NOT_FOUND {
-            ManagedPolicy::Unmanaged
-        } else if read != ERROR_SUCCESS || kind != REG_DWORD || size != 4 {
-            ManagedPolicy::Invalid
-        } else {
-            match value {
-                0 => ManagedPolicy::Denied,
-                1 => ManagedPolicy::Allowed,
-                _ => ManagedPolicy::Invalid,
-            }
-        }
-    }
-}
-
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(target_os = "macos"))]
 fn read_os_policy() -> ManagedPolicy {
     // Unsupported platforms cannot claim managed policy enforcement.
     ManagedPolicy::Invalid

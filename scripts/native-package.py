@@ -181,9 +181,9 @@ def main():
         return
     if args.estate_models is not None or (args.estate_runtime and args.phase != 'prepare'):
         parser.error('packaging accepts a prepared --estate-runtime only in the prepare phase')
-    windows = platform.system() == 'Windows'
-    suffix = '.exe' if windows else ''
-    triple = 'x86_64-pc-windows-msvc' if windows else 'aarch64-apple-darwin'
+    if (platform.system(), platform.machine()) != ('Darwin', 'arm64'):
+        parser.error('packaging requires Apple Silicon')
+    triple = 'aarch64-apple-darwin'
     generated = ROOT / 'app/src-tauri/gen'
     bundle = generated / 'bundle'
     version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
@@ -192,13 +192,11 @@ def main():
         # Never copy the CI model cache into an installer (including stale inputs).
         shutil.rmtree(bundle, ignore_errors=True)
         bundle.mkdir(parents=True)
-        runtime = bundle / ('assets/pdfium/bin' if windows else 'assets/pdfium/lib')
+        runtime = bundle / 'assets/pdfium/lib'
         runtime.mkdir(parents=True)
-        library = 'pdfium.dll' if windows else 'libpdfium.dylib'
-        shutil.copy2(ROOT / '.assets/pdfium' / ('bin' if windows else 'lib') / library, runtime / library)
+        library = 'libpdfium.dylib'
+        shutil.copy2(ROOT / '.assets/pdfium' / 'lib' / library, runtime / library)
         if args.estate_runtime:
-            if windows or platform.machine() != 'arm64':
-                parser.error('the estate runtime is supported only in the Apple Silicon bundle')
             profile_digest = sha256(args.estate_runtime / 'models.json')
             notices = (ROOT / 'THIRD_PARTY_NOTICES').read_text(encoding='utf-8')
             if f'Model manifest SHA-256: {profile_digest}' not in notices:
@@ -213,14 +211,12 @@ def main():
         shutil.copy2(ROOT / 'THIRD_PARTY_NOTICES', bundle / 'THIRD_PARTY_NOTICES')
         (generated / 'bin').mkdir(exist_ok=True)
         for name in ['vz-parser-worker', 'vectoraiz-mcp', 'vectoraiz-cli']:
-            shutil.copy2(args.target_dir / f'debug/{name}{suffix}', generated / f'bin/{name}-{triple}{suffix}')
-        if not windows:
-            vision = generated / f'bin/vz-vision-ocr-{triple}'
-            shutil.copy2(args.target_dir / 'debug/vz-vision-ocr', vision)
-            run('strip', '-x', vision)
+            shutil.copy2(args.target_dir / f'debug/{name}', generated / f'bin/{name}-{triple}')
+        vision = generated / f'bin/vz-vision-ocr-{triple}'
+        shutil.copy2(args.target_dir / 'debug/vz-vision-ocr', vision)
+        run('strip', '-x', vision)
         config = json.loads((ROOT / 'app/src-tauri/tauri.stage1.conf.json').read_text())
-        if not windows:
-            config['bundle']['externalBin'].append('gen/bin/vz-vision-ocr')
+        config['bundle']['externalBin'].append('gen/bin/vz-vision-ocr')
         (generated / 'stage1.conf.json').write_text(json.dumps(config, indent=2) + '\n')
         return
     output = args.target_dir / 'stage1'
@@ -228,31 +224,26 @@ def main():
     # Never reuse stale installers/manifests or DMG symlinks.
     shutil.rmtree(output, ignore_errors=True)
     output.mkdir(parents=True)
-    if windows:
-        installers = list((args.target_dir / 'debug/bundle/msi').glob('*.msi'))
-        assert len(installers) == 1, installers
-        shutil.copy2(installers[0], output / f'vectorAIz_{version}_x64.msi')
-    else:
-        app = args.target_dir / 'debug/bundle/macos/vectorAIz.app'
-        # Sign every Mach-O leaf, including resource libraries, then the container.
-        for file in macho_files(app):
-            run('codesign', '--force', '--sign', '-', file)
-        run('codesign', '--force', '--sign', '-', app)
-        run('codesign', '--verify', '--deep', '--strict', '--verbose=2', app)
-        estate = app / 'Contents/Resources/assets/estate-presidio'
-        if estate.is_dir():
-            for file in macho_files(estate):
-                run('codesign', '--verify', '--strict', file)
-            installed_notices = app / 'Contents/Resources/THIRD_PARTY_NOTICES'
-            if sha256(installed_notices) != sha256(ROOT / 'THIRD_PARTY_NOTICES'):
-                raise SystemExit('Installed estate notices differ from the generated notices.')
-        run('tar', '-czf', output / f'vectorAIz_{version}_aarch64.app.tar.gz', '-C', app.parent, app.name)
-        staging = args.target_dir / 'dmg-stage'
-        shutil.rmtree(staging, ignore_errors=True)
-        staging.mkdir()
-        shutil.copytree(app, staging / app.name, symlinks=True, dirs_exist_ok=True)
-        (staging / 'Applications').symlink_to('/Applications', target_is_directory=True)
-        create_dmg(staging, output / f'vectorAIz_{version}_aarch64.dmg')
+    app = args.target_dir / 'debug/bundle/macos/vectorAIz.app'
+    # Sign every Mach-O leaf, including resource libraries, then the container.
+    for file in macho_files(app):
+        run('codesign', '--force', '--sign', '-', file)
+    run('codesign', '--force', '--sign', '-', app)
+    run('codesign', '--verify', '--deep', '--strict', '--verbose=2', app)
+    estate = app / 'Contents/Resources/assets/estate-presidio'
+    if estate.is_dir():
+        for file in macho_files(estate):
+            run('codesign', '--verify', '--strict', file)
+        installed_notices = app / 'Contents/Resources/THIRD_PARTY_NOTICES'
+        if sha256(installed_notices) != sha256(ROOT / 'THIRD_PARTY_NOTICES'):
+            raise SystemExit('Installed estate notices differ from the generated notices.')
+    run('tar', '-czf', output / f'vectorAIz_{version}_aarch64.app.tar.gz', '-C', app.parent, app.name)
+    staging = args.target_dir / 'dmg-stage'
+    shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir()
+    shutil.copytree(app, staging / app.name, symlinks=True, dirs_exist_ok=True)
+    (staging / 'Applications').symlink_to('/Applications', target_is_directory=True)
+    create_dmg(staging, output / f'vectorAIz_{version}_aarch64.dmg')
     shutil.copy2(ROOT / 'THIRD_PARTY_NOTICES', output / f'THIRD_PARTY_NOTICES-{triple}.txt')
     manifest = {'source_sha': os.environ['SOURCE_SHA'], 'version': version,
                 'target': triple, 'profile': 'debug', 'updater_signed': False,
@@ -260,7 +251,7 @@ def main():
                 'sizes_bytes': {p.name: p.stat().st_size for p in sorted(output.iterdir()) if p.is_file()},
                 'files': {p.name: sha256(p)
                           for p in sorted(output.iterdir()) if p.is_file()}}
-    if not windows and estate.is_dir():
+    if estate.is_dir():
         manifest['estate_scan'] = {
             'python_archive_sha256': PYTHON_SHA256,
             'wheel_lock_sha256': sha256(ESTATE_SOURCE / 'requirements.lock'),

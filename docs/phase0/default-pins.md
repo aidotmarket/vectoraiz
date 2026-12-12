@@ -6,9 +6,7 @@ Stage 1/release bundles carry `spike/fixtures/models.release.json` as
 metadata. The local verification below is separate evidence.
 
 All tiers use bge-m3 Q8_0 (MIT), 634,553,760 bytes. The shell reads total physical
-RAM using macOS `sysctl hw.memsize` or Windows
-`GetPhysicallyInstalledSystemMemory` (KiB), falling back to `GlobalMemoryStatusEx`
-`ullTotalPhys` if installed RAM is unavailable. Both the shell and
+RAM using macOS `sysctl hw.memsize`. Both the shell and
 `scripts/fetch-assets.py` select the highest threshold at or below RAM rounded
 to the nearest GiB: `(bytes + 512 MiB) / GiB` using integer division
 (1 GiB = 1,073,741,824 bytes). Nominal 16/32 GiB machines therefore select the
@@ -109,8 +107,7 @@ must re-review once after a scan changes the bound tree. Downgrade is unsupporte
 
 ## Verification limits
 
-Speed and memory fit on 8/16 GiB machines remain unverified. Windows release
-model inference is unverified; Windows CI uses fixture models. Koskadeux is an
+Speed and memory fit on 8/16 GiB machines remain unverified. Koskadeux is an
 M3 Ultra with 256 GiB RAM, so the explicit 8 GiB verification selection proves
 the release pair's pipeline, not performance on an 8 GiB machine.
 

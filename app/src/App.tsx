@@ -190,7 +190,6 @@ export default function App() {
   const modelsChecked = useRef(false);
   const modelsRequest = useRef(0);
   const [selfTestError, setSelfTestError] = useState("");
-  const windows = /Windows/i.test(navigator.userAgent);
   const buttonStyle = "button";
   const startupChecked = useRef(false);
   const updateBusy = useRef(false);
@@ -568,7 +567,6 @@ export default function App() {
           <button className="button primary" disabled={running || modelBusy || checking || installing || installFailure?.checkAgain} onClick={installUpdate}>Install and restart</button>
           <button className={buttonStyle} disabled={installing} onClick={dismissUpdate}>Later</button>
         </div>
-        {windows && <p className="mt-3">Windows will ask for administrator approval. If no prompt appears, click the shield in the taskbar.</p>}
         {installFailure && <div className="mt-3">
           <p>{installFailure.checkAgain ? "Check for updates again" : "The update could not be installed."}</p>
           {!installFailure.checkAgain && <p>{installFailure.detail}</p>}

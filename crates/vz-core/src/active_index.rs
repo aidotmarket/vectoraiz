@@ -445,50 +445,7 @@ fn directory_is_case_insensitive(directory: &Path) -> bool {
         };
         unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) == 0 }
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-        use windows_sys::Win32::Storage::FileSystem::{
-            FileCaseSensitiveInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
-            FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
-        };
-        let Ok(handle) = fs::OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(directory)
-        else {
-            return false;
-        };
-        let mut info = FILE_CASE_SENSITIVE_INFO { Flags: 0 };
-        unsafe {
-            if GetFileInformationByHandleEx(
-                handle.as_raw_handle(),
-                FileCaseSensitiveInfo,
-                (&mut info as *mut FILE_CASE_SENSITIVE_INFO).cast(),
-                std::mem::size_of_val(&info) as u32,
-            ) != 0
-            {
-                return info.Flags & 1 == 0; // FILE_CS_FLAG_CASE_SENSITIVE_DIR
-            }
-            // Older Windows/filesystems lack per-directory case information.
-            // FILE_CASE_SENSITIVE_SEARCH means the volume supports sensitive
-            // lookup, not that this directory enables it. Only use a successful
-            // volume query for the default Windows insensitive semantics.
-            let mut flags = 0;
-            GetVolumeInformationByHandleW(
-                handle.as_raw_handle(),
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut flags,
-                std::ptr::null_mut(),
-                0,
-            ) != 0
-                && flags & 1 == 0
-        }
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(target_os = "macos"))]
     {
         let _ = directory;
         false
@@ -496,31 +453,6 @@ fn directory_is_case_insensitive(directory: &Path) -> bool {
 }
 
 fn equivalent_missing_tail(current: &Path, previous: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
-        let current: PathBuf = current.components().collect();
-        let previous: PathBuf = previous.components().collect();
-        let current: Vec<u16> = current.as_os_str().encode_wide().collect();
-        let previous: Vec<u16> = previous.as_os_str().encode_wide().collect();
-        let (Ok(current_len), Ok(previous_len)) =
-            (i32::try_from(current.len()), i32::try_from(previous.len()))
-        else {
-            return false;
-        };
-        // NTFS ordinal case comparison does not normalize Unicode spellings.
-        unsafe {
-            CompareStringOrdinal(
-                current.as_ptr(),
-                current_len,
-                previous.as_ptr(),
-                previous_len,
-                1,
-            ) == CSTR_EQUAL
-        }
-    }
-    #[cfg(not(windows))]
     {
         let fold = |path: &Path| {
             #[cfg(target_os = "macos")]
@@ -997,7 +929,6 @@ pub fn cleanup_library(data: &Path, keep: Option<&Path>) -> Result<()> {
                 "recipe.json",
             ];
             remove_directory_contents(&root, &markers)?;
-            // Windows requires the lock handle closed before deleting its directory.
             drop(lock);
             for name in markers {
                 remove_cleanup_node(&root.join(name))?;
@@ -1488,8 +1419,7 @@ pub(crate) async fn scan_candidate(
         let cleanup = (|| -> Result<()> {
             workspace.retain(&Default::default())?;
             if candidate.is_some() {
-                // Nothing from an unavailable walk is reusable. Close both Windows
-                // lock handles before reclaiming this unpublished candidate.
+                // Close both lock handles before reclaiming the unpublished candidate.
                 drop(workspace.state.take());
                 drop(_writer);
                 fs::remove_dir_all(root)?;
@@ -3310,7 +3240,7 @@ mod tests {
         assert!(!chain.contains("Index published"));
     }
 
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(target_os = "macos")]
     #[test]
     fn missing_source_tail_uses_volume_case_semantics() {
         let temp = tempfile::tempdir().unwrap();
@@ -3489,152 +3419,6 @@ mod tests {
             .unwrap()
             .is_empty());
         drop(state);
-        assert!(
-            reindex(data.path(), &source, &engines, &assets, |_| {}, || false)
-                .await
-                .is_err()
-        );
-        assert_eq!(last_indexed_folder(&root), selection);
-        assert!(crate::storage::State::review_documents(&root)
-            .unwrap()
-            .is_empty());
-        assert_eq!(fs::read_dir(root.join("generations")).unwrap().count(), 0);
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn missing_current_drive_root_child_revokes_case_variant() {
-        let (engines, assets) = embedding_fixture();
-        let temp = tempfile::tempdir().unwrap();
-        let drive: PathBuf = temp
-            .path()
-            .canonicalize()
-            .unwrap()
-            .components()
-            .take(2)
-            .collect();
-        assert!(
-            directory_is_case_insensitive(&drive),
-            "drive-root regression requires Windows' default case-insensitive root"
-        );
-        let name = format!("VzDocs-{}", uuid::Uuid::new_v4());
-        let source = drive.join(&name);
-        fs::create_dir(&source).unwrap();
-        fs::write(source.join("good.txt"), "Drive root selected document.").unwrap();
-        reindex(temp.path(), &source, &engines, &assets, |_| {}, || false)
-            .await
-            .unwrap();
-        let root = resolve(temp.path());
-        let selection = last_indexed_folder(&root);
-        fs::remove_dir_all(&source).unwrap();
-        let request = drive.join(name.to_uppercase());
-        assert!(same_source(
-            &request,
-            Path::new(selection.as_ref().unwrap())
-        ));
-        assert!(
-            reindex(temp.path(), &request, &engines, &assets, |_| {}, || false)
-                .await
-                .is_err()
-        );
-        assert_eq!(last_indexed_folder(&root), selection);
-        assert!(crate::storage::State::review_documents(&root)
-            .unwrap()
-            .is_empty());
-        assert_eq!(fs::read_dir(root.join("generations")).unwrap().count(), 0);
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn case_sensitive_container_preserves_distinct_source() {
-        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-        use windows_sys::Win32::Storage::FileSystem::{
-            FileCaseSensitiveInfo, SetFileInformationByHandle, FILE_CASE_SENSITIVE_INFO,
-            FILE_FLAG_BACKUP_SEMANTICS,
-        };
-        let (engines, assets) = embedding_fixture();
-        let data = tempfile::tempdir().unwrap();
-        let outer = tempfile::tempdir().unwrap();
-        let parent = outer.path().join("S");
-        fs::create_dir(&parent).unwrap();
-        let handle = fs::OpenOptions::new()
-            .access_mode(0x100) // FILE_WRITE_ATTRIBUTES
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(parent.as_path())
-            .unwrap();
-        let info = FILE_CASE_SENSITIVE_INFO { Flags: 1 };
-        if unsafe {
-            SetFileInformationByHandle(
-                handle.as_raw_handle(),
-                FileCaseSensitiveInfo,
-                (&info as *const FILE_CASE_SENSITIVE_INFO).cast(),
-                std::mem::size_of_val(&info) as u32,
-            )
-        } == 0
-        {
-            eprintln!(
-                "per-directory case sensitivity unavailable: {}",
-                std::io::Error::last_os_error()
-            );
-            return;
-        }
-        drop(handle);
-        let source = parent.as_path().join("Docs");
-        fs::create_dir(&source).unwrap();
-        fs::write(
-            source.join("good.txt"),
-            "Distinct case source remains published.",
-        )
-        .unwrap();
-        reindex(data.path(), &source, &engines, &assets, |_| {}, || false)
-            .await
-            .unwrap();
-        let root = resolve(data.path());
-        let selection = last_indexed_folder(&root);
-        let state = crate::storage::State::open(&root).unwrap();
-        let generations = state.generations().unwrap();
-        let documents = serde_json::to_value(state.documents().unwrap()).unwrap();
-        drop(state);
-        let pointer = fs::read(data.path().join("active-index.json")).unwrap();
-        assert!(!directory_is_case_insensitive(&parent));
-        for rename in [false, true] {
-            if rename {
-                fs::rename(&parent, outer.path().join("renamed-S")).unwrap();
-            }
-            assert!(reindex(
-                data.path(),
-                &parent.join("docs"),
-                &engines,
-                &assets,
-                |_| {},
-                || false
-            )
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("previous folder is still active"));
-            assert_eq!(last_indexed_folder(&root), selection);
-            assert_eq!(
-                fs::read(data.path().join("active-index.json")).unwrap(),
-                pointer
-            );
-            let state = crate::storage::State::open(&root).unwrap();
-            assert_eq!(state.generations().unwrap(), generations);
-            assert_eq!(
-                serde_json::to_value(state.documents().unwrap()).unwrap(),
-                documents
-            );
-            assert!(!state
-                .search(
-                    "Distinct case",
-                    &engines.vector("Distinct case", true).unwrap(),
-                    3
-                )
-                .await
-                .unwrap()
-                .is_empty());
-        }
-        // Exact stored spelling still identifies the unavailable selected source.
         assert!(
             reindex(data.path(), &source, &engines, &assets, |_| {}, || false)
                 .await
