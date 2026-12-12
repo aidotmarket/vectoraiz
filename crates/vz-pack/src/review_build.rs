@@ -1570,9 +1570,6 @@ mod tests {
             "A nested searchable document.",
         )
         .unwrap();
-        // canonicalize() above gives verbatim \\?\ paths on Windows CI.
-        #[cfg(windows)]
-        assert!(source.to_str().unwrap().starts_with(r"\\?\"));
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let engines = Engines::load_embedding(
             &repo.join(".assets"),
@@ -1849,11 +1846,7 @@ mod tests {
                     .unwrap_or_else(|| {
                         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                             .join("../../.assets")
-                            .join(if cfg!(windows) {
-                                "pdfium/bin/pdfium.dll"
-                            } else {
-                                "pdfium/lib/libpdfium.dylib"
-                            })
+                            .join("pdfium/lib/libpdfium.dylib")
                     }),
             )
         }

@@ -65,11 +65,6 @@ fn main() {
     let generated = std::path::Path::new("gen");
     std::fs::create_dir_all(generated).expect("create generated assets");
     std::fs::write(generated.join("icon.png"), png).expect("write build icon");
-    let mut ico = vec![0, 0, 1, 0, 1, 0, 32, 32, 0, 0, 1, 0, 32, 0];
-    ico.extend_from_slice(&(png.len() as u32).to_le_bytes());
-    ico.extend_from_slice(&22_u32.to_le_bytes());
-    ico.extend_from_slice(png);
-    std::fs::write(generated.join("icon.ico"), ico).expect("write Windows build icon");
     // Keep the real invoke handler, generated permissions and enabled capability
     // aligned. Frontend mocks cannot detect a command rejected by Tauri's ACL.
     let desktop = include_str!("src/desktop.rs");
@@ -101,9 +96,6 @@ fn main() {
     println!("cargo:rerun-if-changed=capabilities/self-test.json");
     tauri_build::try_build(
         tauri_build::Attributes::new()
-            .windows_attributes(
-                tauri_build::WindowsAttributes::new().window_icon_path("gen/icon.ico"),
-            )
             .app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)),
     )
     .expect("failed to build Tauri app");

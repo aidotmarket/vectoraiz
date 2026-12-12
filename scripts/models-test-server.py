@@ -1,6 +1,6 @@
 """Loopback TLS fixture for Rust acquisition tests; generates disposable keys.
 
-Uses Python's TLS server and the OpenSSL already supplied by macOS/Git for Windows.
+Uses Python's TLS server and the OpenSSL already supplied by macOS.
 No certificate, key or trust override is shipped in the application.
 """
 import errno
@@ -31,8 +31,6 @@ def main():
     started = time.monotonic()
     root = Path(sys.argv[1])
     openssl = shutil.which('openssl')
-    if not openssl and sys.platform == 'win32':
-        openssl = str(Path('C:/Program Files/Git/usr/bin/openssl.exe'))
     providers = json.loads((Path(__file__).resolve().parents[1] / 'spike/fixtures/providers.json').read_text())
     provider_names = ','.join('DNS:' + entry['host'] for entry in providers.values())
     config = root / 'openssl.cnf'

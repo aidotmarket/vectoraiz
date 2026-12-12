@@ -10,7 +10,6 @@ listing-preview-test-switch = ["vz-pack/listing-preview-test-switch"]
 smoke-test = []
 ui-test = ["dep:tauri-plugin-wdio-webdriver"]
 custom-protocol = ["tauri/custom-protocol"]
-vulkan = ["vz-core/vulkan"]
 
 [build-dependencies]
 serde_json.workspace = true
@@ -37,9 +36,6 @@ tauri-plugin-wdio-webdriver = { version = "=1.5.1", optional = true }
 tauri-plugin-updater = "2.14.0"
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "system-proxy"] }
 tauri-plugin-single-instance = "=2.4.0"
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Globalization", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_Com"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

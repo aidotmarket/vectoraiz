@@ -28,8 +28,6 @@ use uuid::Uuid;
 
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(windows)]
-mod windows;
 
 pub(crate) const MAX_FILES: usize = 50_000;
 pub(crate) const MAX_BYTES: u64 = 2_000_000_000;
@@ -210,7 +208,7 @@ pub(crate) fn review_candidates(
         {
             continue;
         }
-        // Joining onto the native root supplies native separators, including verbatim Windows roots.
+        // Joining onto the native root supplies native separators.
         let path = binding.source.join(relative);
         if indexed_paths.contains(&path) {
             continue;
@@ -392,7 +390,7 @@ pub struct TransferIntent {
 }
 
 /// A caller-selected application-private directory outside all collection and
-/// index trees. Owner-only Unix modes and protected Windows DACLs are enforced.
+/// index trees. Owner-only Unix modes are enforced.
 pub struct ReviewStore {
     root: PathBuf,
 }
@@ -1026,7 +1024,7 @@ impl PackReview<'_> {
             fs::rename(&partial, self.path.join(generation.to_string()))?;
             sync_directory(&self.path)?;
             // Append a monotonically ordered head instead of overwriting a
-            // pointer. This also works on Windows without rename-overwrite.
+            // pointer.
             let sequence = self.head()?.map_or(Ok(0), |(n, _)| {
                 n.checked_add(1).context("generation overflow")
             })?;
@@ -1352,8 +1350,6 @@ fn generation_hash(
 fn check_regular(path: &Path) -> Result<fs::Metadata> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(metadata.is_file(), "review input must be a regular file");
-    #[cfg(windows)]
-    windows::check_node(path, true)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -1369,9 +1365,8 @@ fn hash_file_checked(path: &Path, check: &dyn Fn() -> Result<()>) -> Result<File
     check()?;
     let metadata = check_regular(path)?;
     ensure!(metadata.len() <= MAX_BYTES, "review file byte limit");
-    // An empty writer.lock still participates in the tree commitment. Do not
-    // issue even an EOF read: Windows rejects ReadFile under its byte-range
-    // lock. Taking zero bytes preserves the empty-file hash without that read.
+    // An empty writer.lock still participates in the tree commitment. Taking
+    // zero bytes preserves its empty-file hash without reading the lock file.
     let limit = if metadata.len() == 0 {
         0
     } else {
@@ -1392,8 +1387,6 @@ fn plain_directory(path: &Path) -> Result<PathBuf> {
     // Reject links in all ancestors as well as the leaf.
     for ancestor in path.ancestors() {
         if !ancestor.as_os_str().is_empty() {
-            #[cfg(windows)]
-            windows::check_node(ancestor, false)?;
             ensure!(
                 !fs::symlink_metadata(ancestor)?.file_type().is_symlink(),
                 "linked review directory"
@@ -1523,9 +1516,6 @@ fn strict_tree(
 
 pub(crate) fn private_directory(path: &Path) -> Result<()> {
     if !path.try_exists()? {
-        #[cfg(windows)]
-        windows::create_directory(path)?;
-        #[cfg(not(windows))]
         {
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
@@ -1553,9 +1543,7 @@ fn check_private(path: &Path) -> Result<()> {
     }
     #[cfg(target_os = "macos")]
     macos::check(&File::open(path)?)?;
-    #[cfg(windows)]
-    windows::check_private(path)?;
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     anyhow::bail!("private review directory ACL enforcement is not implemented on this platform");
     #[allow(unreachable_code)]
     Ok(())
@@ -1595,9 +1583,6 @@ fn private_parents(root: &Path, name: &Path) -> Result<()> {
 }
 
 pub(crate) fn private_file(path: &Path) -> Result<File> {
-    #[cfg(windows)]
-    return windows::create_file(path);
-    #[cfg(not(windows))]
     {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -1667,10 +1652,10 @@ fn sync_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, any(unix, windows)))]
+#[cfg(all(test, unix))]
 pub(crate) use tests::with_accepted_transfer_fixture;
 
-#[cfg(all(test, any(unix, windows)))]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::{
@@ -1783,7 +1768,7 @@ mod tests {
         fs::create_dir_all(root.join(".vz-scan/many/entries")).unwrap();
         fs::write(root.join(".vz-scan/many/entries/staged"), "private").unwrap();
         // Exceed the real entry budget inside the reserved workspace. Pruning
-        // must happen before traversal and accounting, including on Windows.
+        // must happen before traversal and accounting.
         for n in 0..=MAX_FILES {
             File::create(root.join(".vz-scan/many/entries").join(n.to_string())).unwrap();
         }
@@ -1879,7 +1864,6 @@ mod tests {
         child.wait().unwrap();
         assert!(fs::metadata(root.join("state.sqlite-wal")).unwrap().len() > MAX_BYTES);
         // First capture after death, without recovery or another State open.
-        // Windows mandatory locks have gone with the killed writer.
         binding.check().unwrap();
         #[cfg(unix)]
         {

@@ -605,7 +605,7 @@ pub fn with_preseeded_bucket_fixture(key: &str, hash: &str, bytes: Vec<u8>, chec
     request(client.delete(key));
 }
 
-#[cfg(all(test, any(unix, windows)))]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::{

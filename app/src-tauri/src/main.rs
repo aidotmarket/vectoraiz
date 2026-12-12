@@ -1,11 +1,6 @@
-#![cfg_attr(not(test), windows_subsystem = "windows")]
-
 #[cfg(all(feature = "ui-test", not(debug_assertions)))]
 compile_error!("ui-test is restricted to debug builds");
 
-// Keep inference/native backend startup out of the permission-test harness.
-// On Windows the desktop-linked executable can block even on `--list`, before
-// libtest enters a test. The real desktop IPC path is exercised by native-smoke.
 #[cfg(any(test, feature = "smoke-test"))]
 mod a9_test_hook;
 mod bundled_library;

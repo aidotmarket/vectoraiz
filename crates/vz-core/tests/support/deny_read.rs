@@ -16,12 +16,3 @@ fn deny_read(path: &std::path::Path) -> DenyRead {
     fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
     restore
 }
-
-#[cfg(windows)]
-type DenyRead = std::fs::File;
-
-#[cfg(windows)]
-fn deny_read(path: &std::path::Path) -> DenyRead {
-    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
-    OpenOptions::new().read(true).share_mode(0).open(path).unwrap()
-}

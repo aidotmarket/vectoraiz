@@ -1,12 +1,12 @@
 # vectorAIz native
 
-Native desktop app, under construction on branch `native`. The Docker app lives on [`main`](https://github.com/aidotmarket/vectoraiz/tree/main).
+The December 18, 2026 native desktop beta targets Apple Silicon Macs. Development is on branch `native`. The Docker app lives on [`main`](https://github.com/aidotmarket/vectoraiz/tree/main).
 
 [Native desktop design](https://github.com/aidotmarket/runbooks/blob/main/specs/VECTORAIZ-NATIVE-DESKTOP-DESIGN.md).
 
-AI apps use the bundled `vectoraiz-mcp --client <client_id>` stdio bridge. The bridge talks to the desktop app over a local Unix socket on macOS or a named pipe on Windows. It opens no network port and never opens the library itself. Settings → AI apps controls consent, whole-library grants and removal.
+AI apps use the bundled `vectoraiz-mcp --client <client_id>` stdio bridge. The bridge talks to the desktop app over a local Unix socket. It opens no network port and never opens the library itself. Settings → AI apps controls consent, whole-library grants and removal.
 
-The access-control boundary is the current operating-system user account. A program already running as that user can use a stolen client id. Other users are excluded by the socket directory and peer-uid check, or the pipe DACL and server-SID check. Treat the client id as local access material. Removal cancels pending deliveries before it returns. A result already handed to the bridge may still reach the AI app afterward. If saving removal fails, access remains blocked in this running app, but can return after restart unless Retry saves the change.
+The access-control boundary is the current operating-system user account. A program already running as that user can use a stolen client id. Other users are excluded by the socket directory and peer-uid check. Treat the client id as local access material. Removal cancels pending deliveries before it returns. A result already handed to the bridge may still reach the AI app afterward. If saving removal fails, access remains blocked in this running app, but can return after restart unless Retry saves the change.
 
 Vector pack V2 accepts TXT/MD, DOCX/XLSX/PPTX, PDF and HTML/HTM through a
 source-only sale projection worker. Buyers receive exactly the six generated
@@ -90,12 +90,6 @@ inline images are refused with a reason rather than producing a sale copy.
 The preparation step limits memory, processing time and repeated content work.
 If a document exceeds those limits, the seller sees a named memory or processing
 time refusal and can exclude the document from the pack.
-
-On Windows, two rare PDFium out-of-memory paths (an aligned-allocation failure
-and a failed C++ allocation inside PDFium) end as a generic "worker crashed"
-refusal instead of the named memory refusal. The document is still refused and
-nothing is exposed; only the seller-facing wording is generic. Reviewed
-statically, not measured.
 
 Text supplied through PDF accessibility replacements is flagged for review,
 including replacements inside nested forms. Sellers should check these flags

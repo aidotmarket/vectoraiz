@@ -59,7 +59,7 @@ class DefaultPinsFold(unittest.TestCase):
                            'Ok(std::path::PathBuf::from("bundled")) }\n'
                            'fn main() { println!("{}", select().unwrap().display()); }\n')
             for debug in [False, True]:
-                executable = root / ('override.exe' if sys.platform == 'win32' else 'override')
+                executable = root / 'override'
                 subprocess.run(['rustc', str(src), '--cfg', 'feature="smoke-test"',
                                 '-C', f'debug-assertions={"yes" if debug else "no"}', '-o', str(executable)],
                                check=True, capture_output=True, text=True)
@@ -166,7 +166,7 @@ class ListingPreviewBuildGate(unittest.TestCase):
                 self.assertIn('--config src-tauri/gen/stage1.conf.json', line)
                 self.assertIn('--debug', line.split())
                 allowed.append(line.split('--bundles ')[1].split()[0])
-        self.assertCountEqual(allowed, ['app', 'msi'])
+        self.assertCountEqual(allowed, ['app'])
         for path in root.rglob('Cargo.toml'):
             if any(part in {'target', 'node_modules'} for part in path.parts):
                 continue
@@ -196,7 +196,7 @@ class ListingPreviewBuildGate(unittest.TestCase):
             if path.exists():
                 self.assertNotIn(self.feature, path.read_text(), str(path))
 
-    def test_switch_only_in_two_debug_stage1_commands(self):
+    def test_switch_only_in_debug_stage1_command(self):
         self.check_inputs(version.ROOT)
         for name, expected in [('crates/vz-pack/Cargo.toml', []),
                                ('app/src-tauri/Cargo.toml', ['vz-pack/' + self.feature])]:
@@ -236,7 +236,7 @@ class ListingPreviewBuildGate(unittest.TestCase):
             src = root / 'preview.rs'
             src.write_text('use std::sync::OnceLock;\n' + functions +
                            'fn main() { println!("{} {}", process_preview_enabled(), test_switch_on()); }')
-            executable = root / ('preview.exe' if os.name == 'nt' else 'preview')
+            executable = root / 'preview'
             rtk = ['rtk', 'proxy'] if shutil.which('rtk') else []
             # Exercise both profiles so the release check cannot pass vacuously.
             for debug in [False, True]:
@@ -479,14 +479,14 @@ class ProtocInstaller(unittest.TestCase):
                 patch.object(protoc, 'download', side_effect=lambda url, path: path.write_bytes(b'corrupt archive')), \
                 patch.object(protoc.zipfile, 'ZipFile') as unzip:
             with self.assertRaisesRegex(SystemExit, 'SHA-256 mismatch'):
-                protoc.install(Path(temporary), 'Windows', 'AMD64')
+                protoc.install(Path(temporary), 'Darwin', 'arm64')
             unzip.assert_not_called()
 
     def test_unsupported_platform_fails_before_download(self):
         protoc = self.installer()
         with patch.object(protoc, 'download') as download:
             with self.assertRaisesRegex(SystemExit, 'Unsupported protoc platform'):
-                protoc.install(Path('unused'), 'Windows', 'ARM64')
+                protoc.install(Path('unused'), 'Unsupported', 'ARM64')
             download.assert_not_called()
 
 
@@ -500,8 +500,7 @@ class PublisherGate(unittest.TestCase):
         embedded = base64.b64encode(b'untrusted comment: test\n' + base64.b64encode(b'A' * 42) + b'\n').decode()
         secret = base64.b64encode(b'fixture secret').decode()
         def recreate(*args, **kwargs):
-            if os.name != 'nt':
-                self.assertEqual(Path(args[args.index('-s') + 1]).stat().st_mode & 0o777, 0o600)
+            self.assertEqual(Path(args[args.index('-s') + 1]).stat().st_mode & 0o777, 0o600)
             Path(args[args.index('-p') + 1]).write_bytes(b'untrusted comment: test\n' + base64.b64encode(b'B' * 42) + b'\n')
         with tempfile.TemporaryDirectory() as temporary, \
                 patch.object(publisher, 'rotated_secrets', return_value=(secret, '')), \
@@ -521,20 +520,17 @@ class PublisherGate(unittest.TestCase):
             def download(*args, **kwargs):
                 self.assertEqual(args[:3], ('gh', 'run', 'download'))
                 folder = Path(args[-1])
-                for target, names in [
-                    ('aarch64-apple-darwin', ['test.app.tar.gz', 'test.dmg', 'mac-notices.txt']),
-                    ('x86_64-pc-windows-msvc', ['test.msi', 'windows-notices.txt']),
-                ]:
-                    dest = folder / target
-                    dest.mkdir()
-                    hashes = {}
-                    for name in names:
-                        payload = f'fixture:{name}'.encode()
-                        (dest / name).write_bytes(payload)
-                        hashes[name] = hashlib.sha256(payload).hexdigest()
-                    (dest / f'build-{target}.json').write_text(json.dumps({
-                        'source_sha': 'a' * 40, 'version': '0.0.1', 'target': target,
-                        'updater_signed': False, 'updater_public_key': json.loads((publisher.ROOT / 'app/src-tauri/tauri.conf.json').read_text())['plugins']['updater']['pubkey'], 'files': hashes}))
+                target = 'aarch64-apple-darwin'
+                dest = folder / target
+                dest.mkdir()
+                hashes = {}
+                for name in ['test.app.tar.gz', 'test.dmg', 'mac-notices.txt']:
+                    payload = f'fixture:{name}'.encode()
+                    (dest / name).write_bytes(payload)
+                    hashes[name] = hashlib.sha256(payload).hexdigest()
+                (dest / f'build-{target}.json').write_text(json.dumps({
+                    'source_sha': 'a' * 40, 'version': '0.0.1', 'target': target,
+                    'updater_signed': False, 'updater_public_key': json.loads((publisher.ROOT / 'app/src-tauri/tauri.conf.json').read_text())['plugins']['updater']['pubkey'], 'files': hashes}))
 
             with patch.object(publisher, 'api', side_effect=api), \
                     patch.object(publisher, 'docker_checks', return_value={'latest': 'v1.2.3'}), \
@@ -549,12 +545,22 @@ class PublisherGate(unittest.TestCase):
                 secrets.assert_not_called()
             manifest = json.loads((output / 'latest.json').read_text())
             self.assertEqual(manifest['version'], '0.0.1')
-            for value in manifest['platforms'].values():
-                self.assertEqual(value['signature'], 'verified-fixture')
+            self.assertEqual(manifest['platforms'], {'darwin-aarch64': {
+                'signature': 'verified-fixture',
+                'url': f'https://github.com/{publisher.DEST}/releases/download/native-v0.0.1/test.app.tar.gz',
+            }})
+            self.assertEqual((output / 'test.app.tar.gz.sig').read_text(), 'verified-fixture')
+            self.assertTrue((output / 'test.dmg').is_file())
             self.assertTrue(json.loads((output / 'publish-evidence.json').read_text())['signatures_verified'])
+            checksums = {}
             for line in (output / 'SHA256SUMS').read_text().splitlines():
                 digest, name = line.split('  ', 1)
+                checksums[name] = digest
                 self.assertEqual(hashlib.sha256((output / name).read_bytes()).hexdigest(), digest)
+            self.assertEqual(checksums.keys(), {
+                'test.dmg', 'test.app.tar.gz', 'test.app.tar.gz.sig', 'latest.json',
+                'mac-notices.txt', 'publish-evidence.json',
+            })
 
 
 class NoticeGenerators(unittest.TestCase):
@@ -651,8 +657,7 @@ class HelperDiagnostics(unittest.TestCase):
         path = Path(message.split('private stderr: ', 1)[1])
         self.addCleanup(path.unlink)
         self.assertEqual(path.read_bytes(), b'private diagnostic fixture')
-        if os.name != 'nt':
-            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
 
 class PackageGate(unittest.TestCase):
@@ -667,10 +672,8 @@ class PackageGate(unittest.TestCase):
         workflow = (version.ROOT / '.github/workflows/native-ci.yml').read_text()
         key = 'CARGO_PROFILE_DEV_STRIP'
         steps = [
-            'Build standalone CPU sidecars for Windows installer',
             'Build stage 1 sidecars for macOS',
             'Package ad-hoc macOS app (no updater signing key)',
-            'Package unsigned per-machine Windows MSI',
         ]
         for step in steps:
             with self.subTest(step=step):
@@ -700,6 +703,8 @@ class PackageGate(unittest.TestCase):
                 with self.subTest(missing=header):
                     notices.write_text(self.notices.replace(header, ''), encoding='utf-8')
                     with patch.object(package, 'ROOT', root), \
+                            patch.object(package.platform, 'system', return_value='Darwin'), \
+                            patch.object(package.platform, 'machine', return_value='arm64'), \
                             patch.object(sys, 'argv', ['native-package.py', 'prepare']), \
                             self.assertRaisesRegex(SystemExit, 'Incomplete third-party notices'):
                         package.main()
@@ -727,42 +732,41 @@ class PackageGate(unittest.TestCase):
     def test_prepare_drops_cached_models_and_stale_resources(self):
         config = json.loads((Path(__file__).resolve().parents[1] / 'app/src-tauri/tauri.stage1.conf.json').read_text())
         self.assertEqual(config['bundle']['resources']['gen/bundle/providers.json'], 'providers.json')
-        module_spec = importlib.util.spec_from_file_location('package', Path(__file__).with_name('native-package.py'))
-        package = importlib.util.module_from_spec(module_spec)
-        module_spec.loader.exec_module(package)
+        package = self.package_module()
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            for name in ['.assets/pdfium/bin/pdfium.dll', '.assets/huge.gguf',
+            for name in ['.assets/pdfium/lib/libpdfium.dylib', '.assets/huge.gguf',
                          'app/src-tauri/gen/bundle/assets/stale.gguf',
                          'spike/fixtures/models.json', 'spike/fixtures/models.release.json', 'spike/fixtures/providers.json', 'THIRD_PARTY_NOTICES',
-                         'target/debug/vz-parser-worker.exe', 'target/debug/vectoraiz-mcp.exe',
-                         'target/debug/vectoraiz-cli.exe']:
+                         'target/debug/vz-parser-worker', 'target/debug/vectoraiz-mcp',
+                         'target/debug/vectoraiz-cli', 'target/debug/vz-vision-ocr']:
                 file = root / name
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_bytes(b'fixture')
             (root / 'spike/fixtures/models.release.json').write_text('release pins')
             (root / 'Cargo.toml').write_text('[workspace.package]\nversion="0.0.1"\n')
             (root / 'THIRD_PARTY_NOTICES').write_text(self.notices, encoding='utf-8')
-            (root / 'app/src-tauri/tauri.stage1.conf.json').write_text('{"bundle":{}}')
-            with patch.object(package, 'ROOT', root), patch.object(package.platform, 'system', return_value='Windows'), \
+            (root / 'app/src-tauri/tauri.stage1.conf.json').write_text('{"bundle":{"externalBin":[]}}')
+            with patch.object(package, 'ROOT', root), patch.object(package.platform, 'system', return_value='Darwin'), \
+                    patch.object(package.platform, 'machine', return_value='arm64'), \
+                    patch.object(package, 'run') as run, \
                     patch.object(sys, 'argv', ['native-package.py', 'prepare']):
                 package.main()
+            run.assert_called_once_with('strip', '-x', root / 'app/src-tauri/gen/bin/vz-vision-ocr-aarch64-apple-darwin')
             bundle = root / 'app/src-tauri/gen/bundle'
             self.assertEqual((bundle / 'models.json').read_bytes(),
                              (root / 'spike/fixtures/models.release.json').read_bytes())
             self.assertEqual((bundle / 'providers.json').read_bytes(),
                              (root / 'spike/fixtures/providers.json').read_bytes())
             self.assertEqual(list(bundle.rglob('*.gguf')), [])
-            self.assertTrue((bundle / 'assets/pdfium/bin/pdfium.dll').is_file())
+            self.assertTrue((bundle / 'assets/pdfium/lib/libpdfium.dylib').is_file())
 
     def test_collect_replaces_cached_installers_and_provenance(self):
-        module_spec = importlib.util.spec_from_file_location('package', Path(__file__).with_name('native-package.py'))
-        package = importlib.util.module_from_spec(module_spec)
-        module_spec.loader.exec_module(package)
+        package = self.package_module()
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            for name in ['target/stage1/old.msi', 'target/stage1/build-stale.json',
-                         'target/debug/bundle/msi/current.msi', 'THIRD_PARTY_NOTICES']:
+            for name in ['target/stage1/old.dmg', 'target/stage1/build-stale.json',
+                         'target/debug/bundle/macos/vectorAIz.app/Contents/MacOS/vectoraiz', 'THIRD_PARTY_NOTICES']:
                 file = root / name
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_bytes(b'fixture')
@@ -770,16 +774,25 @@ class PackageGate(unittest.TestCase):
             config = root / 'app/src-tauri/tauri.conf.json'
             config.parent.mkdir(parents=True)
             config.write_text('{"plugins":{"updater":{"pubkey":"public-fixture"}}}')
-            with patch.object(package, 'ROOT', root), patch.object(package.platform, 'system', return_value='Windows'), \
-                    patch.dict(__import__('os').environ, {'SOURCE_SHA': 'a' * 40}), \
+            def run_package(*args):
+                if args[0] == 'tar':
+                    args[2].write_bytes(b'update archive')
+            with patch.object(package, 'ROOT', root), patch.object(package.platform, 'system', return_value='Darwin'), \
+                    patch.object(package.platform, 'machine', return_value='arm64'), \
+                    patch.dict(os.environ, {'SOURCE_SHA': 'a' * 40}), \
+                    patch.object(package, 'run', side_effect=run_package), \
+                    patch.object(package, 'create_dmg', side_effect=lambda staging, output: output.write_bytes(b'dmg')), \
                     patch.object(sys, 'argv', ['native-package.py', 'collect']):
                 package.main()
                 package.main()
             output = root / 'target/stage1'
-            self.assertFalse((output / 'old.msi').exists())
+            self.assertFalse((output / 'old.dmg').exists())
             self.assertFalse((output / 'build-stale.json').exists())
-            manifest = json.loads((output / 'build-x86_64-pc-windows-msvc.json').read_text())
-            self.assertEqual(set(manifest['files']), {'vectorAIz_0.0.1_x64.msi', 'THIRD_PARTY_NOTICES-x86_64-pc-windows-msvc.txt'})
+            manifest = json.loads((output / 'build-aarch64-apple-darwin.json').read_text())
+            self.assertEqual(set(manifest['files']), {
+                'vectorAIz_0.0.1_aarch64.dmg', 'vectorAIz_0.0.1_aarch64.app.tar.gz',
+                'THIRD_PARTY_NOTICES-aarch64-apple-darwin.txt',
+            })
 
 
 def load_tests(loader, tests, pattern):

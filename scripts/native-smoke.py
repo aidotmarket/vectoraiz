@@ -13,7 +13,7 @@ for pin in json.loads(pathlib.Path('spike/fixtures/models.json').read_text()).va
     shutil.copyfile(pathlib.Path('.assets') / pin['file'], assets / pin['file'])
 os.environ['VZ_PIPELINE_FIXTURE'] = str(pathlib.Path('spike/fixtures/documents').resolve())
 
-binary = pathlib.Path('target/debug/vectoraiz.exe' if __import__('sys').platform == 'win32' else 'target/debug/vectoraiz')
+binary = pathlib.Path('target/debug/vectoraiz')
 
 def run(mode, marker, timeout):
     lines = []

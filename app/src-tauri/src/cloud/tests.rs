@@ -493,9 +493,7 @@ async fn crash_intent_and_stored_replacement_reconcile_before_restart_ask() {
         panic!("crash hook did not terminate child");
     }
     for phase in ["intent", "store"] {
-        // The surviving parent owns the server. A server spawned in the crash
-        // child survives process::exit (no Drop) and on Windows can retain the
-        // child's captured pipe handles, so Command::output never reaches EOF.
+        // The surviving parent owns the server so a crash child cannot leave it behind.
         let transport = Transport::new();
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("models")).unwrap();
@@ -551,17 +549,13 @@ impl Transport {
         use std::io::BufRead;
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("plan.json"), r#"[{"lifecycle":true}]"#).unwrap();
-        let mut child =
-            std::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
-                .arg(
-                    Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../scripts/models-test-server.py"),
-                )
-                .arg(root.path())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .unwrap();
+        let mut child = std::process::Command::new("python3")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/models-test-server.py"))
+            .arg(root.path())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
         let mut port = String::new();
         std::io::BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut port)

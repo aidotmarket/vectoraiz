@@ -125,8 +125,6 @@ fn deny_private_seal(f: &Fixture, candidate: &Path, row: &ScanRow) -> DenyRead {
         fs::hard_link(seal, &link).unwrap();
         link
     };
-    #[cfg(windows)]
-    let _ = f;
     deny_read(&seal)
 }
 
@@ -370,8 +368,7 @@ async fn adoption_keeps_saved_ocr_omissions() {
     let state = State::open(&root).unwrap();
     let mut document = state.document(&row.generation).unwrap();
     drop(state);
-    // Apple Vision runs on macOS. Seed the omission metadata a Windows
-    // publication of a mixed PDF would have persisted.
+    // Seed omission metadata to exercise reuse of an existing mixed-PDF publication.
     document.kind = "pdf".into();
     document.pages = 2;
     document.needs_ocr_pages = vec![2];
@@ -529,8 +526,6 @@ async fn layout_bytes_links_and_foreign_bindings_rebuild_only_damaged_document()
                 fs::rename(&doc, &identical).unwrap();
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(identical, doc).unwrap();
-                #[cfg(windows)]
-                std::os::windows::fs::symlink_file(identical, doc).unwrap();
             }
             "generation" => edit_seal(&root, &row, case, control.generation.clone().into()),
             "source_hash" => edit_seal(&root, &row, case, control.hash.clone().into()),
@@ -723,49 +718,6 @@ fn restrict_directory(dir: &Path, readonly: bool) {
     .unwrap();
 }
 
-#[cfg(windows)]
-fn restrict_directory(dir: &Path, readonly: bool) {
-    set_directory_access(dir, if readonly { "FRFX" } else { "FA" });
-}
-
-#[cfg(windows)]
-fn set_directory_access(dir: &Path, rights: &str) {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::{
-        Foundation::LocalFree,
-        Security::{
-            Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, SetFileSecurityW,
-            DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-        },
-    };
-    let path: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
-    let sddl = if rights.is_empty() {
-        "D:P\0".to_owned()
-    } else {
-        format!("D:P(A;;{rights};;;WD)\0")
-    };
-    let sddl: Vec<u16> = sddl.encode_utf16().collect();
-    let mut descriptor = std::ptr::null_mut();
-    unsafe {
-        assert_ne!(
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                1,
-                &mut descriptor,
-                std::ptr::null_mut()
-            ),
-            0
-        );
-        let result = SetFileSecurityW(
-            path.as_ptr(),
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            descriptor,
-        );
-        LocalFree(descriptor);
-        assert_ne!(result, 0);
-    }
-}
-
 #[tokio::test]
 async fn read_only_seals_defer_cleanup_and_install_without_blocking_search() {
     let f = Fixture::new().await;
@@ -778,8 +730,6 @@ async fn read_only_seals_defer_cleanup_and_install_without_blocking_search() {
     for leftover in [&orphan, &temp] {
         fs::write(leftover, b"leftover").unwrap();
     }
-    #[cfg(windows)]
-    let locks = [&orphan, &temp, &retired].map(|path| deny_read(path));
     restrict_directory(&directory, true);
 
     fs::remove_file(f.source().join("b.txt")).unwrap();
@@ -813,8 +763,6 @@ async fn read_only_seals_defer_cleanup_and_install_without_blocking_search() {
         assert!(leftover.exists());
     }
 
-    #[cfg(windows)]
-    drop(locks);
     restrict_directory(&directory, false);
     f.assert_search(2, &[]).await;
     for leftover in [&orphan, &temp, &retired] {
@@ -842,17 +790,6 @@ async fn read_only_private_seals_defer_workspace_cleanup_after_commit() {
     assert!(retained.path.ends_with("c.txt"));
     let seal = path(&workspace, &retained.generation);
     let directory = seal.parent().unwrap();
-    #[cfg(windows)]
-    let seal_lock = {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
-        // Allow the reuse check to read the seal while denying its removal.
-        fs::OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .open(&seal)
-            .unwrap()
-    };
     restrict_directory(directory, true);
 
     let stats = f.scan().await;
@@ -880,8 +817,6 @@ async fn read_only_private_seals_defer_workspace_cleanup_after_commit() {
     drop(State::open_index(&f.library(), &f.engines.recipe).unwrap());
     f.assert_search(3, &[]).await;
 
-    #[cfg(windows)]
-    drop(seal_lock);
     restrict_directory(directory, false);
     assert_eq!(f.scan().await.skipped, 3);
     assert!(!root.exists());
@@ -893,12 +828,6 @@ async fn protected_retired_generations_defer_recipe_cleanup_after_commit() {
     let mut f = Fixture::new().await;
     let root = f.root();
     let directory = root.join("generations");
-    #[cfg(windows)]
-    let lock = deny_read(
-        &directory
-            .join(&f.rows()[0].generation)
-            .join("document.json"),
-    );
     restrict_directory(&directory, true);
 
     f.engines.recipe.model.push_str("-new");
@@ -920,8 +849,6 @@ async fn protected_retired_generations_defer_recipe_cleanup_after_commit() {
         .iter()
         .any(|warning| warning.contains("Deferred library cleanup")));
 
-    #[cfg(windows)]
-    drop(lock);
     restrict_directory(&directory, false);
     let _fence = active_index::selection_fence(&f.library(), true).unwrap();
     active_index::cleanup_start(&f.library()).unwrap();
@@ -936,8 +863,6 @@ async fn read_only_generations_defer_orphan_cleanup_without_blocking_search() {
     let rows = f.rows();
     let directory = root.join("generations");
     let retired = directory.join(&rows[1].generation);
-    #[cfg(windows)]
-    let lock = deny_read(&retired.join("document.json"));
     restrict_directory(&directory, true);
 
     fs::remove_file(f.source().join("b.txt")).unwrap();
@@ -953,8 +878,6 @@ async fn read_only_generations_defer_orphan_cleanup_without_blocking_search() {
         assert!(retired.exists());
     }
 
-    #[cfg(windows)]
-    drop(lock);
     restrict_directory(&directory, false);
     f.assert_search(1, &[]).await;
     assert!(!retired.exists());
@@ -964,8 +887,6 @@ async fn read_only_generations_defer_orphan_cleanup_without_blocking_search() {
 fn link_directory(target: &Path, link: &Path) {
     #[cfg(unix)]
     std::os::unix::fs::symlink(target, link).unwrap();
-    #[cfg(windows)]
-    std::os::windows::fs::symlink_dir(target, link).unwrap();
 }
 
 #[tokio::test]
@@ -1061,8 +982,6 @@ async fn unreadable_generations_parent_reports_unknown_and_preserves_rows() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o000)).unwrap();
     }
-    #[cfg(windows)]
-    set_directory_access(&directory, "");
     let blocked = fs::read_dir(&directory).is_err();
     let result = f.try_scan(|_| {}).await;
     restrict_directory(&directory, false);

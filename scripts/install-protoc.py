@@ -15,7 +15,6 @@ VERSION = '29.3'
 ARCHIVES = {
     ('Darwin', 'arm64'): ('osx-aarch_64', '2b8a3403cd097f95f3ba656e14b76c732b6b26d7f183330b11e36ef2bc028765'),
     ('Darwin', 'x86_64'): ('osx-x86_64', '9a788036d8f9854f7b03c305df4777cf0e54e5b081e25bf15252da87e0e90875'),
-    ('Windows', 'amd64'): ('win64', '57ea59e9f551ad8d71ffaa9b5cfbe0ca1f4e720972a1db7ec2d12ab44bff9383'),
 }
 
 
@@ -48,7 +47,7 @@ def install(destination, system, machine):
             raise SystemExit(f'{name}: SHA-256 mismatch: expected {expected}, got {actual}')
         with zipfile.ZipFile(archive) as zipped:
             zipped.extractall(destination)
-    executable = destination / 'bin' / ('protoc.exe' if system == 'Windows' else 'protoc')
+    executable = destination / 'bin' / 'protoc'
     executable.chmod(0o755)
     return executable
 

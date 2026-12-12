@@ -31,10 +31,10 @@ env['MINIO_ROOT_PASSWORD'] = env['AWS_SECRET_ACCESS_KEY'] = 'phase0-fixture-pass
 with socket.socket() as sock:
     sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
 endpoint = f'http://127.0.0.1:{port}'
-server = ROOT / ('.tools/minio.exe' if os.name == 'nt' else '.tools/minio')
-cli = ROOT / ('target/debug/vectoraiz-cli.exe' if os.name == 'nt' else 'target/debug/vectoraiz-cli')
+server = ROOT / '.tools/minio'
+cli = ROOT / 'target/debug/vectoraiz-cli'
 with tempfile.TemporaryDirectory(prefix='vz-minio-') as data, (Path(os.environ.get('KD_BRIDGE_JOB_EVIDENCE', data)) / f'minio-test-{os.getpid()}-{time.time_ns()}.log').open('x') as log:
-    child = subprocess.Popen([*RTK, str(server), 'server', data, '--address', f'127.0.0.1:{port}', '--console-address', '127.0.0.1:0'], env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=os.name != "nt")
+    child = subprocess.Popen([*RTK, str(server), 'server', data, '--address', f'127.0.0.1:{port}', '--console-address', '127.0.0.1:0'], env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     try:
         deadline = time.monotonic() + 60
         while True:
@@ -185,10 +185,8 @@ with tempfile.TemporaryDirectory(prefix='vz-minio-') as data, (Path(os.environ.g
             worker.join(timeout=5)
         print(json.dumps({'MinIO': 'RELEASE.2025-04-22T22-12-26Z', 'upload_round_trip': 'OK', 'completed_rerun_no_intent': 'OK', 'manifest_conflict_no_intent': 'OK', 'lost_receipt_recovered': 'OK', 'mocked_403_fresh_retry_conflict': 'OK', 'files': len(manifest['files']) + 1}))
     finally:
-        if os.name == 'nt': child.terminate()
-        else: os.killpg(child.pid, signal.SIGTERM)
+        os.killpg(child.pid, signal.SIGTERM)
         try: child.wait(timeout=15)
         except subprocess.TimeoutExpired:
-            if os.name == 'nt': child.kill()
-            else: os.killpg(child.pid, signal.SIGKILL)
+            os.killpg(child.pid, signal.SIGKILL)
             child.wait()

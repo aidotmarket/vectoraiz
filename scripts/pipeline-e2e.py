@@ -17,7 +17,7 @@ import pyarrow.parquet as pq
 ROOT = Path(__file__).resolve().parents[1]
 RTK = ["rtk", "run"] if shutil.which("rtk") else []
 TARGET = Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'target'))
-CLI = TARGET / 'debug' / ('vectoraiz-cli.exe' if os.name == 'nt' else 'vectoraiz-cli')
+CLI = TARGET / 'debug' / 'vectoraiz-cli'
 # This CLI acceptance build uses the harness feature. The debug desktop has a
 # separate test switch; restore the default-off CLI even when the journey fails.
 subprocess.run([*RTK, "cargo", "build", "-p", "vz-cli", "-p", "vz-parser-worker", "--features", "vz-cli/listing-preview-harness"], cwd=ROOT, check=True)
@@ -120,7 +120,7 @@ try:
             # Live loopback SFTP uses the production reviewed entry point.
             remote = Path(temp) / ("sftp-" + manifest["pack_id"])
             remote.mkdir(); (remote / "source").mkdir(); (remote / "staging").mkdir()
-            server = subprocess.Popen([*RTK, sys.executable, str(ROOT / "scripts/sftp-test-server.py"), str(remote)], stdout=subprocess.PIPE, text=True, encoding="utf-8", start_new_session=os.name != "nt")
+            server = subprocess.Popen([*RTK, sys.executable, str(ROOT / "scripts/sftp-test-server.py"), str(remote)], stdout=subprocess.PIPE, text=True, encoding="utf-8", start_new_session=True)
             try:
                 ready = json.loads(server.stdout.readline())
                 report = cli("--review-reference", str(reference_path), "export", str(output), "--pack-id", manifest["pack_id"], "--sftp", f"fixture@127.0.0.1:{ready['port']}:/source", "--sftp-staging", "/staging", "--identity", str(remote / "client.pem"), "--known-hosts", str(remote / "pins.json"))
@@ -142,8 +142,7 @@ try:
                 assert len(lost) == 1 and "|stage:/staging/" in lost[0]["destination"], lost
                 assert not (generation / f"completed-{lost[0]['job_id']}.json").exists()
             finally:
-                if os.name == 'nt': server.terminate()
-                else: os.killpg(server.pid, signal.SIGTERM)
+                os.killpg(server.pid, signal.SIGTERM)
                 server.wait(timeout=15)
             return manifest, reference_path
         manifest, reference_path = vector_reviewed_journey(pack)
@@ -278,7 +277,7 @@ try:
         incomplete_assets.mkdir()
         for kind in ['embedding', 'chat']:
             model_file = pins[kind]['file']
-            # Runner temp directories can be on a different Windows volume.
+            # Keep the atomic replacement on the same filesystem.
             shutil.copyfile(ROOT / '.assets' / model_file, incomplete_assets / model_file)
         state = migration_library('infrastructure-library')
         before = (state / 'active-index.json').read_bytes()
@@ -300,12 +299,9 @@ try:
         (cancel_source / 'a.txt').write_text('A durable reusable private success.')
         (cancel_source / 'z.txt').write_text('A slower remaining document. ' * 2000)
         child = subprocess.Popen([*RTK, str(CLI), '--cpu', '--state', str(state), 'index', str(cancel_source)],
-                                 cwd=ROOT, text=True, encoding='utf-8', stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=os.name != 'nt')
+                                 cwd=ROOT, text=True, encoding='utf-8', stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
         def stop_interrupted_scan():
-            if os.name == 'nt':
-                subprocess.run([*RTK, 'taskkill', '/PID', str(child.pid), '/T', '/F'], check=True, capture_output=True)
-            else:
-                os.killpg(child.pid, signal.SIGKILL)
+            os.killpg(child.pid, signal.SIGKILL)
         try:
             for line in child.stderr:
                 try:
@@ -390,9 +386,6 @@ try:
         state = Path(temp) / 'mixed-state'
         mixed_result = cli('index', str(mixed))
         assert mixed_result['completed'] == 1 and mixed_result['failed'] == 0, mixed_result
-        if os.name == 'nt':
-            assert mixed_result['needs_ocr_pages'] == [2], mixed_result
-            assert 'needs OCR' in mixed_result['reason'] and '2' in mixed_result['reason'], mixed_result
         # Every CLI call reopens SQLite and the committed generation.
         reopened = cli('index', str(mixed))
         assert reopened['skipped'] == 1, reopened

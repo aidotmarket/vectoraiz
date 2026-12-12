@@ -16,10 +16,6 @@
     "macOS": {
       "minimumSystemVersion": "13.0",
       "signingIdentity": "-"
-    },
-    "windows": {
-      "webviewInstallMode": { "type": "offlineInstaller", "silent": true },
-      "wix": { "upgradeCode": "987DE98A-AFD7-40EA-B8D2-90F23745FC91" }
     }
   }
 }
