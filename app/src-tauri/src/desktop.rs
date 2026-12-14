@@ -2323,7 +2323,19 @@ mod estate_tests {
         std::fs::create_dir(&source).unwrap();
         std::fs::write(
             source.join("message.EML"),
-            "From: fixture@example.com\nSubject: the box is empty.\n\nBody\n",
+            concat!(
+                "From: fixture@example.com\r\nSubject: the box is empty.\r\n",
+                "Content-Type: multipart/mixed; boundary=fixture\r\n\r\n",
+                "--fixture\r\n\r\nBody\r\n",
+                "--fixture\r\nContent-Type: text/plain; name=first.txt\r\n",
+                "Content-Transfer-Encoding: quoted-printable\r\n\r\n",
+                "private=20document=20fixture\r\n",
+                "--fixture\r\nContent-Type: text/plain; name=second.txt\r\n",
+                "Content-Transfer-Encoding: quoted-printable\r\n\r\n",
+                "the=20box=20is=20empty.\r\n",
+                "--fixture\r\nContent-Type: text/plain; name=third.txt\r\n\r\n",
+                "The floor is dry.\r\n--fixture--\r\n",
+            ),
         )
         .unwrap();
         std::fs::write(source.join("empty.csv"), "").unwrap();
@@ -2540,7 +2552,7 @@ mod estate_tests {
                 assert_eq!(page["roots"][0]["state"], "complete", "{page}");
                 assert_eq!(page["totals"]["physical_files"], 5);
                 assert_eq!(page["totals"]["messages"], 1);
-                assert_eq!(page["totals"]["attachments"], 0);
+                assert_eq!(page["totals"]["attachments"], 3);
                 assert!(page["rows"]
                     .as_array()
                     .unwrap()
@@ -2580,7 +2592,8 @@ mod estate_tests {
             local,
         )
         .unwrap();
-        let scan_deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        // The real scanner starts a worker for each selected document and attachment.
+        let scan_deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
         loop {
             let report = invoke(&main, "estate_scan_page", report_args.clone(), local).unwrap();
             assert_eq!(report["run"], scan["job"]);
@@ -2716,9 +2729,29 @@ mod estate_tests {
             let copy = base.join("private-evidence.txt");
             std::fs::write(&copy, canary_bytes).unwrap();
             let alias = source.join(".").join("clean.txt");
+            let attachment = |ordinal| {
+                rows.iter()
+                    .find(|row| row["kind"] == "attachment" && row["ordinal"] == ordinal)
+                    .unwrap()["item_id"]
+                    .clone()
+            };
+            let mandate_sample = stage(attachment(1));
+            let mut mandate_member = mandate_sample.clone();
+            mandate_member["sampleChoice"] = json!({"mode": "none"});
+            let mut evidence_member = stage(attachment(2));
+            evidence_member["sampleChoice"] = json!({"mode": "none"});
             for refusal in [
                 review_with(&clean_args, "1", &alias, &[]).unwrap_err(),
-                review_with(&clean_args, "1", &document, &[copy]).unwrap_err(),
+                review_with(&clean_args, "1", &document, std::slice::from_ref(&copy)).unwrap_err(),
+                review_with(&mandate_member, "1", &document, &[]).unwrap_err(),
+                review_with(&mandate_sample, "1", &document, &[]).unwrap_err(),
+                review_with(
+                    &evidence_member,
+                    "1",
+                    &document,
+                    std::slice::from_ref(&copy),
+                )
+                .unwrap_err(),
             ] {
                 assert!(refusal["reason"].as_str().unwrap().contains(
                     "Private authority or evidence file overlaps the selected package or sample"
@@ -2732,6 +2765,36 @@ mod estate_tests {
                     .parse::<uuid::Uuid>()
                     .is_err()
             }));
+            let mut unrelated = stage(attachment(3));
+            unrelated["authorityRevision"] =
+                review_with(&unrelated, "1", &document, std::slice::from_ref(&copy)).unwrap()
+                    ["stamp"]["revision"]
+                    .clone();
+            std::fs::write(&copy, b"The floor is dry.").unwrap();
+            let refusal =
+                invoke(&main, "estate_stage_review", unrelated.clone(), local).unwrap_err();
+            assert!(refusal["reason"].as_str().unwrap().contains(
+                "Private authority or evidence file overlaps the selected package or sample"
+            ));
+            std::fs::write(&copy, canary_bytes).unwrap();
+            let staged_attachment = invoke(&main, "estate_stage_review", unrelated, local).unwrap();
+            assert_eq!(
+                staged_attachment["member_index"]["members"][0]["name"],
+                "member-000001.txt"
+            );
+            assert_eq!(
+                staged_attachment["review"]["estate"]["sample"]["name"],
+                "sample.txt"
+            );
+            std::fs::write(&copy, b"The floor is dry.").unwrap();
+            let refusal = invoke(
+                &main,
+                "estate_review_accept",
+                json!({"current": staged_attachment["current"]}),
+                local,
+            )
+            .unwrap_err();
+            assert_eq!(refusal["code"], "STALE_GENERATION");
             let mut short_args = clean_args.clone();
             short_args["authorityRevision"] =
                 review_with(&short_args, "1", &document, &[]).unwrap()["stamp"]["revision"].clone();

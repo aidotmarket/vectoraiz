@@ -5301,11 +5301,14 @@ impl ReviewStore {
     }
 
     fn check_private_estate_files(
+        &self,
         db: &Connection,
         mandate: &EstateMandateV1,
         ids: &BTreeSet<i64>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
+        const OVERLAP: &str =
+            "Private authority or evidence file overlaps the selected package or sample";
         let document = fs::canonicalize(&mandate.document_ref)?;
         let mut hashes = BTreeMap::from([(
             check_regular(&document)?.len(),
@@ -5323,22 +5326,38 @@ impl ReviewStore {
         }
         let mut sources = BTreeSet::new();
         for id in ids {
-            let (root, row) =
-                Self::estate_physical_source(db, *id)?.ok_or(ListingError::StaleGeneration)?;
-            sources.insert(fs::canonicalize(estate::physical_source_path(
-                &root, &row,
-            )?)?);
-        }
-        for source in sources {
             check()?;
-            ensure!(
-                !paths.contains(&source),
-                "Private authority or evidence file overlaps the selected package or sample"
-            );
-            if let Some(hashes) = hashes.get(&fs::metadata(&source)?.len()) {
+            let (root, physical) =
+                Self::estate_physical_source(db, *id)?.ok_or(ListingError::StaleGeneration)?;
+            let source = fs::canonicalize(estate::physical_source_path(&root, &physical)?)?;
+            if !sources.contains(&source) {
+                ensure!(!paths.contains(&source), "{OVERLAP}");
+                if let Some(hashes) = hashes.get(&fs::metadata(&source)?.len()) {
+                    ensure!(
+                        !hashes.contains(hash_file_checked(&source, check)?.sha256.as_str()),
+                        "{OVERLAP}"
+                    );
+                }
+                sources.insert(source);
+            }
+            if physical.item_id != *id {
+                let child: Row = db.query_row(
+                    "SELECT payload FROM inventory_rows WHERE item_id=?1",
+                    [id],
+                    |r| serde_json::from_str(&r.get::<_, String>(0)?).map_err(estate_conversion),
+                )?;
+                let (size, digest) = estate::decoded_child_digest(
+                    &root,
+                    &physical,
+                    &child,
+                    Some(&self.root),
+                    check,
+                )?;
                 ensure!(
-                    !hashes.contains(hash_file_checked(&source, check)?.sha256.as_str()),
-                    "Private authority or evidence file overlaps the selected package or sample"
+                    !hashes
+                        .get(&size)
+                        .is_some_and(|hashes| hashes.contains(&digest)),
+                    "{OVERLAP}"
                 );
             }
         }
@@ -5526,7 +5545,7 @@ impl ReviewStore {
             "The reviewed authority document hash has changed"
         );
         self.check_mandate_scope(&db, &mandate, check)?;
-        Self::check_private_estate_files(&db, &mandate, ids, check)?;
+        self.check_private_estate_files(&db, &mandate, ids, check)?;
         let withdrawal = self.estate_withdrawal_path(&mandate)?;
         let evidence = AuthorityEvidence {
             mandate,
@@ -5776,7 +5795,7 @@ impl ReviewStore {
             return Err(ListingError::StaleGeneration.into());
         }
         self.check_mandate_scope(db, mandate, check)?;
-        Self::check_private_estate_files(db, mandate, &evidence.selected, check)?;
+        self.check_private_estate_files(db, mandate, &evidence.selected, check)?;
         // A withdrawal or replacement can race with the filesystem checks.
         let latest = Self::read_estate_authority(db, true)?;
         ensure!(
