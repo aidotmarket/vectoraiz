@@ -30,13 +30,13 @@ pub struct EstateScopeEntry {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct EstateMandateV1 {
+pub struct EstateMandateV1<S = BTreeSet<EstateScopeEntry>> {
     pub role: AuthorityRole,
     pub authority_statement: String,
     pub estate_id: String,
     pub estate_name: String,
     pub seller_name: String,
-    pub scope: BTreeSet<EstateScopeEntry>,
+    pub scope: S,
     #[serde(deserialize_with = "date_only")]
     pub valid_from: NaiveDate,
     #[serde(default, deserialize_with = "optional_date_only")]
@@ -50,8 +50,8 @@ pub struct EstateMandateV1 {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct EstateCustodyEntry {
-    pub source: EstateScopeEntry,
+pub struct EstateCustodyEntry<S = EstateScopeEntry> {
+    pub source: S,
     pub received_on: NaiveDate,
     pub action: String,
     pub actor: String,
@@ -84,8 +84,42 @@ pub struct EstateAuthorityReview {
 
 #[derive(Serialize)]
 pub struct EstateAuthorityScope {
-    pub scope: BTreeSet<EstateScopeEntry>,
+    pub scope_ref: Uuid,
+    pub source_count: usize,
+    pub item_count: usize,
+    pub child_count: usize,
     pub document_sha256: Sha256,
+}
+
+impl EstateMandateV1<Uuid> {
+    pub(crate) fn resolve(self, scope: BTreeSet<EstateScopeEntry>) -> EstateMandateV1 {
+        EstateMandateV1 {
+            role: self.role,
+            authority_statement: self.authority_statement,
+            estate_id: self.estate_id,
+            estate_name: self.estate_name,
+            seller_name: self.seller_name,
+            scope,
+            valid_from: self.valid_from,
+            last_valid_day: self.last_valid_day,
+            document_sha256: self.document_sha256,
+            document_ref: self.document_ref,
+            evidence_refs: self.evidence_refs,
+            scope_and_basis_attested: self.scope_and_basis_attested,
+        }
+    }
+}
+
+impl EstateCustodyEntry<usize> {
+    pub(crate) fn resolve(self, source: EstateScopeEntry) -> EstateCustodyEntry {
+        EstateCustodyEntry {
+            source,
+            received_on: self.received_on,
+            action: self.action,
+            actor: self.actor,
+            recorded_at: self.recorded_at,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]

@@ -1,8 +1,13 @@
 import {useState} from "react";
 import {invoke} from "@tauri-apps/api/core";
 
-type ScopeEntry = {kind: "source" | "item" | "child"; id: number; revision: string};
-type Scope = {scope: ScopeEntry[]; document_sha256: string};
+type Scope = {
+  scope_ref: string;
+  source_count: number;
+  item_count: number;
+  child_count: number;
+  document_sha256: string;
+};
 
 export type EstateMandate = {
   role: "administrator" | "liquidator" | "trustee" | "broker";
@@ -10,7 +15,7 @@ export type EstateMandate = {
   estate_id: string;
   estate_name: string;
   seller_name: string;
-  scope: ScopeEntry[];
+  scope: string;
   valid_from: string;
   last_valid_day: string | null;
   document_sha256: string;
@@ -20,7 +25,7 @@ export type EstateMandate = {
 };
 
 export type EstateCustodyEntry = {
-  source: ScopeEntry;
+  source: number;
   received_on: string;
   action: string;
   actor: string;
@@ -33,9 +38,10 @@ const initial = {
   role: "administrator" as EstateMandate["role"],
 };
 
-export function EstateAuthority({generation, itemIds, disabled, onReview, onError}: {
+export function EstateAuthority({generation, itemIds, sourceLabels, disabled, onReview, onError}: {
   generation: string;
   itemIds: number[];
+  sourceLabels: string[];
   disabled: boolean;
   onReview: (mandate: EstateMandate, records: EstateCustodyEntry[]) => void;
   onError: (cause: unknown) => void;
@@ -47,10 +53,10 @@ export function EstateAuthority({generation, itemIds, disabled, onReview, onErro
   const [checking, setChecking] = useState(false);
   const key = JSON.stringify([generation, itemIds, values.document_ref]);
   const reviewed = scope?.key === key ? scope.value : undefined;
-  const sources = reviewed?.scope.filter(entry => entry.kind === "source") ?? [];
+  const sources = Array.from({length: reviewed?.source_count ?? 0}, (_, source) => source);
   const ready = reviewed && attested && values.estate_id.trim() && values.estate_name.trim()
     && values.seller_name.trim() && values.authority_statement.trim() && values.valid_from
-    && sources.every(source => custody[source.id]?.received_on && custody[source.id]?.action.trim());
+    && sources.every(source => custody[source]?.received_on && custody[source]?.action.trim());
 
   function field<K extends keyof typeof initial>(name: K, value: (typeof initial)[K]) {
     setValues(previous => ({...previous, [name]: value}));
@@ -66,6 +72,7 @@ export function EstateAuthority({generation, itemIds, disabled, onReview, onErro
     setChecking(true);
     setAttested(false);
     setScope(undefined);
+    setCustody({});
     try {
       const value = await invoke<Scope>("estate_authority_scope", {
         generation, itemIds, documentRef: values.document_ref.trim(),
@@ -85,13 +92,13 @@ export function EstateAuthority({generation, itemIds, disabled, onReview, onErro
     onReview({
       ...mandate,
       document_ref: values.document_ref.trim(),
-      scope: reviewed.scope,
+      scope: reviewed.scope_ref,
       last_valid_day: values.last_valid_day || null,
       document_sha256: reviewed.document_sha256,
       evidence_refs: evidence.split(/\r?\n/).map(path => path.trim()).filter(Boolean),
       scope_and_basis_attested: true,
     }, sources.map(source => ({
-      source, ...custody[source.id], actor: values.seller_name, recorded_at,
+      source, ...custody[source], actor: values.seller_name, recorded_at,
     })));
   }
 
@@ -119,18 +126,14 @@ export function EstateAuthority({generation, itemIds, disabled, onReview, onErro
     </button>
     {reviewed && <>
       <p>Document SHA-256 <code>{reviewed.document_sha256}</code></p>
-      <details>
-        <summary>Covered inventory revisions</summary>
-        <ul>{reviewed.scope.map(entry => <li key={JSON.stringify(entry)}>
-          {entry.kind} {entry.id} · <code>{entry.revision}</code>
-        </li>)}</ul>
-      </details>
-      {sources.map(source => <fieldset key={source.id} className="stack">
-        <legend>Source {source.id} custody</legend>
-        <label>Date received<input type="date" value={custody[source.id]?.received_on ?? ""}
-          onChange={event => custodyField(source.id, "received_on", event.target.value)} /></label>
-        <label>Custody action, transformation or exclusion<textarea value={custody[source.id]?.action ?? ""}
-          onChange={event => custodyField(source.id, "action", event.target.value)} /></label>
+      <p>Scope covers {reviewed.source_count} sources, {reviewed.item_count} items and {reviewed.child_count} child entries.</p>
+      {sources.map(source => <fieldset key={source} className="stack">
+        <legend>Source {source + 1} custody</legend>
+        {sourceLabels[source] && <p>Includes {sourceLabels[source]}</p>}
+        <label>Date received (UTC)<input type="date" value={custody[source]?.received_on ?? ""}
+          onChange={event => custodyField(source, "received_on", event.target.value)} /></label>
+        <label>Custody action, transformation or exclusion<textarea value={custody[source]?.action ?? ""}
+          onChange={event => custodyField(source, "action", event.target.value)} /></label>
       </fieldset>)}
       <label><input type="checkbox" checked={attested} onChange={event => setAttested(event.target.checked)} />
         I attest that the reviewed mandate covers this scope and that any retained personal data has a recorded disclosure basis.

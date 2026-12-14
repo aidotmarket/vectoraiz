@@ -135,7 +135,7 @@ mod tests {
             let policy = ListingPolicy::new(std::sync::Arc::new(Fixed(managed)));
             let mandate = serde_json::from_value(serde_json::json!({
                 "role":"broker", "authority_statement":"Reviewed mandate.", "estate_id":"id",
-                "estate_name":"estate", "seller_name":"seller", "scope":[],
+                "estate_name":"estate", "seller_name":"seller", "scope":id,
                 "valid_from":"2020-01-01", "last_valid_day":null, "document_ref":"/missing",
                 "document_sha256":hash, "scope_and_basis_attested":true
             }))
@@ -206,8 +206,8 @@ pub fn estate_review_authority(
     policy: &ListingPolicy,
     store: &ReviewStore,
     generation: uuid::Uuid,
-    mandate: EstateMandateV1,
-    disclosure_records: Vec<EstateCustodyEntry>,
+    mandate: EstateMandateV1<uuid::Uuid>,
+    custody_records: Vec<EstateCustodyEntry<usize>>,
     inputs: &EstateReviewInputs,
     runtime: &Path,
 ) -> anyhow::Result<EstateAuthorityReview> {
@@ -215,7 +215,7 @@ pub fn estate_review_authority(
     store.review_estate_authority(
         generation,
         mandate,
-        disclosure_records,
+        custody_records,
         inputs,
         runtime,
         &|| Ok(lease.check(policy)?),

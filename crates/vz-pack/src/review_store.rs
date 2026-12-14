@@ -395,6 +395,8 @@ pub struct TransferIntent {
 /// index trees. Owner-only Unix modes are enforced.
 pub struct ReviewStore {
     root: PathBuf,
+    #[cfg(test)]
+    clock: std::sync::Mutex<Option<chrono::DateTime<chrono::Utc>>>,
 }
 
 impl ReviewStore {
@@ -402,13 +404,27 @@ impl ReviewStore {
         private_directory(root)?;
         Ok(Self {
             root: fs::canonicalize(root)?,
+            #[cfg(test)]
+            clock: Default::default(),
         })
     }
 
     pub(crate) fn open_existing(root: &Path) -> Result<Self> {
         let root = plain_directory(root).map_err(missing_review)?;
         check_private(&root)?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            #[cfg(test)]
+            clock: Default::default(),
+        })
+    }
+
+    fn estate_now(&self) -> chrono::DateTime<chrono::Utc> {
+        #[cfg(test)]
+        if let Some(now) = *self.clock.lock().unwrap() {
+            return now;
+        }
+        chrono::Utc::now()
     }
 
     /// Acquire a policy lease BEFORE the cross-process per-pack mutex. Policy
@@ -1046,7 +1062,9 @@ impl PackReview<'_> {
     pub fn accept(&self, current: &CurrentReview) -> Result<ListingReview> {
         let generation = self.validate(current, false)?;
         let receipt = self.generation_path(current).join("accepted.json");
-        if !receipt.try_exists()? {
+        if let GenerationBinding::Estate(binding) = &generation.binding {
+            self.write_estate_acceptance(current, binding, &receipt)?;
+        } else if !receipt.try_exists()? {
             write_json(&receipt, &current.review_hash)?;
         }
         if let Err(error) = self.lease.check(self.policy) {
@@ -3783,8 +3801,11 @@ impl ReviewStore {
             tx.execute_batch(ESTATE_AUTHORITY_SCHEMA)?;
             tx.execute(
                 "UPDATE estate_authority_v1 SET invalidated=1
-                 WHERE ?1=0 OR EXISTS (SELECT 1 FROM json_each(record,'$.evidence.selected')
-                                       WHERE value=?1)",
+                 WHERE ?1=0 OR EXISTS (SELECT 1 FROM json_each(COALESCE(
+                     (SELECT h.record FROM estate_authority_current_v1 c
+                      JOIN estate_authority_history_v1 h USING(revision) WHERE c.singleton=1),
+                     record
+                 ), '$.evidence.selected') WHERE value=?1)",
                 [item_id],
             )?;
         }
@@ -4217,18 +4238,15 @@ fn estate_scan_decisions_round_trip_independent_targets_and_authored_fields() {
         let mandate = serde_json::from_value(serde_json::json!({
             "role":"broker", "authority_statement":"Reviewed mandate.", "estate_id":estate_id,
             "estate_name":"private estate name", "seller_name":"private seller name",
-            "scope":scope.scope, "valid_from":"2020-01-01", "last_valid_day":null,
+            "scope":scope.scope_ref, "valid_from":"2020-01-01", "last_valid_day":null,
             "document_ref":document, "document_sha256":hash,"scope_and_basis_attested":true,
         }))
         .unwrap();
-        let custody = scope
-            .scope
-            .iter()
-            .filter(|entry| entry.kind == EstateScopeKind::Source)
-            .map(|entry| EstateCustodyEntry {
-                source: entry.clone(),
+        let custody = (0..scope.source_count)
+            .map(|source| EstateCustodyEntry {
+                source,
                 received_on: "2020-01-01".parse().unwrap(),
-                action: "received".into(),
+                action: format!("received for {estate_id}"),
                 actor: "reviewer".into(),
                 recorded_at: "2020-01-01T00:00:00Z".parse().unwrap(),
             })
@@ -4239,30 +4257,145 @@ fn estate_scan_decisions_round_trip_independent_targets_and_authored_fields() {
     let incorrect = crate::estate_pack::hash(b"different document").unwrap();
     assert!(review("private-estate", &incorrect, &inputs).is_err());
     let first = review("private-estate", hash, &inputs).unwrap();
-    assert!(review("another-estate", hash, &inputs).is_err());
+    let corrected = review("corrected-estate", hash, &inputs).unwrap();
     let candidates = store
         .estate_candidates(generation, &inputs.selection.item_ids, &runtime, &|| Ok(()))
         .unwrap();
     let staged = |revision, inputs: &EstateReviewInputs| {
         store.estate_authority_for_stage(generation, revision, inputs, &candidates, &|| Ok(()))
     };
-    assert!(staged(&first.stamp.revision, &inputs).is_ok());
-    inputs.card_edits.description.push_str("edited");
     assert!(staged(&first.stamp.revision, &inputs).is_err());
+    let latest = staged(&corrected.stamp.revision, &inputs).unwrap();
+    assert_eq!(latest.evidence.mandate.estate_id, "corrected-estate");
+    for (revision, action) in [
+        (&first.stamp.revision, "received for private-estate"),
+        (&corrected.stamp.revision, "received for corrected-estate"),
+    ] {
+        let record: String = db
+            .query_row(
+                "SELECT record FROM estate_authority_history_v1 WHERE revision=?1",
+                [revision.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let record: LocalAuthority = serde_json::from_str(&record).unwrap();
+        assert_eq!(&record.review.stamp.revision, revision);
+        assert_eq!(record.evidence.custody[0].action, action);
+        assert_eq!(record.evidence.custody[0].actor, "reviewer");
+        assert_eq!(
+            record.evidence.custody[0].received_on.to_string(),
+            "2020-01-01"
+        );
+    }
+    db.execute("UPDATE inventory_roots SET revision='edited-revision'", [])
+        .unwrap();
+    let error = store
+        .check_mandate_scope(&db, &latest.evidence.mandate, &|| Ok(()))
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "The mandate contains an unknown inventory revision"
+    );
+    let original = latest
+        .evidence
+        .mandate
+        .scope
+        .iter()
+        .find(|e| e.kind == EstateScopeKind::Source)
+        .unwrap();
+    db.execute(
+        "UPDATE inventory_roots SET revision=?1 WHERE root_id=?2",
+        params![original.revision, original.id],
+    )
+    .unwrap();
+    inputs.card_edits.description.push_str("edited");
+    assert!(staged(&corrected.stamp.revision, &inputs).is_err());
     inputs.card_edits.description.clear();
     inputs.sample_choice = crate::estate_pack::SampleChoice::Standalone {
         item_id: item.item_id,
         table: None,
     };
-    assert!(staged(&first.stamp.revision, &inputs).is_err());
+    assert!(staged(&corrected.stamp.revision, &inputs).is_err());
     inputs.sample_choice = crate::estate_pack::SampleChoice::None;
     inputs.selection.item_ids.insert(5000);
-    assert!(staged(&first.stamp.revision, &inputs).is_err());
+    assert!(staged(&corrected.stamp.revision, &inputs).is_err());
     inputs.selection.item_ids.remove(&5000);
     fs::write(&document, b"private mandate edit!").unwrap();
-    assert!(staged(&first.stamp.revision, &inputs).is_err());
+    assert!(staged(&corrected.stamp.revision, &inputs).is_err());
     fs::write(&document, b"private mandate bytes").unwrap();
-    assert!(staged(&first.stamp.revision, &inputs).is_err());
+    assert!(staged(&corrected.stamp.revision, &inputs).is_err());
+    if crate::listing_policy::estate_broker_preview_on() {
+        let policy = crate::listing_policy::system();
+        let stage_fixture =
+            |authority: EstateAuthorityReview, change: fn(&mut crate::estate_pack::DataCard)| {
+                let candidates = store
+                    .estate_candidates(generation, &inputs.selection.item_ids, &runtime, &|| Ok(()))
+                    .unwrap();
+                frozen_estate_authority_fixture(
+                    &store, policy, generation, &runtime, candidates, authority, change,
+                )
+            };
+        let destination = temp.path().canonicalize().unwrap().join("destination");
+        fs::create_dir(&destination).unwrap();
+        use crate::listing_commands::{
+            estate_accept, estate_load, estate_transfer, EstateDestination,
+        };
+        for invalid_now in [
+            "2019-12-31T23:59:59Z".parse().unwrap(),
+            store
+                .estate_now()
+                .checked_add_months(chrono::Months::new(13))
+                .unwrap(),
+        ] {
+            for transfer in [false, true] {
+                let authority = review("private-estate", hash, &inputs).unwrap();
+                let staged = stage_fixture(authority, |_| {});
+                assert!(estate_load(policy, &store, &staged).is_ok());
+                if transfer {
+                    estate_accept(policy, &store, &staged).unwrap();
+                }
+                *store.clock.lock().unwrap() = Some(invalid_now);
+                let error = if transfer {
+                    estate_transfer(
+                        policy,
+                        &store,
+                        &staged,
+                        EstateDestination::Package {
+                            directory: destination.clone(),
+                        },
+                    )
+                    .unwrap_err()
+                } else {
+                    estate_accept(policy, &store, &staged).err().unwrap()
+                };
+                *store.clock.lock().unwrap() = None;
+                assert_eq!(
+                    error.downcast_ref::<ListingError>(),
+                    Some(&ListingError::StaleGeneration)
+                );
+                assert!(fs::read_dir(&destination).unwrap().next().is_none());
+            }
+        }
+        let authority = review("private-estate", hash, &inputs).unwrap();
+        for change in [
+            (|card: &mut crate::estate_pack::DataCard| {
+                card.role = crate::estate_pack::AuthorityRole::Trustee
+            }) as fn(&mut _),
+            |card| card.authority_statement.push('.'),
+            |card| {
+                card.authority_document_sha256 = crate::estate_pack::hash(b"tampered hash").unwrap()
+            },
+        ] {
+            let staged = stage_fixture(authority.clone(), change);
+            assert_eq!(
+                estate_load(policy, &store, &staged)
+                    .err()
+                    .unwrap()
+                    .downcast_ref::<ListingError>(),
+                Some(&ListingError::StaleGeneration)
+            );
+        }
+    }
     let fresh = review("private-estate", hash, &inputs).unwrap();
     assert!(staged(&fresh.stamp.revision, &inputs).is_ok());
     let sample_target = EstateReleaseTarget {
@@ -4438,6 +4571,117 @@ fn estate_scan_decisions_round_trip_independent_targets_and_authored_fields() {
             .state,
         "stale"
     );
+}
+
+#[cfg(unix)]
+#[cfg(test)]
+fn frozen_estate_authority_fixture(
+    store: &ReviewStore,
+    policy: &ListingPolicy,
+    inventory_generation: Uuid,
+    runtime: &Path,
+    candidates: Vec<EstateCandidate>,
+    authority: EstateAuthorityReview,
+    change: fn(&mut crate::estate_pack::DataCard),
+) -> CurrentReview {
+    use crate::estate_pack::{
+        DataCard, EstateLedger, EstateProfile, SampleCommitment, ScanOutcome, ZIP_NAME,
+    };
+
+    let pack_id = Uuid::new_v4();
+    let scan_run = candidates[0].scan.run;
+    let ledger = EstateLedger {
+        pack_id,
+        members: vec![],
+        sample: None,
+        sample_transform_count: 0,
+        identity_terms: vec![],
+    };
+    let mut card = DataCard {
+        version: 1,
+        description: String::new(),
+        source_description: String::new(),
+        document_count: 0,
+        table_count: 0,
+        derived_bytes: 0,
+        date_from: None,
+        date_until: None,
+        formats: BTreeSet::new(),
+        scan_outcome: ScanOutcome::NoFindings,
+        finding_categories: BTreeSet::new(),
+        findings: 0,
+        redactions: 0,
+        exclusions: 0,
+        retentions: 0,
+        csv_transform_rule: crate::estate_csv::RULE.into(),
+        csv_transform_count: 0,
+        role: authority.stamp.role,
+        authority_statement: authority.stamp.authority_statement.clone(),
+        authority_document_sha256: authority.stamp.authority_document_sha256.clone(),
+    };
+    change(&mut card);
+    let payload = store.work_directory().unwrap();
+    let work = store.work_directory().unwrap();
+    let mut zip = crate::estate_pack::write_zip(
+        tempfile::tempfile_in(work.path()).unwrap(),
+        work.path(),
+        &card,
+        &ledger.index(),
+        &|| Ok(()),
+    )
+    .unwrap();
+    let zip = crate::estate_pack::stage_zip(&mut zip, &payload.path().join(ZIP_NAME), &|| Ok(()))
+        .unwrap();
+    let profile = EstateProfile {
+        inventory_generation,
+        scan_run,
+        projection_version: candidates[0].scan.revision.projection_version,
+        authority_revision: authority.stamp.revision.clone(),
+        authority_validity: Some(authority.mandate.clone()),
+        selection_sha256: digest(
+            &candidates
+                .iter()
+                .map(|candidate| candidate.row.item_id)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap(),
+        local_manifest_sha256: digest(&ledger).unwrap(),
+        zip: zip.into(),
+        card,
+        sample: SampleCommitment::None,
+    };
+    let binding = EstateBinding {
+        authority: Some(authority),
+        inventory_generation,
+        scan_run,
+        scanner_resource: runtime.to_owned(),
+        items: candidates
+            .into_iter()
+            .map(|candidate| candidate.binding)
+            .collect(),
+        destination_scope: None,
+    };
+    let review = ListingReview {
+        schema_version: crate::review::ReviewVersion::V1,
+        pack_id,
+        estate: Some(profile),
+        staged_artifacts: vec![],
+        metadata_inventory_schema_version: 1,
+        metadata_inventory: vec![],
+        projection_inventory: vec![],
+        source_revision: String::from(digest(&binding.items).unwrap()),
+        index_revision: scan_run.to_string(),
+        embedding_recipe_sha256: crate::estate_pack::hash(b"fixture").unwrap(),
+        warnings: vec![],
+        exclusions: vec![],
+        accepted_review_hash: None,
+        completed_transfer_fingerprint: None,
+    };
+    store
+        .lock(policy, pack_id)
+        .unwrap()
+        .freeze_estate(binding, review, payload.path(), &ledger, &|| Ok(()))
+        .unwrap()
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -5023,6 +5267,20 @@ const ESTATE_AUTHORITY_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS estate_authority_v1 (
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), estate_id TEXT NOT NULL,
         key BLOB NOT NULL, record TEXT, invalidated INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS estate_authority_scope_v1 (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1), reference TEXT NOT NULL,
+        commitment TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS estate_authority_history_v1 (
+        revision TEXT PRIMARY KEY, record TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS estate_authority_current_v1 (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        revision TEXT NOT NULL REFERENCES estate_authority_history_v1(revision)
+    );
+    CREATE TABLE IF NOT EXISTS estate_acceptance_v1 (
+        pack TEXT NOT NULL, generation TEXT NOT NULL, PRIMARY KEY(pack,generation)
     );";
 
 impl ReviewStore {
@@ -5040,6 +5298,51 @@ impl ReviewStore {
         plain_directory(parent)?;
         ensure!(hash.size > 0, "The authority document is empty");
         Ok(hash.sha256)
+    }
+
+    fn check_private_estate_files(
+        db: &Connection,
+        mandate: &EstateMandateV1,
+        ids: &BTreeSet<i64>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        let document = fs::canonicalize(&mandate.document_ref)?;
+        let mut hashes = BTreeMap::from([(
+            check_regular(&document)?.len(),
+            BTreeSet::from([mandate.document_sha256.as_str().to_owned()]),
+        )]);
+        let mut paths = BTreeSet::from([document]);
+        for path in &mandate.evidence_refs {
+            let path = fs::canonicalize(path).context("Could not verify local estate evidence")?;
+            let hash = hash_file_checked(&path, check)?;
+            hashes
+                .entry(hash.size)
+                .or_default()
+                .insert(String::from(hash.sha256));
+            paths.insert(path);
+        }
+        let mut sources = BTreeSet::new();
+        for id in ids {
+            let (root, row) =
+                Self::estate_physical_source(db, *id)?.ok_or(ListingError::StaleGeneration)?;
+            sources.insert(fs::canonicalize(estate::physical_source_path(
+                &root, &row,
+            )?)?);
+        }
+        for source in sources {
+            check()?;
+            ensure!(
+                !paths.contains(&source),
+                "Private authority or evidence file overlaps the selected package or sample"
+            );
+            if let Some(hashes) = hashes.get(&fs::metadata(&source)?.len()) {
+                ensure!(
+                    !hashes.contains(hash_file_checked(&source, check)?.sha256.as_str()),
+                    "Private authority or evidence file overlaps the selected package or sample"
+                );
+            }
+        }
+        Ok(())
     }
 
     fn estate_scope(db: &Connection, ids: &BTreeSet<i64>) -> Result<BTreeSet<EstateScopeEntry>> {
@@ -5099,12 +5402,34 @@ impl ReviewStore {
             check()?;
             self.check_estate_scan_source(&db, id)?;
         }
-        let result = EstateAuthorityScope {
-            scope: Self::estate_scope(&db, ids)?,
-            document_sha256: Self::estate_document_hash(document, check)?,
-        };
+        let scope = Self::estate_scope(&db, ids)?;
+        let document_sha256 = Self::estate_document_hash(document, check)?;
+        let scope_ref = Uuid::new_v4();
+        let commitment = digest(&(ids, &scope, document, &document_sha256))?;
         check()?;
-        Ok(result)
+        db.execute_batch(ESTATE_AUTHORITY_SCHEMA)?;
+        db.execute(
+            "INSERT INTO estate_authority_scope_v1 VALUES (1,?1,?2)
+             ON CONFLICT(singleton) DO UPDATE SET reference=excluded.reference,
+               commitment=excluded.commitment",
+            params![scope_ref.to_string(), commitment.as_str()],
+        )?;
+        Ok(EstateAuthorityScope {
+            scope_ref,
+            source_count: scope
+                .iter()
+                .filter(|e| e.kind == EstateScopeKind::Source)
+                .count(),
+            item_count: scope
+                .iter()
+                .filter(|e| e.kind == EstateScopeKind::Item)
+                .count(),
+            child_count: scope
+                .iter()
+                .filter(|e| e.kind == EstateScopeKind::Child)
+                .count(),
+            document_sha256,
+        })
     }
 
     fn authority_scan(candidates: &[EstateCandidate]) -> Result<Sha256> {
@@ -5117,10 +5442,18 @@ impl ReviewStore {
     }
 
     fn read_estate_authority(db: &Connection, active: bool) -> Result<LocalAuthority> {
-        let record: Option<String> = db.query_row(
-            "SELECT record FROM estate_authority_v1 WHERE singleton=1 AND (?1=0 OR invalidated=0)",
-            [active], |r| r.get(0),
-        ).optional().context(ListingError::StaleGeneration)?.flatten();
+        let record: Option<String> = db
+            .query_row(
+                "SELECT COALESCE(h.record, a.record) FROM estate_authority_v1 a
+             LEFT JOIN estate_authority_current_v1 c USING(singleton)
+             LEFT JOIN estate_authority_history_v1 h USING(revision)
+             WHERE a.singleton=1 AND (?1=0 OR a.invalidated=0)",
+                [active],
+                |r| r.get(0),
+            )
+            .optional()
+            .context(ListingError::StaleGeneration)?
+            .flatten();
         Ok(serde_json::from_str(
             &record.ok_or(ListingError::StaleGeneration)?,
         )?)
@@ -5130,8 +5463,8 @@ impl ReviewStore {
     pub(crate) fn review_estate_authority(
         &self,
         generation: Uuid,
-        mandate: EstateMandateV1,
-        custody: Vec<EstateCustodyEntry>,
+        mandate: EstateMandateV1<Uuid>,
+        custody: Vec<EstateCustodyEntry<usize>>,
         inputs: &EstateReviewInputs,
         runtime: &Path,
         check: &dyn Fn() -> Result<()>,
@@ -5167,14 +5500,33 @@ impl ReviewStore {
         }
         let mut db = self.open_estate_database(generation)?;
         let scope = Self::estate_scope(&db, ids)?;
-        let now = chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp(), 0)
+        let scope_ref = mandate.scope;
+        let scope_commitment =
+            digest(&(ids, &scope, &mandate.document_ref, &mandate.document_sha256))?;
+        let sources: Vec<_> = scope
+            .iter()
+            .filter(|entry| entry.kind == EstateScopeKind::Source)
+            .cloned()
+            .collect();
+        let custody = custody
+            .into_iter()
+            .map(|entry| {
+                let source = sources
+                    .get(entry.source)
+                    .context("Unknown custody source in the reviewed scope")?;
+                Ok(entry.resolve(source.clone()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mandate = mandate.resolve(scope);
+        let now = chrono::DateTime::from_timestamp(self.estate_now().timestamp(), 0)
             .context("Invalid UTC clock")?;
-        mandate.validate(&scope, &custody, now)?;
+        mandate.validate(&mandate.scope, &custody, now)?;
         ensure!(
             mandate.document_sha256 == Self::estate_document_hash(&mandate.document_ref, check)?,
             "The reviewed authority document hash has changed"
         );
         self.check_mandate_scope(&db, &mandate, check)?;
+        Self::check_private_estate_files(&db, &mandate, ids, check)?;
         let withdrawal = self.estate_withdrawal_path(&mandate)?;
         let evidence = AuthorityEvidence {
             mandate,
@@ -5186,6 +5538,17 @@ impl ReviewStore {
         };
         db.execute_batch(ESTATE_AUTHORITY_SCHEMA)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let reference: Option<String> = tx
+            .query_row(
+                "SELECT commitment FROM estate_authority_scope_v1 WHERE reference=?1",
+                [scope_ref.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        ensure!(
+            reference.as_deref() == Some(scope_commitment.as_str()),
+            ListingError::StaleGeneration
+        );
         let current_candidates = ids
             .iter()
             .map(|&id| Self::read_estate_candidate(&tx, generation, id, runtime))
@@ -5201,15 +5564,26 @@ impl ReviewStore {
             "INSERT OR IGNORE INTO estate_authority_v1(singleton,estate_id,key) VALUES (1,?1,?2)",
             params![evidence.mandate.estate_id, key.as_slice()],
         )?;
-        let (estate_id, key): (String, Vec<u8>) = tx.query_row(
-            "SELECT estate_id,key FROM estate_authority_v1 WHERE singleton=1",
+        let (estate_id, key, legacy): (String, Vec<u8>, Option<String>) = tx.query_row(
+            "SELECT estate_id,key,record FROM estate_authority_v1 WHERE singleton=1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        ensure!(
-            estate_id == evidence.mandate.estate_id,
-            "The inventory is already bound to another estate"
-        );
+        if estate_id != evidence.mandate.estate_id {
+            let accepted = self.estate_has_acceptance(&tx)?
+                || (legacy.is_some() && self.estate_has_legacy_acceptance(generation)?);
+            ensure!(
+                !accepted,
+                "The inventory is already bound to another estate"
+            );
+        }
+        if let Some(legacy) = legacy {
+            let previous: LocalAuthority = serde_json::from_str(&legacy)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO estate_authority_history_v1 VALUES (?1,?2)",
+                params![previous.review.stamp.revision.as_str(), legacy],
+            )?;
+        }
         ensure!(
             !withdrawal.try_exists()?,
             "The estate mandate was withdrawn"
@@ -5220,12 +5594,77 @@ impl ReviewStore {
             evidence,
         };
         tx.execute(
-            "UPDATE estate_authority_v1 SET record=?1,invalidated=0 WHERE singleton=1",
-            [serde_json::to_string(&record)?],
+            "INSERT INTO estate_authority_history_v1 VALUES (?1,?2)",
+            params![
+                review.stamp.revision.as_str(),
+                serde_json::to_string(&record)?
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO estate_authority_current_v1 VALUES (1,?1)
+             ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision",
+            [review.stamp.revision.as_str()],
+        )?;
+        tx.execute(
+            "UPDATE estate_authority_v1 SET estate_id=?1,invalidated=0 WHERE singleton=1",
+            [&record.evidence.mandate.estate_id],
         )?;
         check()?;
         tx.commit()?;
         Ok(review)
+    }
+
+    fn estate_has_acceptance(&self, db: &Connection) -> Result<bool> {
+        let mut rows = db.prepare("SELECT pack,generation FROM estate_acceptance_v1")?;
+        let mut rows = rows.query([])?;
+        while let Some(row) = rows.next()? {
+            let pack: String = row.get(0)?;
+            let generation: String = row.get(1)?;
+            if self
+                .root
+                .join(pack)
+                .join(generation)
+                .join("accepted.json")
+                .try_exists()?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn estate_has_legacy_acceptance(&self, inventory_generation: Uuid) -> Result<bool> {
+        // The original preview wrote the receipt directly to the pack, with no
+        // inventory-side index. Consult those receipts before rebinding it.
+        for pack in fs::read_dir(&self.root)? {
+            let pack = pack?;
+            if pack.file_name().to_string_lossy().parse::<Uuid>().is_err()
+                || !pack.file_type()?.is_dir()
+            {
+                continue;
+            }
+            for generation in fs::read_dir(pack.path())? {
+                let generation = generation?;
+                let path = generation.path();
+                if generation
+                    .file_name()
+                    .to_string_lossy()
+                    .parse::<Uuid>()
+                    .is_err()
+                    || !generation.file_type()?.is_dir()
+                    || !path.join("accepted.json").try_exists()?
+                {
+                    continue;
+                }
+                let pack: Generation = read_json(&path.join("generation.json"))?;
+                if matches!(pack.binding, GenerationBinding::Estate(binding)
+                    if binding.inventory_generation == inventory_generation)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     pub(crate) fn withdraw_estate_authority(
@@ -5235,6 +5674,7 @@ impl ReviewStore {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         let mut db = self.open_estate_database(generation)?;
+        db.execute_batch(ESTATE_AUTHORITY_SCHEMA)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let record = Self::read_estate_authority(&tx, false)?;
         ensure!(
@@ -5305,8 +5745,10 @@ impl ReviewStore {
         &self,
         db: &Connection,
         expected: &Sha256,
+        now: &dyn Fn() -> chrono::DateTime<chrono::Utc>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<LocalAuthority> {
+        db.execute_batch(ESTATE_AUTHORITY_SCHEMA)?;
         let record = Self::read_estate_authority(db, true)?;
         let evidence = &record.evidence;
         let mandate = &evidence.mandate;
@@ -5319,20 +5761,22 @@ impl ReviewStore {
             .as_ref()
             == Some(&mandate.document_sha256)
             && !self.estate_withdrawal_path(mandate)?.try_exists()?
-            && mandate
-                .check_time(evidence.confirmed_at, chrono::Utc::now())
-                .is_ok();
+            && mandate.check_time(evidence.confirmed_at, now()).is_ok();
         check()?;
         if !current {
             // Compare the exact record to avoid marking a concurrent review stale.
             db.execute(
                 "UPDATE estate_authority_v1 SET invalidated=1
-                WHERE singleton=1 AND json_extract(record,'$.review.stamp.revision')=?1",
+                WHERE singleton=1 AND COALESCE(
+                    (SELECT revision FROM estate_authority_current_v1 WHERE singleton=1),
+                    json_extract(record,'$.review.stamp.revision')
+                )=?1",
                 [expected.as_str()],
             )?;
             return Err(ListingError::StaleGeneration.into());
         }
         self.check_mandate_scope(db, mandate, check)?;
+        Self::check_private_estate_files(db, mandate, &evidence.selected, check)?;
         // A withdrawal or replacement can race with the filesystem checks.
         let latest = Self::read_estate_authority(db, true)?;
         ensure!(
@@ -5342,7 +5786,7 @@ impl ReviewStore {
         );
         check()?;
         mandate
-            .check_time(evidence.confirmed_at, chrono::Utc::now())
+            .check_time(evidence.confirmed_at, now())
             .context(ListingError::StaleGeneration)?;
         Ok(record)
     }
@@ -5356,7 +5800,7 @@ impl ReviewStore {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<LocalAuthority> {
         let db = self.open_estate_database(generation)?;
-        let record = self.current_estate_authority(&db, revision, check)?;
+        let record = self.current_estate_authority(&db, revision, &|| self.estate_now(), check)?;
         ensure!(
             record.evidence.inputs == digest(inputs)?
                 && record.evidence.scan == Self::authority_scan(candidates)?,
@@ -5504,7 +5948,12 @@ impl ReviewStore {
                 ListingError::StaleGeneration
             );
         }
-        self.current_estate_authority(&db, &authority.stamp.revision, check)?;
+        self.current_estate_authority(
+            &db,
+            &authority.stamp.revision,
+            &|| self.estate_now(),
+            check,
+        )?;
         Ok(())
     }
 
@@ -5514,6 +5963,48 @@ impl ReviewStore {
 }
 
 impl PackReview<'_> {
+    fn write_estate_acceptance(
+        &self,
+        current: &CurrentReview,
+        binding: &EstateBinding,
+        receipt: &Path,
+    ) -> Result<()> {
+        let expected = binding
+            .authority
+            .as_ref()
+            .ok_or(ListingError::StaleGeneration)?;
+        let mut db = self
+            .store
+            .open_estate_database(binding.inventory_generation)?;
+        // Record where to find the receipt before writing it. A failed write does
+        // not bind the estate ID, and a crash after the write preserves acceptance.
+        db.execute(
+            "INSERT OR IGNORE INTO estate_acceptance_v1 VALUES (?1,?2)",
+            params![current.pack_id.to_string(), current.generation.to_string()],
+        )?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let record = ReviewStore::read_estate_authority(&tx, true)?;
+        ensure!(
+            record.review == *expected
+                && !self
+                    .store
+                    .estate_withdrawal_path(&record.evidence.mandate)?
+                    .try_exists()?,
+            ListingError::StaleGeneration
+        );
+        record
+            .evidence
+            .mandate
+            .check_time(record.evidence.confirmed_at, self.store.estate_now())
+            .context(ListingError::StaleGeneration)?;
+        self.check_policy()?;
+        if !receipt.try_exists()? {
+            write_json(receipt, &current.review_hash)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn freeze_estate(
         &self,
         binding: EstateBinding,

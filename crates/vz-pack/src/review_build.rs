@@ -3941,7 +3941,7 @@ pub(crate) mod raw_estate {
         context: EstateBuildContext,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<(CurrentReview, ListingReview, MemberIndex)> {
-        crate::listing_commands::require_estate(policy)?;
+        let lease = crate::listing_commands::require_estate(policy)?;
         crate::estate_authority::check_selection(&inputs)?;
         let selection = &inputs.selection;
         let edits = &inputs.card_edits;
@@ -3962,11 +3962,9 @@ pub(crate) mod raw_estate {
             "Invalid reviewed date range"
         );
         let selection_sha256 = digest(selection)?;
-        let pack_id = uuid::Uuid::new_v4();
-        let pack = store.lock(policy, pack_id)?;
         let check = || {
             check()?;
-            pack.check_policy()
+            Ok(lease.check(policy)?)
         };
         let candidates = store.estate_candidates(
             generation,
@@ -3981,6 +3979,8 @@ pub(crate) mod raw_estate {
             &candidates,
             &check,
         )?;
+        let pack_id = uuid::Uuid::new_v4();
+        let pack = store.lock(policy, pack_id)?;
         let authority = &local.review.stamp;
         let mandate = &local.evidence.mandate;
         let approved_names = [mandate.seller_name.clone(), mandate.estate_name.clone()];
@@ -4049,12 +4049,15 @@ pub(crate) mod raw_estate {
         let approved_normalized = approved_names
             .each_ref()
             .map(|name| estate_scan::normalize(name.trim()).to_lowercase());
+        let estate_id = estate_scan::normalize(mandate.estate_id.trim()).to_lowercase();
         let authority_terms = regex::RegexSet::new(
             ledger
                 .identity_terms
                 .iter()
                 .map(|term| estate_scan::normalize(term.trim()).to_lowercase())
-                .filter(|term| !term.is_empty() && !approved_normalized.contains(term))
+                .filter(|term| {
+                    !term.is_empty() && (term == &estate_id || !approved_normalized.contains(term))
+                })
                 .map(|term| regex::escape(&term)),
         )?;
         let mut allowed = BTreeMap::new();
@@ -4301,12 +4304,18 @@ pub(crate) mod raw_estate {
                 let field = match unit.location.as_str() {
                     "card/role" => sanitize::EstateField::Role,
                     "card/authority_statement" => sanitize::EstateField::AuthorityStatement,
-                    _ => {
+                    "card/description" | "card/source_description" => {
                         ensure_private_terms_absent(std::slice::from_ref(unit), &terms)?;
                         continue;
                     }
+                    _ => continue,
                 };
-                ensure_private_terms_absent(std::slice::from_ref(unit), &authority_terms)?;
+                let identity_terms = if matches!(field, sanitize::EstateField::AuthorityStatement) {
+                    ensure_private_terms_absent(std::slice::from_ref(unit), &authority_terms)?;
+                    &ledger.identity_terms[..]
+                } else {
+                    &[]
+                };
                 let digest = estate_scan::hash(unit.value.as_bytes());
                 let approval = sanitize::EstateIdentityApproval {
                     generation,
@@ -4320,7 +4329,7 @@ pub(crate) mod raw_estate {
                     EstateSurface::Card,
                     field,
                     unit,
-                    &ledger.identity_terms,
+                    identity_terms,
                     Some(&approval),
                     &scan.findings,
                 )?;

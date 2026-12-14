@@ -797,7 +797,7 @@ fn relative_bytes(path: &Path) -> String {
     data_encoding::HEXLOWER.encode(path.as_os_str().as_encoded_bytes())
 }
 
-fn row_path(root: &Path, row: &Row) -> Result<PathBuf> {
+pub fn physical_source_path(root: &Path, row: &Row) -> Result<PathBuf> {
     let bytes = data_encoding::HEXLOWER.decode(
         row.relative_path_hex
             .as_deref()
@@ -822,7 +822,7 @@ fn row_path(root: &Path, row: &Row) -> Result<PathBuf> {
 
 pub fn check_physical_revision(root: &Path, row: &Row, excluded: Option<&Path>) -> Result<()> {
     if let Some(expected) = &row.source_revision {
-        let path = row_path(root, row)?;
+        let path = physical_source_path(root, row)?;
         let meta = open_source(
             &path,
             row.status == Status::Directory,
@@ -859,7 +859,7 @@ pub fn read_projection(
         physical.root_id == item.root_id && physical.kind == Kind::PhysicalFile,
         "Invalid inventory source"
     );
-    let path = row_path(root, physical)?;
+    let path = physical_source_path(root, physical)?;
     let excluded = excluded_id(excluded)?;
     let mut source = open_source(&path, false, excluded)?;
     let expected = physical

@@ -307,6 +307,7 @@ function EstatePackageReview({generation, scanRun}: {generation: string; scanRun
   const [memberNumber, setMemberNumber] = useState(0);
   const [confirmed, setConfirmed] = useState(false);
   const [working, setWorking] = useState<"stage" | "accept" | "transfer" | "preview" | "edit" | "load" | "withdraw">();
+  const [withdrawalRevision, setWithdrawalRevision] = useState<string>();
   const [route, setRoute] = useState<"package" | "gateway" | "bucket">("package");
   const [destination, setDestination] = useState("");
   const [bucket, setBucket] = useState("");
@@ -354,7 +355,7 @@ function EstatePackageReview({generation, scanRun}: {generation: string; scanRun
     return () => { active = false; };
   }, [generation, scanRun]);
 
-  async function stage(mandate: EstateMandate, disclosureRecords: EstateCustodyEntry[]) {
+  async function stage(mandate: EstateMandate, custodyRecords: EstateCustodyEntry[]) {
     setWorking("stage"); setError(""); setReceipt("");
     const inputs = {
       selection: {
@@ -367,7 +368,7 @@ function EstatePackageReview({generation, scanRun}: {generation: string; scanRun
     };
     try {
       const authority = await invoke<{stamp: {revision: string}}>("estate_review_authority", {
-        generation, mandate, disclosureRecords, inputs,
+        generation, mandate, custodyRecords, inputs,
       });
       const staged = await invoke<EstateReviewResult>("estate_stage_review", {
         generation, selection: inputs.selection, cardEdits: inputs.card_edits,
@@ -398,10 +399,11 @@ function EstatePackageReview({generation, scanRun}: {generation: string; scanRun
   }
 
   async function withdraw() {
-    if (!result) return;
+    if (!result || withdrawalRevision !== result.review.estate.authority_revision) return;
     setWorking("withdraw"); setError("");
     try {
-      await invoke("estate_withdraw_authority", {generation, revision: result.review.estate.authority_revision});
+      await invoke("estate_withdraw_authority", {generation, revision: withdrawalRevision});
+      setWithdrawalRevision(undefined);
       localStorage.removeItem(savedEstateReview);
       setResult(undefined); setMember(undefined); setConfirmed(false); setReceipt("");
     } catch (cause) {
@@ -449,6 +451,10 @@ function EstatePackageReview({generation, scanRun}: {generation: string; scanRun
   const findingIds = new Set(query.findingIds.split(/[,\s]+/).filter(Boolean).map(Number));
   const rows = choices?.rows.filter(row => !findingIds.size || findingIds.has(row.item_id)) ?? [];
   const selectedSample = selection.find(row => row.item_id === Number(sample));
+  const sourceLabels = [...new Set(selection.map(row => row.root_id))].sort((a, b) => a - b).map(root => {
+    const item = selection.find(row => row.root_id === root);
+    return item?.relative_path ?? item?.source_path ?? "";
+  });
   const card = result?.review.estate.card;
 
   function filterField(key: keyof EstateFilters, value: string) {
@@ -510,6 +516,7 @@ function EstatePackageReview({generation, scanRun}: {generation: string; scanRun
       </fieldset>
       <EstateAuthority key={selection.map(item => item.item_id).join(",")}
         generation={generation} itemIds={selection.map(item => item.item_id)}
+        sourceLabels={sourceLabels}
         disabled={!!working} onReview={(mandate, records) => void stage(mandate, records)}
         onError={cause => setError(failure(cause))} />
       {working === "stage" && <button onClick={() => {
@@ -519,7 +526,11 @@ function EstatePackageReview({generation, scanRun}: {generation: string; scanRun
     {result && card && <>
       <p>{card.document_count} documents and {card.table_count} tables. {card.scan_outcome === "no_findings" ? "No findings in scanned content." : "Scan findings were reviewed."}</p>
       <p>ZIP SHA-256 <code>{result.review.estate.zip.sha256}</code></p>
-      <button disabled={!!working} onClick={() => void withdraw()}>Withdraw local mandate</button>
+      {withdrawalRevision === result.review.estate.authority_revision ? <div className="stack" role="group" aria-label="Confirm mandate withdrawal">
+        <p>Withdrawal permanently blocks release under this mandate.</p>
+        <button disabled={!!working} onClick={() => void withdraw()}>Confirm withdrawal</button>
+        <button disabled={!!working} onClick={() => setWithdrawalRevision(undefined)}>Cancel withdrawal</button>
+      </div> : <button disabled={!!working} onClick={() => setWithdrawalRevision(result.review.estate.authority_revision)}>Withdraw local mandate</button>}
       <details open><summary>Exact data card</summary><pre style={{whiteSpace: "pre-wrap"}}>{JSON.stringify(card, null, 2)}</pre></details>
       <details><summary>Exact member index</summary><pre style={{whiteSpace: "pre-wrap"}}>{JSON.stringify(result.member_index, null, 2)}</pre></details>
       <label>ZIP member<select value={memberNumber} disabled={!!working} onChange={event => void preview(Number(event.target.value))}>
