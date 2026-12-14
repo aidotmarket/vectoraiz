@@ -1,3 +1,4 @@
+import {EstateAuthority, type EstateMandate, type EstateCustodyEntry} from "./EstateAuthority";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
@@ -277,7 +278,7 @@ type EstateChoices = { rows: EstateInventoryChoice[]; next_cursor: number | null
 type EstateCard = Record<string, unknown> & { document_count: number; table_count: number; scan_outcome: "no_findings" | "findings_reviewed" };
 type EstateReviewResult = {
   current: Current;
-  review: Review & { estate: { card: EstateCard; zip: { size: number; sha256: string }; sample: { mode: "none" | "standalone"; name?: string; sha256?: string } } };
+  review: Review & { estate: { authority_revision: string; card: EstateCard; zip: { size: number; sha256: string }; sample: { mode: "none" | "standalone"; name?: string; sha256?: string } } };
   member_index: { version: number; members: { name: string; kind: string; parent_message?: string; content_date?: string }[] };
 };
 type EstateMember = { name: string; value: string; next_member: number | null; sample_transform_count: number };
@@ -305,7 +306,7 @@ function EstatePackageReview({generation, scanRun}: {generation: string; scanRun
   const [member, setMember] = useState<EstateMember>();
   const [memberNumber, setMemberNumber] = useState(0);
   const [confirmed, setConfirmed] = useState(false);
-  const [working, setWorking] = useState<"stage" | "accept" | "transfer" | "preview" | "edit" | "load">();
+  const [working, setWorking] = useState<"stage" | "accept" | "transfer" | "preview" | "edit" | "load" | "withdraw">();
   const [route, setRoute] = useState<"package" | "gateway" | "bucket">("package");
   const [destination, setDestination] = useState("");
   const [bucket, setBucket] = useState("");
@@ -353,17 +354,24 @@ function EstatePackageReview({generation, scanRun}: {generation: string; scanRun
     return () => { active = false; };
   }, [generation, scanRun]);
 
-  async function stage() {
+  async function stage(mandate: EstateMandate, disclosureRecords: EstateCustodyEntry[]) {
     setWorking("stage"); setError(""); setReceipt("");
+    const inputs = {
+      selection: {
+        item_ids: selection.map(row => row.item_id),
+        identity_terms: identityTerms.split(/\r?\n/).map(term => term.trim()).filter(Boolean),
+        destination_scope: destinationScope.trim() || null,
+      },
+      card_edits: {description, source_description: sourceDescription, date_from: dateFrom || null, date_until: dateUntil || null},
+      sample_choice: sample ? {mode: "standalone", item_id: Number(sample), table: table ? Number(table) : null} : {mode: "none"},
+    };
     try {
+      const authority = await invoke<{stamp: {revision: string}}>("estate_review_authority", {
+        generation, mandate, disclosureRecords, inputs,
+      });
       const staged = await invoke<EstateReviewResult>("estate_stage_review", {
-        generation, selection: {
-          item_ids: selection.map(row => row.item_id),
-          identity_terms: identityTerms.split(/\r?\n/).map(term => term.trim()).filter(Boolean),
-          destination_scope: destinationScope.trim() || null,
-        },
-        cardEdits: {description, source_description: sourceDescription, date_from: dateFrom || null, date_until: dateUntil || null},
-        sampleChoice: sample ? {mode: "standalone", item_id: Number(sample), table: table ? Number(table) : null} : {mode: "none"},
+        generation, selection: inputs.selection, cardEdits: inputs.card_edits,
+        sampleChoice: inputs.sample_choice, authorityRevision: authority.stamp.revision,
       });
       setResult(staged); setMember(undefined); setMemberNumber(0); setConfirmed(false);
       localStorage.setItem(savedEstateReview, JSON.stringify({generation, scanRun, current: staged.current}));
@@ -386,6 +394,18 @@ function EstatePackageReview({generation, scanRun}: {generation: string; scanRun
       } else {
         setError(failure(cause));
       }
+    } finally { setWorking(undefined); }
+  }
+
+  async function withdraw() {
+    if (!result) return;
+    setWorking("withdraw"); setError("");
+    try {
+      await invoke("estate_withdraw_authority", {generation, revision: result.review.estate.authority_revision});
+      localStorage.removeItem(savedEstateReview);
+      setResult(undefined); setMember(undefined); setConfirmed(false); setReceipt("");
+    } catch (cause) {
+      setError(failure(cause));
     } finally { setWorking(undefined); }
   }
 
@@ -442,7 +462,7 @@ function EstatePackageReview({generation, scanRun}: {generation: string; scanRun
 
   return <section className="stack" aria-label="Reviewed estate package" aria-busy={!!working}>
     <h3>Reviewed estate package</h3>
-    <p>This preview uses a fixture authority stamp. The ZIP contains reviewed derived text, table values, a data card and a member index.</p>
+    <p>The ZIP contains reviewed derived text, table values, a data card and a member index.</p>
     {error && <p role="alert">{error}</p>}
     {!result && <>
       <form className="stack" onSubmit={event => {
@@ -488,7 +508,10 @@ function EstatePackageReview({generation, scanRun}: {generation: string; scanRun
         </select></label>
         {selectedSample?.format === "xlsx" && <label>Sheet number<input type="number" min="1" value={table} onChange={event => setTable(event.target.value)} /></label>}
       </fieldset>
-      <button disabled={!!working || !selection.length} onClick={() => void stage()}>{working === "stage" ? "Verifying reviewed bytes…" : "Prepare exact preview"}</button>
+      <EstateAuthority key={selection.map(item => item.item_id).join(",")}
+        generation={generation} itemIds={selection.map(item => item.item_id)}
+        disabled={!!working} onReview={(mandate, records) => void stage(mandate, records)}
+        onError={cause => setError(failure(cause))} />
       {working === "stage" && <button onClick={() => {
         void invoke("estate_stage_cancel", {generation}).catch(cause => setError(failure(cause)));
       }}>Cancel preparation</button>}
@@ -496,6 +519,7 @@ function EstatePackageReview({generation, scanRun}: {generation: string; scanRun
     {result && card && <>
       <p>{card.document_count} documents and {card.table_count} tables. {card.scan_outcome === "no_findings" ? "No findings in scanned content." : "Scan findings were reviewed."}</p>
       <p>ZIP SHA-256 <code>{result.review.estate.zip.sha256}</code></p>
+      <button disabled={!!working} onClick={() => void withdraw()}>Withdraw local mandate</button>
       <details open><summary>Exact data card</summary><pre style={{whiteSpace: "pre-wrap"}}>{JSON.stringify(card, null, 2)}</pre></details>
       <details><summary>Exact member index</summary><pre style={{whiteSpace: "pre-wrap"}}>{JSON.stringify(result.member_index, null, 2)}</pre></details>
       <label>ZIP member<select value={memberNumber} disabled={!!working} onChange={event => void preview(Number(event.target.value))}>

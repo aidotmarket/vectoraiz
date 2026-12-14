@@ -105,6 +105,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn estate_authority_commands_require_managed_policy_before_preview() {
+        use crate::listing_policy::{ManagedPolicy, PolicySource};
+        struct Fixed(ManagedPolicy);
+        impl PolicySource for Fixed {
+            fn read(&self) -> ManagedPolicy {
+                self.0
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let store = ReviewStore::open(&root.path().join("review")).unwrap();
+        let id = uuid::Uuid::new_v4();
+        let inputs = serde_json::from_value(serde_json::json!({
+            "selection":{"item_ids":[1]}, "card_edits":{"description":"","source_description":""},
+            "sample_choice":{"mode":"none"},
+        }))
+        .unwrap();
+        let hash = crate::estate_pack::hash(b"fixture").unwrap();
+        for (managed, expected) in [
+            (ManagedPolicy::Denied, ListingError::PolicyDenied),
+            (ManagedPolicy::Invalid, ListingError::PolicyUnreadable),
+            (ManagedPolicy::Allowed, ListingError::PreviewDisabled),
+        ] {
+            if managed == ManagedPolicy::Allowed
+                && crate::listing_policy::estate_broker_preview_on()
+            {
+                continue;
+            }
+            let policy = ListingPolicy::new(std::sync::Arc::new(Fixed(managed)));
+            let mandate = serde_json::from_value(serde_json::json!({
+                "role":"broker", "authority_statement":"Reviewed mandate.", "estate_id":"id",
+                "estate_name":"estate", "seller_name":"seller", "scope":[],
+                "valid_from":"2020-01-01", "last_valid_day":null, "document_ref":"/missing",
+                "document_sha256":hash, "scope_and_basis_attested":true
+            }))
+            .unwrap();
+            let results = [
+                estate_authority_scope(
+                    &policy,
+                    &store,
+                    id,
+                    &BTreeSet::from([1]),
+                    Path::new("/missing"),
+                )
+                .map(|_| ()),
+                estate_review_authority(&policy, &store, id, mandate, vec![], &inputs, root.path())
+                    .map(|_| ()),
+                estate_withdraw_authority(&policy, &store, id, &hash),
+            ];
+            for result in results {
+                assert_eq!(
+                    result.unwrap_err().downcast_ref::<ListingError>(),
+                    Some(&expected)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn unrelated_errors_do_not_claim_the_generation_is_stale() {
         let error = ListingFailure::from(anyhow::anyhow!("destination cannot be read"));
         assert_eq!(error.code, ListingError::OperationFailed);
@@ -125,6 +183,55 @@ pub fn require_estate(
     Ok(lease)
 }
 
+use crate::estate_authority::{
+    EstateAuthorityReview, EstateAuthorityScope, EstateCustodyEntry, EstateMandateV1,
+    EstateReviewInputs,
+};
+use crate::review::Sha256;
+use std::collections::BTreeSet;
+
+pub fn estate_authority_scope(
+    policy: &ListingPolicy,
+    store: &ReviewStore,
+    generation: uuid::Uuid,
+    ids: &BTreeSet<i64>,
+    document: &Path,
+) -> anyhow::Result<EstateAuthorityScope> {
+    let lease = require_estate(policy)?;
+    store.estate_authority_scope(generation, ids, document, &|| Ok(lease.check(policy)?))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn estate_review_authority(
+    policy: &ListingPolicy,
+    store: &ReviewStore,
+    generation: uuid::Uuid,
+    mandate: EstateMandateV1,
+    disclosure_records: Vec<EstateCustodyEntry>,
+    inputs: &EstateReviewInputs,
+    runtime: &Path,
+) -> anyhow::Result<EstateAuthorityReview> {
+    let lease = require_estate(policy)?;
+    store.review_estate_authority(
+        generation,
+        mandate,
+        disclosure_records,
+        inputs,
+        runtime,
+        &|| Ok(lease.check(policy)?),
+    )
+}
+
+pub fn estate_withdraw_authority(
+    policy: &ListingPolicy,
+    store: &ReviewStore,
+    generation: uuid::Uuid,
+    revision: &Sha256,
+) -> anyhow::Result<()> {
+    let lease = require_estate(policy)?;
+    store.withdraw_estate_authority(generation, revision, &|| Ok(lease.check(policy)?))
+}
+
 #[derive(Serialize)]
 pub struct EstateReviewReference {
     pub current: CurrentReview,
@@ -137,9 +244,8 @@ pub fn estate_stage_review(
     policy: &ListingPolicy,
     store: &ReviewStore,
     generation: uuid::Uuid,
-    selection: crate::estate_pack::EstateSelection,
-    card_edits: crate::estate_pack::CardEdits,
-    sample_choice: crate::estate_pack::SampleChoice,
+    inputs: EstateReviewInputs,
+    authority_revision: Option<Sha256>,
     context: crate::review_build::EstateBuildContext,
     check: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<EstateReviewReference> {
@@ -148,9 +254,8 @@ pub fn estate_stage_review(
         store,
         policy,
         generation,
-        selection,
-        card_edits,
-        sample_choice,
+        inputs,
+        &authority_revision.ok_or(ListingError::ReviewRequired)?,
         context,
         check,
     )?;

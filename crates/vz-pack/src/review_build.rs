@@ -3936,21 +3936,16 @@ pub(crate) mod raw_estate {
         store: &ReviewStore,
         policy: &crate::listing_policy::ListingPolicy,
         generation: uuid::Uuid,
-        selection: EstateSelection,
-        edits: CardEdits,
-        sample_choice: SampleChoice,
+        inputs: crate::estate_authority::EstateReviewInputs,
+        authority_revision: &crate::review::Sha256,
         context: EstateBuildContext,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<(CurrentReview, ListingReview, MemberIndex)> {
         crate::listing_commands::require_estate(policy)?;
-        ensure!(
-            !selection.item_ids.is_empty() && selection.item_ids.len() <= MAX_ITEMS,
-            "Choose at least one eligible item within the review limit"
-        );
-        ensure!(
-            selection.item_ids.iter().all(|id| *id > 0),
-            "Invalid inventory item"
-        );
+        crate::estate_authority::check_selection(&inputs)?;
+        let selection = &inputs.selection;
+        let edits = &inputs.card_edits;
+        let sample_choice = &inputs.sample_choice;
         ensure!(
             edits.description.len() <= 3072 && edits.source_description.len() <= 1024,
             "Data card text exceeds its UTF-8 byte limit"
@@ -3966,8 +3961,7 @@ pub(crate) mod raw_estate {
                     .is_none_or(|(from, until)| from <= until),
             "Invalid reviewed date range"
         );
-        let authority = AuthorityStamp::fixture()?;
-        let selection_sha256 = digest(&selection)?;
+        let selection_sha256 = digest(selection)?;
         let pack_id = uuid::Uuid::new_v4();
         let pack = store.lock(policy, pack_id)?;
         let check = || {
@@ -3980,6 +3974,16 @@ pub(crate) mod raw_estate {
             &context.scanner_resource,
             &check,
         )?;
+        let local = store.estate_authority_for_stage(
+            generation,
+            authority_revision,
+            &inputs,
+            &candidates,
+            &check,
+        )?;
+        let authority = &local.review.stamp;
+        let mandate = &local.evidence.mandate;
+        let approved_names = [mandate.seller_name.clone(), mandate.estate_name.clone()];
         let first = &candidates[0].scan;
         let mut output_ids = candidates
             .iter()
@@ -4013,6 +4017,14 @@ pub(crate) mod raw_estate {
             "Private identity terms exceed the review limit"
         );
         let mut private_terms: BTreeSet<_> = selection.identity_terms.iter().cloned().collect();
+        private_terms.extend(approved_names.iter().cloned());
+        private_terms.insert(mandate.estate_id.clone());
+        for path in std::iter::once(&mandate.document_ref).chain(&mandate.evidence_refs) {
+            private_terms.insert(path.to_string_lossy().into_owned());
+            if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                private_terms.insert(name.to_owned());
+            }
+        }
         for candidate in &candidates {
             private_terms.insert(candidate.source.to_string_lossy().into_owned());
             if let Some(name) = candidate.source.file_name().and_then(|name| name.to_str()) {
@@ -4033,6 +4045,17 @@ pub(crate) mod raw_estate {
                 .map(|term| term.trim())
                 .filter(|term| !term.is_empty())
                 .map(|term| regex::escape(&estate_scan::normalize(term).to_lowercase())),
+        )?;
+        let approved_normalized = approved_names
+            .each_ref()
+            .map(|name| estate_scan::normalize(name.trim()).to_lowercase());
+        let authority_terms = regex::RegexSet::new(
+            ledger
+                .identity_terms
+                .iter()
+                .map(|term| estate_scan::normalize(term.trim()).to_lowercase())
+                .filter(|term| !term.is_empty() && !approved_normalized.contains(term))
+                .map(|term| regex::escape(&term)),
         )?;
         let mut allowed = BTreeMap::new();
         let mut formats = BTreeSet::new();
@@ -4107,7 +4130,7 @@ pub(crate) mod raw_estate {
             }
             formats.insert(format);
             if let SampleChoice::Standalone { item_id, table } = sample_choice {
-                if candidate.row.item_id == item_id {
+                if candidate.row.item_id == *item_id {
                     let projection = project()?;
                     ensure!(
                         projection.status == Status::Extracted,
@@ -4120,11 +4143,11 @@ pub(crate) mod raw_estate {
                         &sample_target,
                         &mut Summary::default(),
                     )
-                    .with_context(|| EstateItemReviewError(item_id))?;
+                    .with_context(|| EstateItemReviewError(*item_id))?;
                     let mut derived =
                         derive(candidate.row.kind, format, units, &projection.table_columns)
-                            .with_context(|| EstateItemReviewError(item_id))?;
-                    let chosen = match table {
+                            .with_context(|| EstateItemReviewError(*item_id))?;
+                    let chosen = match *table {
                         Some(table)
                             if table > 0
                                 && table <= derived.len()
@@ -4148,7 +4171,7 @@ pub(crate) mod raw_estate {
                     };
                     let (member, bytes, transforms) =
                         build_member(generation, candidate, chosen, entry)
-                            .with_context(|| EstateItemReviewError(item_id))?;
+                            .with_context(|| EstateItemReviewError(*item_id))?;
                     ensure!(
                         bytes.len() <= MAX_SAMPLE_BYTES,
                         "Standalone sample exceeds the byte limit"
@@ -4199,8 +4222,8 @@ pub(crate) mod raw_estate {
             .count() as u64;
         let card = DataCard {
             version: 1,
-            description: edits.description,
-            source_description: edits.source_description,
+            description: edits.description.clone(),
+            source_description: edits.source_description.clone(),
             document_count: ledger.members.len() as u64 - table_count,
             table_count,
             derived_bytes,
@@ -4221,8 +4244,8 @@ pub(crate) mod raw_estate {
             csv_transform_rule: estate_csv::RULE.into(),
             csv_transform_count: transform_count,
             role: authority.role,
-            authority_statement: authority.authority_statement,
-            authority_document_sha256: authority.authority_document_sha256,
+            authority_statement: authority.authority_statement.clone(),
+            authority_document_sha256: authority.authority_document_sha256.clone(),
         };
         let index = ledger.index();
         let mut public = Vec::new();
@@ -4256,7 +4279,6 @@ pub(crate) mod raw_estate {
                 }
             }
         }
-        ensure_private_terms_absent(&public, &terms)?;
         let mut public = public.into_iter();
         loop {
             let units: Vec<_> = public.by_ref().take(4096).collect();
@@ -4266,11 +4288,52 @@ pub(crate) mod raw_estate {
             let job = estate_scan::EstateScanJob::new(
                 context.scanner_resource.clone(),
                 first.revision.clone(),
-                units,
+                units
+                    .iter()
+                    .map(|unit| Unit {
+                        location: unit.location.clone(),
+                        value: unit.value.clone(),
+                    })
+                    .collect(),
             )?;
             let scan = vz_core::worker::run_estate_scan(&context.worker, job, check)?;
-            verify_findings(&scan.findings, &BTreeSet::new())
-                .context("The data card or member index has an unresolved finding")?;
+            for unit in &units {
+                let field = match unit.location.as_str() {
+                    "card/role" => sanitize::EstateField::Role,
+                    "card/authority_statement" => sanitize::EstateField::AuthorityStatement,
+                    _ => {
+                        ensure_private_terms_absent(std::slice::from_ref(unit), &terms)?;
+                        continue;
+                    }
+                };
+                ensure_private_terms_absent(std::slice::from_ref(unit), &authority_terms)?;
+                let digest = estate_scan::hash(unit.value.as_bytes());
+                let approval = sanitize::EstateIdentityApproval {
+                    generation,
+                    surface: EstateSurface::Card,
+                    field,
+                    field_sha256: &digest,
+                    seller_and_estate_names: &approved_names,
+                };
+                let findings = sanitize::estate_field_findings(
+                    generation,
+                    EstateSurface::Card,
+                    field,
+                    unit,
+                    &ledger.identity_terms,
+                    Some(&approval),
+                    &scan.findings,
+                )?;
+                verify_findings(&findings, &BTreeSet::new())
+                    .context("The reviewed authority field has an unresolved finding")?;
+            }
+            ensure!(
+                scan.findings.iter().all(|finding| matches!(
+                    finding.location.as_str(),
+                    "card/role" | "card/authority_statement"
+                )),
+                "The data card or member index has an unresolved finding"
+            );
         }
         let zip_path = output.join(ZIP_NAME);
         let mut snapshot = raw::write_zip(
@@ -4340,7 +4403,8 @@ pub(crate) mod raw_estate {
             inventory_generation: generation,
             scan_run: first.run,
             projection_version: first.revision.projection_version,
-            authority_revision: authority.revision,
+            authority_revision: authority.revision.clone(),
+            authority_validity: Some(local.review.mandate.clone()),
             selection_sha256,
             local_manifest_sha256: digest(&ledger)?,
             zip: zip.into(),
@@ -4348,6 +4412,7 @@ pub(crate) mod raw_estate {
             sample,
         };
         let binding = EstateBinding {
+            authority: Some(local.review),
             inventory_generation: generation,
             scan_run: first.run,
             scanner_resource: context.scanner_resource,
@@ -4355,7 +4420,7 @@ pub(crate) mod raw_estate {
                 .into_iter()
                 .map(|candidate| candidate.binding)
                 .collect(),
-            destination_scope: selection.destination_scope,
+            destination_scope: selection.destination_scope.clone(),
         };
         let review = ListingReview {
             schema_version: ReviewVersion::V1,

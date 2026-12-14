@@ -17,6 +17,12 @@ pub enum ReviewVersion {
 #[serde(try_from = "String", into = "String")]
 pub struct Sha256(String);
 
+impl Sha256 {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 impl TryFrom<String> for Sha256 {
     type Error = &'static str;
 

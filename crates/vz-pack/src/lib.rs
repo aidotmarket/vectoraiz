@@ -1,4 +1,5 @@
 //! Minimal portable vector packs and explicitly requested S3-compatible upload.
+pub mod estate_authority;
 pub mod estate_csv;
 pub mod estate_pack;
 pub mod export;
