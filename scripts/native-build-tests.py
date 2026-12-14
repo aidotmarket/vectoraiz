@@ -159,7 +159,11 @@ class ListingPreviewBuildGate(unittest.TestCase):
                     f'cargo test --locked -p vectoraiz --features {self.feature} '
                     'estate_ipc_uses_real_handlers_and_restricted_capability'
                 )
-                if line.strip() == estate_invoke_test:
+                estate_pack_test = (
+                    f'cargo test --locked -p vz-pack --features {self.feature} --lib '
+                    'estate_scan_decisions_round_trip_independent_targets_and_authored_fields'
+                )
+                if line.strip() in (estate_invoke_test, estate_pack_test):
                     continue
                 prefix = 'run: npm run tauri -- build --debug --ci --features smoke-test,custom-protocol,'
                 self.assertTrue(line.strip().startswith(prefix + self.feature + ' --bundles '), line)
