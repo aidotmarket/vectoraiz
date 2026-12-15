@@ -114,7 +114,7 @@ mod tests {
             }
         }
         let root = tempfile::tempdir().unwrap();
-        let store = ReviewStore::open(&root.path().join("review")).unwrap();
+        let store = ReviewStore::open(&root.path().canonicalize().unwrap().join("review")).unwrap();
         let id = uuid::Uuid::new_v4();
         let inputs = serde_json::from_value(serde_json::json!({
             "selection":{"item_ids":[1]}, "card_edits":{"description":"","source_description":""},
