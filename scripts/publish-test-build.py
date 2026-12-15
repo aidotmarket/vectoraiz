@@ -14,7 +14,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = 'aidotmarket/vectoraiz'
-DEST = 'aidotmarket/vectoraiz-test-builds'
+DEST = 'aidotmarket/vectoraiz'
+RELEASE_ARTIFACT = 'native-release-installers-*'
 
 
 def command(*args, **kwargs):
@@ -31,12 +32,11 @@ def api(path):
 
 
 def docker_checks():
-    latest = api(f'repos/{SOURCE}/releases/latest')
-    assert latest['tag_name'].startswith('v'), 'Docker latest is no longer a v* release'
     releases = api(f'repos/{SOURCE}/releases?per_page=100')
-    first = next((r for r in releases if r['prerelease'] and not r['draft']), None)
-    assert first is None or first['tag_name'].startswith('v'), 'Docker prerelease tag changed'
-    return {'latest': latest['tag_name'], 'first_prerelease': first['tag_name'] if first else None}
+    # GitHub's repository-wide latest pointer now also serves the Mac updater.
+    docker = [r for r in releases if not r['draft'] and re.match(r'^v\d+\.', r['tag_name'])]
+    return {'first_stable': next((r['tag_name'] for r in docker if not r['prerelease']), None),
+            'first_prerelease': next((r['tag_name'] for r in docker if r['prerelease']), None)}
 
 
 def rotated_secrets():
@@ -117,11 +117,14 @@ def main():
     parser.add_argument('--commit', required=True)
     parser.add_argument('--run-id', required=True, type=int)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--dest', default=DEST, help=f'GitHub release repository (default: {DEST})')
     args = parser.parse_args()
     if not re.fullmatch(r'0\.0\.[1-9][0-9]*', args.version):
         parser.error('Expected stage 1 version 0.0.N (N > 0)')
     if not re.fullmatch(r'[0-9a-f]{40}', args.commit):
         parser.error('--commit must be a full SHA')
+    if not re.fullmatch(r'[\w.-]+/[\w.-]+', args.dest, re.ASCII):
+        parser.error('--dest must be OWNER/REPO')
     config = json.loads((ROOT / 'app/src-tauri/tauri.conf.json').read_text())
     public = config['plugins']['updater']['pubkey']
     if args.publish and public.startswith('PLACEHOLDER-'):
@@ -133,18 +136,22 @@ def main():
     if args.publish:
         assert run['event'] == 'push' and run['head_branch'] == 'native', 'Publish only a native push build'
         comparison = api(f'repos/{SOURCE}/compare/{args.commit}...native')
-        assert comparison['status'] in ('ahead', 'identical'), 'Source is not on native'
+        if args.dest.lower() == SOURCE:
+            assert comparison['status'] == 'identical', 'Publish the current native tip so the release tag matches the artifact'
+        else:
+            assert comparison['status'] in ('ahead', 'identical'), 'Source is not on native'
     checks = docker_checks()
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(prefix='vz-artifacts-') as temporary:
         command('gh', 'run', 'download', args.run_id, '--repo', SOURCE,
-                '--pattern', 'native-installers-*', '--dir', temporary)
+                '--pattern', RELEASE_ARTIFACT, '--dir', temporary)
         manifests = list(Path(temporary).rglob('build-*.json'))
         assert len(manifests) == 1, 'Expected one Apple Silicon artifact manifest'
         path, = manifests
         build = json.loads(path.read_text())
         assert build['target'] == 'aarch64-apple-darwin', 'Expected the Apple Silicon build'
+        assert build.get('profile') == 'release', 'Expected the release-profile build'
         assert build['version'] == args.version and build['source_sha'] == args.commit, 'Artifact provenance/version mismatch'
         assert build['updater_signed'] is False
         assert build['updater_public_key'] == public, 'Artifact embedded public key differs from app configuration'
@@ -155,13 +162,14 @@ def main():
             assert not (output / name).exists(), f'Duplicate asset: {name}'
             shutil.copy2(file, output / name)
     mac, = output.glob('*.app.tar.gz')
-    dmg, = output.glob('*.dmg')
+    if len(list(output.glob('*.dmg'))) != 1:
+        raise SystemExit('Expected one release DMG')
     tag = f'native-v{args.version}'
     with tempfile.TemporaryDirectory(prefix='vz-signing-') as signing:
         environment, verification_public = signing_environment(args.dry_run, public, Path(signing))
         signature = sign_and_verify(mac, environment, verification_public, args.version)
     platforms = {'darwin-aarch64': {'signature': signature,
-                                    'url': f'https://github.com/{DEST}/releases/download/{tag}/{mac.name}'}}
+                                    'url': f'https://github.com/{args.dest}/releases/download/{tag}/{mac.name}'}}
     del environment
     manifest = {'version': args.version, 'notes': f'Source: {SOURCE}@{args.commit}',
                 'pub_date': datetime.now(timezone.utc).isoformat(), 'platforms': platforms}
@@ -175,20 +183,25 @@ def main():
     (output / 'SHA256SUMS').write_text(''.join(
         f'{sha256(p)}  {p.name}\n' for p in assets))
     assets.append(output / 'SHA256SUMS')
-    print(f'{"Would upload" if args.dry_run else "Uploading"} full release {DEST}:{tag}')
+    print(f'{"Would upload" if args.dry_run else "Uploading"} full release {args.dest}:{tag}')
     for file in assets:
         print(f'  {file.name}')
     if args.dry_run:
         print('Signed dry run: throwaway key signatures verified; no real key accessed; no GitHub writes.')
         return
-    branch = api(f'repos/{DEST}')['default_branch']
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.md') as notes:
-        notes.write(f'Stage 1 test build {args.version}\n\nSource commit: https://github.com/{SOURCE}/commit/{args.commit}\n\nCI: {run["html_url"]}\n')
+    # The legacy artifact-only repository has its own branch history.
+    branch = 'native' if args.dest.lower() == SOURCE else api(f'repos/{args.dest}')['default_branch']
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.md', encoding='utf-8') as notes:
+        notes.write('This beta is not yet notarized by Apple. Drag vectorAIz from the DMG into Applications. '
+                    'If macOS blocks the first launch, use the steps for your version:\n\n'
+                    '- macOS 15 (Sequoia) and later: Try to open vectorAIz once, then go to '
+                    'System Settings → Privacy & Security → Open Anyway and confirm.\n'
+                    '- macOS 13–14: In Finder, Control-click vectorAIz → Open, then confirm.\n\n'
+                    f'Source commit: https://github.com/{SOURCE}/commit/{args.commit}\n\nCI: {run["html_url"]}\n')
         notes.flush()
-        command('gh', 'release', 'create', tag, *assets, '--repo', DEST, '--target', branch,
-                '--title', f'vectorAIz {args.version} test build', '--notes-file', notes.name, '--latest')
-    assert api(f'repos/{DEST}/releases/latest')['tag_name'] == tag
-    docker_checks()
+        command('gh', 'release', 'create', tag, *assets, '--repo', args.dest, '--target', branch,
+                '--title', f'vectorAIz {args.version} beta for Mac (Apple Silicon)', '--notes-file', notes.name, '--latest')
+    assert api(f'repos/{args.dest}/releases/latest')['tag_name'] == tag
 
 
 if __name__ == '__main__':

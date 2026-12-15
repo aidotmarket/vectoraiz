@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       from_version:
-        description: Installed stage 1 version (0.0.N)
+        description: Published predecessor (0.0.N) with an unexpired debug CI installer
         required: true
         default: '0.0.30'
       to_version:
@@ -19,6 +19,7 @@ on:
   push:
     branches: [native, 'build/vz-native-*']
 permissions:
+  actions: read
   contents: read
 jobs:
   update:

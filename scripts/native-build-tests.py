@@ -499,6 +499,25 @@ class PublisherGate(unittest.TestCase):
         with patch.object(sys, 'argv', ['publish-test-build.py', *args]), contextlib.redirect_stdout(io.StringIO()):
             publisher.main()
 
+    def download_fixture(self, *args, profile='release'):
+        self.assertEqual(args[:3], ('gh', 'run', 'download'))
+        self.assertEqual(args[args.index('--pattern') + 1], 'native-release-installers-*')
+        folder = Path(args[-1])
+        target = 'aarch64-apple-darwin'
+        dest = folder / target
+        dest.mkdir()
+        hashes = {}
+        for name in ['test.app.tar.gz', 'test.dmg', 'mac-notices.txt']:
+            payload = f'fixture:{name}'.encode()
+            (dest / name).write_bytes(payload)
+            hashes[name] = hashlib.sha256(payload).hexdigest()
+        config = json.loads((publisher.ROOT / 'app/src-tauri/tauri.conf.json').read_text())
+        (dest / f'build-{target}.json').write_text(json.dumps({
+            'source_sha': 'a' * 40, 'version': '0.0.1', 'target': target, 'profile': profile,
+            'updater_signed': False, 'updater_public_key': config['plugins']['updater']['pubkey'],
+            'files': hashes,
+        }))
+
     def test_signing_key_mismatch_refuses_publish(self):
         import base64
         embedded = base64.b64encode(b'untrusted comment: test\n' + base64.b64encode(b'A' * 42) + b'\n').decode()
@@ -521,24 +540,9 @@ class PublisherGate(unittest.TestCase):
                 return {'head_sha': 'a' * 40, 'path': '.github/workflows/native-ci.yml',
                         'conclusion': 'success', 'html_url': 'https://example.test/run/42'}
 
-            def download(*args, **kwargs):
-                self.assertEqual(args[:3], ('gh', 'run', 'download'))
-                folder = Path(args[-1])
-                target = 'aarch64-apple-darwin'
-                dest = folder / target
-                dest.mkdir()
-                hashes = {}
-                for name in ['test.app.tar.gz', 'test.dmg', 'mac-notices.txt']:
-                    payload = f'fixture:{name}'.encode()
-                    (dest / name).write_bytes(payload)
-                    hashes[name] = hashlib.sha256(payload).hexdigest()
-                (dest / f'build-{target}.json').write_text(json.dumps({
-                    'source_sha': 'a' * 40, 'version': '0.0.1', 'target': target,
-                    'updater_signed': False, 'updater_public_key': json.loads((publisher.ROOT / 'app/src-tauri/tauri.conf.json').read_text())['plugins']['updater']['pubkey'], 'files': hashes}))
-
             with patch.object(publisher, 'api', side_effect=api), \
-                    patch.object(publisher, 'docker_checks', return_value={'latest': 'v1.2.3'}), \
-                    patch.object(publisher, 'command', side_effect=download) as command, \
+                    patch.object(publisher, 'docker_checks', return_value={'first_stable': 'v1.2.3'}), \
+                    patch.object(publisher, 'command', side_effect=self.download_fixture) as command, \
                     patch.object(publisher, 'signing_environment', return_value=({}, 'throwaway-public')) as signing, \
                     patch.object(publisher, 'sign_and_verify', side_effect=lambda f, *args: (f.with_name(f.name + '.sig').write_text('verified-fixture'), 'verified-fixture')[1]), \
                     patch.object(publisher, 'rotated_secrets') as secrets:
@@ -551,7 +555,7 @@ class PublisherGate(unittest.TestCase):
             self.assertEqual(manifest['version'], '0.0.1')
             self.assertEqual(manifest['platforms'], {'darwin-aarch64': {
                 'signature': 'verified-fixture',
-                'url': f'https://github.com/{publisher.DEST}/releases/download/native-v0.0.1/test.app.tar.gz',
+                'url': 'https://github.com/aidotmarket/vectoraiz/releases/download/native-v0.0.1/test.app.tar.gz',
             }})
             self.assertEqual((output / 'test.app.tar.gz.sig').read_text(), 'verified-fixture')
             self.assertTrue((output / 'test.dmg').is_file())
@@ -565,6 +569,70 @@ class PublisherGate(unittest.TestCase):
                 'test.dmg', 'test.app.tar.gz', 'test.app.tar.gz.sig', 'latest.json',
                 'mac-notices.txt', 'publish-evidence.json',
             })
+
+    def test_debug_package_is_rejected_before_signing(self):
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(publisher, 'api', return_value={
+                    'head_sha': 'a' * 40, 'path': '.github/workflows/native-ci.yml', 'conclusion': 'success',
+                }), patch.object(publisher, 'docker_checks'), \
+                patch.object(publisher, 'command', side_effect=lambda *args: self.download_fixture(*args, profile='debug')), \
+                patch.object(publisher, 'signing_environment') as sign:
+            with self.assertRaisesRegex(AssertionError, 'Expected the release-profile build'):
+                self.invoke('--dry-run', '--version', '0.0.1', '--commit', 'a' * 40,
+                            '--run-id', '42', '--output', str(Path(temporary) / 'out'))
+            sign.assert_not_called()
+
+    def test_public_and_override_release_commands(self):
+        for dest, branch in [(publisher.SOURCE, 'native'), ('other-owner/artifact-repo', 'main')]:
+            with self.subTest(dest=dest), tempfile.TemporaryDirectory() as temporary:
+                output = Path(temporary) / 'out'
+                source = f'repos/{publisher.SOURCE}'
+                releases = {
+                    f'{source}/actions/runs/42': {
+                        'head_sha': 'a' * 40, 'path': '.github/workflows/native-ci.yml', 'conclusion': 'success',
+                        'event': 'push', 'head_branch': 'native', 'html_url': 'https://example.test/run/42',
+                    },
+                    f'{source}/compare/{"a" * 40}...native': {'status': 'identical'},
+                    f'{source}/releases?per_page=100': [
+                        {'tag_name': 'native-v0.0.1', 'prerelease': False, 'draft': False},
+                        {'tag_name': 'v1.2.3', 'prerelease': False, 'draft': False},
+                        {'tag_name': 'v1.2.4-rc.2', 'prerelease': True, 'draft': True},
+                        {'tag_name': 'v1.2.4-rc.1', 'prerelease': True, 'draft': False},
+                    ],
+                    f'repos/{dest}/releases/latest': {'tag_name': 'native-v0.0.1'},
+                }
+                if dest != publisher.SOURCE:
+                    releases[f'repos/{dest}'] = {'default_branch': branch}
+
+                def command(*args):
+                    if args[:3] == ('gh', 'run', 'download'):
+                        self.download_fixture(*args)
+                        return
+                    self.assertEqual(args[:4], ('gh', 'release', 'create', 'native-v0.0.1'))
+                    self.assertIn(output / 'test.dmg', args)
+                    self.assertIn(output / 'test.app.tar.gz', args)
+                    self.assertEqual(args[args.index('--repo') + 1], dest)
+                    self.assertEqual(args[args.index('--target') + 1], branch)
+                    self.assertEqual(args[args.index('--title') + 1], 'vectorAIz 0.0.1 beta for Mac (Apple Silicon)')
+                    self.assertIn('--latest', args)
+                    notes = Path(args[args.index('--notes-file') + 1]).read_text()
+                    for text in ['not yet notarized by Apple', 'System Settings → Privacy & Security → Open Anyway',
+                                 'macOS 13–14', 'Control-click vectorAIz → Open']:
+                        self.assertIn(text, notes)
+
+                override = ('--dest', dest) if dest != publisher.SOURCE else ()
+                with patch.object(publisher, 'api', side_effect=releases.__getitem__), \
+                        patch.object(publisher, 'command', side_effect=command) as gh, \
+                        patch.object(publisher, 'signing_environment', return_value=({}, 'public-fixture')), \
+                        patch.object(publisher, 'sign_and_verify', return_value='verified-fixture'):
+                    self.invoke('--publish', '--version', '0.0.1', '--commit', 'a' * 40,
+                                '--run-id', '42', '--output', str(output), *override)
+                    self.assertEqual(gh.call_count, 2)
+                manifest = json.loads((output / 'latest.json').read_text())
+                self.assertEqual(manifest['platforms']['darwin-aarch64']['url'],
+                                 f'https://github.com/{dest}/releases/download/native-v0.0.1/test.app.tar.gz')
+                evidence = json.loads((output / 'publish-evidence.json').read_text())
+                self.assertEqual(evidence['docker_checks'], {'first_stable': 'v1.2.3', 'first_prerelease': 'v1.2.4-rc.1'})
 
 
 class NoticeGenerators(unittest.TestCase):
@@ -672,6 +740,23 @@ class PackageGate(unittest.TestCase):
                'Release model licences and source notices:\nRelease licence\n'
                'UI npm dependencies\nnpm licence\n')
 
+    def test_public_ci_package_uses_only_production_features(self):
+        workflow = (version.ROOT / '.github/workflows/native-ci.yml').read_text()
+        for line in [
+            'cargo build --locked --release --workspace --features vectoraiz/custom-protocol --bin vz-parser-worker --bin vectoraiz-cli --bin vectoraiz-mcp',
+            'python scripts/native-package.py prepare --profile release --estate-runtime "$RUNNER_TEMP/estate-comparison"',
+            'npm run tauri -- build --ci --features custom-protocol --bundles app --config src-tauri/gen/stage1.conf.json -- --locked',
+            'python scripts/native-package.py collect --profile release',
+        ]:
+            self.assertIn('        run: ' + line + '\n', workflow)
+        for name in ['tauri.conf.json', 'tauri.stage1.conf.json', 'gen/stage1.conf.json']:
+            path = version.ROOT / 'app/src-tauri' / name
+            if path.exists():
+                configured = json.loads(path.read_text()).get('build', {}).get('features', [])
+                self.assertLessEqual(set(configured), {'custom-protocol'}, str(path))
+        features = tomllib.loads((version.ROOT / 'app/src-tauri/Cargo.toml').read_text())['features']
+        self.assertLessEqual(set(features.get('default', [])), {'custom-protocol'})
+
     def test_dev_strip_is_scoped_to_stage1_rust_build_steps(self):
         workflow = (version.ROOT / '.github/workflows/native-ci.yml').read_text()
         key = 'CARGO_PROFILE_DEV_STRIP'
@@ -769,8 +854,8 @@ class PackageGate(unittest.TestCase):
         package = self.package_module()
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            for name in ['target/stage1/old.dmg', 'target/stage1/build-stale.json',
-                         'target/debug/bundle/macos/vectorAIz.app/Contents/MacOS/vectoraiz', 'THIRD_PARTY_NOTICES']:
+            for name in ['target/stage1-release/old.dmg', 'target/stage1-release/build-stale.json',
+                         'target/release/bundle/macos/vectorAIz.app/Contents/MacOS/vectoraiz', 'THIRD_PARTY_NOTICES']:
                 file = root / name
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_bytes(b'fixture')
@@ -780,19 +865,21 @@ class PackageGate(unittest.TestCase):
             config.write_text('{"plugins":{"updater":{"pubkey":"public-fixture"}}}')
             def run_package(*args):
                 if args[0] == 'tar':
+                    self.assertEqual(args[-2], root / 'target/release/bundle/macos')
                     args[2].write_bytes(b'update archive')
             with patch.object(package, 'ROOT', root), patch.object(package.platform, 'system', return_value='Darwin'), \
                     patch.object(package.platform, 'machine', return_value='arm64'), \
                     patch.dict(os.environ, {'SOURCE_SHA': 'a' * 40}), \
                     patch.object(package, 'run', side_effect=run_package), \
                     patch.object(package, 'create_dmg', side_effect=lambda staging, output: output.write_bytes(b'dmg')), \
-                    patch.object(sys, 'argv', ['native-package.py', 'collect']):
+                    patch.object(sys, 'argv', ['native-package.py', 'collect', '--profile', 'release']):
                 package.main()
                 package.main()
-            output = root / 'target/stage1'
+            output = root / 'target/stage1-release'
             self.assertFalse((output / 'old.dmg').exists())
             self.assertFalse((output / 'build-stale.json').exists())
             manifest = json.loads((output / 'build-aarch64-apple-darwin.json').read_text())
+            self.assertEqual(manifest['profile'], 'release')
             self.assertEqual(set(manifest['files']), {
                 'vectorAIz_0.0.1_aarch64.dmg', 'vectorAIz_0.0.1_aarch64.app.tar.gz',
                 'THIRD_PARTY_NOTICES-aarch64-apple-darwin.txt',

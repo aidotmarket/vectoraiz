@@ -173,6 +173,7 @@ def main():
     parser.add_argument('--estate-runtime', type=Path)
     parser.add_argument('--estate-models', type=model_profile)
     parser.add_argument('--target-dir', type=Path, default=ROOT / 'target')
+    parser.add_argument('--profile', choices=['debug', 'release'], default='debug')
     args = parser.parse_args()
     if args.phase == 'estate-runtime':
         if args.estate_runtime is None or args.estate_models is None:
@@ -211,7 +212,8 @@ def main():
         shutil.copy2(ROOT / 'THIRD_PARTY_NOTICES', bundle / 'THIRD_PARTY_NOTICES')
         (generated / 'bin').mkdir(exist_ok=True)
         for name in ['vz-parser-worker', 'vectoraiz-mcp', 'vectoraiz-cli']:
-            shutil.copy2(args.target_dir / f'debug/{name}', generated / f'bin/{name}-{triple}')
+            shutil.copy2(args.target_dir / args.profile / name, generated / f'bin/{name}-{triple}')
+        # CI builds the same optimized Swift helper once for both Rust profiles.
         vision = generated / f'bin/vz-vision-ocr-{triple}'
         shutil.copy2(args.target_dir / 'debug/vz-vision-ocr', vision)
         run('strip', '-x', vision)
@@ -219,12 +221,12 @@ def main():
         config['bundle']['externalBin'].append('gen/bin/vz-vision-ocr')
         (generated / 'stage1.conf.json').write_text(json.dumps(config, indent=2) + '\n')
         return
-    output = args.target_dir / 'stage1'
+    output = args.target_dir / ('stage1-release' if args.profile == 'release' else 'stage1')
     # target/ is restored by rust-cache, including prior packaging outputs.
     # Never reuse stale installers/manifests or DMG symlinks.
     shutil.rmtree(output, ignore_errors=True)
     output.mkdir(parents=True)
-    app = args.target_dir / 'debug/bundle/macos/vectorAIz.app'
+    app = args.target_dir / args.profile / 'bundle/macos/vectorAIz.app'
     # Sign every Mach-O leaf, including resource libraries, then the container.
     for file in macho_files(app):
         run('codesign', '--force', '--sign', '-', file)
@@ -237,6 +239,7 @@ def main():
         installed_notices = app / 'Contents/Resources/THIRD_PARTY_NOTICES'
         if sha256(installed_notices) != sha256(ROOT / 'THIRD_PARTY_NOTICES'):
             raise SystemExit('Installed estate notices differ from the generated notices.')
+    # Archive the final ad-hoc-signed app here to keep Tauri updater signing out of CI.
     run('tar', '-czf', output / f'vectorAIz_{version}_aarch64.app.tar.gz', '-C', app.parent, app.name)
     staging = args.target_dir / 'dmg-stage'
     shutil.rmtree(staging, ignore_errors=True)
@@ -246,7 +249,7 @@ def main():
     create_dmg(staging, output / f'vectorAIz_{version}_aarch64.dmg')
     shutil.copy2(ROOT / 'THIRD_PARTY_NOTICES', output / f'THIRD_PARTY_NOTICES-{triple}.txt')
     manifest = {'source_sha': os.environ['SOURCE_SHA'], 'version': version,
-                'target': triple, 'profile': 'debug', 'updater_signed': False,
+                'target': triple, 'profile': args.profile, 'updater_signed': False,
                 'updater_public_key': json.loads((ROOT / 'app/src-tauri/tauri.conf.json').read_text())['plugins']['updater']['pubkey'],
                 'sizes_bytes': {p.name: p.stat().st_size for p in sorted(output.iterdir()) if p.is_file()},
                 'files': {p.name: sha256(p)

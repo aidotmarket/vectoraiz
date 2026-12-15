@@ -4,13 +4,14 @@ import json
 import os
 from pathlib import Path
 import platform
+import plistlib
 import re
 import subprocess
 import tempfile
-import time
+from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
-REPO = 'aidotmarket/vectoraiz-test-builds'
+REPO = 'aidotmarket/vectoraiz'
 ENDPOINT = f'https://github.com/{REPO}/releases/latest/download/latest.json'
 
 
@@ -35,25 +36,35 @@ def main():
         evidence['status'] = 'PASS: inputs and configured latest.json URL validated; no install attempted'
     else:
         exercise(before, after)
-        evidence['status'] = 'PASS: published install, signed in-app update, self-test and preserved data'
+        evidence['status'] = 'PASS: debug stand-in updated in-app to the signed public beta with self-test and preserved data'
     Path('update-evidence.json').write_text(json.dumps(evidence, indent=2) + '\n')
     print(evidence['status'], flush=True)
 
 
 def exercise(before, after):
     data = Path.home() / 'vectorAIz'
-    assert not data.exists(), 'Requires fresh hosted runner'
+    installed = Path('/Applications/vectorAIz.app')
+    assert not data.exists() and not installed.exists(), 'Requires fresh hosted runner'
     artifacts = Path('update-artifacts').resolve()
+    # Only the debug installer from the predecessor's CI run has --update-test.
     run('gh', 'release', 'download', f'native-v{before}', '--repo', REPO,
-        '--pattern', '*.dmg', '--dir', artifacts)
-    # The updater feed must be the expected published to_version before changing anything.
-    import urllib.request
-    with urllib.request.urlopen(ENDPOINT, timeout=30) as response:
-        assert json.load(response)['version'] == after, 'Latest is not to_version'
+        '--pattern', 'publish-evidence.json', '--dir', artifacts)
+    receipt = json.loads((artifacts / 'publish-evidence.json').read_text())
+    match = re.fullmatch(rf'https://github\.com/{REPO}/actions/runs/(\d+)', receipt['run_url'])
+    assert match, 'Predecessor release has no native CI run URL'
+    run('gh', 'run', 'download', match[1], '--repo', REPO,
+        '--name', 'native-installers-macos-15', '--dir', artifacts)
+    build = json.loads((artifacts / 'build-aarch64-apple-darwin.json').read_text())
+    assert build['profile'] == 'debug' and build['version'] == before, 'Wrong stand-in installer'
+    assert build['source_sha'] == receipt['source_sha'], 'Stand-in does not match predecessor source'
+    with urlopen(ENDPOINT, timeout=30) as response:
+        feed = json.load(response)
+    assert feed['version'] == after, 'Latest is not to_version'
+    expected_archive = f'https://github.com/{REPO}/releases/download/native-v{after}/vectorAIz_{after}_aarch64.app.tar.gz'
+    assert feed['platforms']['darwin-aarch64']['url'] == expected_archive, 'Unexpected updater asset URL'
     installer, = artifacts.glob('*.dmg')
     with tempfile.TemporaryDirectory(prefix='vz-update-mount-') as mount:
         run('hdiutil', 'attach', installer, '-nobrowse', '-mountpoint', mount)
-        installed = Path('/Applications/vectorAIz.app')
         try:
             run('ditto', Path(mount) / installed.name, installed)
         finally:
@@ -78,15 +89,14 @@ def exercise(before, after):
         with Path('update-updater.log').open('w') as log:
             run(binary, '--update-test', timeout=300, env=dict(env, VZ_UPDATE_TO_VERSION=after),
                 stdout=log, stderr=subprocess.STDOUT)
-        deadline = time.monotonic() + 180
-        while True:
-            try:
-                self_test(after)
-                break
-            except (AssertionError, OSError, subprocess.SubprocessError):
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(5)
+        with (installed / 'Contents/Info.plist').open('rb') as metadata:
+            assert plistlib.load(metadata)['CFBundleShortVersionString'] == after, 'Wrong installed version'
+        run('codesign', '--verify', '--deep', '--strict', installed)
+        with Path(f'update-self-test-{after}.json').open('w') as report, \
+                Path(f'update-self-test-{after}.log').open('w') as log:
+            run(binary.with_name('vectoraiz-cli'), 'self-test', stdout=report, stderr=log)
+        result = json.loads(Path(f'update-self-test-{after}.json').read_text())
+        assert result['status'] == 'OK', result
         assert sentinel.read_bytes() == preserved
     finally:
         import shutil
