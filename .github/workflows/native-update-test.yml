@@ -5,11 +5,11 @@ on:
       from_version:
         description: Published predecessor (0.0.N). Public runs need its unexpired debug CI installer.
         required: true
-        default: '0.0.30'
+        default: '0.0.31'
       to_version:
         description: Expected latest stage 1 version on the selected channel (0.0.N)
         required: true
-        default: '0.0.31'
+        default: '0.0.32'
       channel:
         description: Exercise the legacy fixture or a public release with a public predecessor
         type: choice
@@ -36,8 +36,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
-      FROM_VERSION: ${{ inputs.from_version || '0.0.30' }}
-      TO_VERSION: ${{ inputs.to_version || '0.0.31' }}
+      FROM_VERSION: ${{ inputs.from_version || '0.0.31' }}
+      TO_VERSION: ${{ inputs.to_version || '0.0.32' }}
       UPDATE_CHANNEL: ${{ inputs.channel || 'legacy' }}
       DRY_CHECK: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_check }}
       GH_TOKEN: ${{ github.token }}
