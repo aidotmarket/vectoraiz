@@ -2433,7 +2433,7 @@ it("A8 a backend consent refusal while selecting an apparently current saved key
   expect(screen.queryByLabelText("API key")).not.toBeInTheDocument();
 });
 
-const firstRunBrand = "vectorAIz is made by ai.market. It is free and open source, and your documents stay on this computer. If you choose, you can list data for sale on ai.market: listing is free, and ai.market earns a 5% commission only when a listing sells.";
+const firstRunBrand = "vectorAIz is made by ai.market. It is free and source-available (Elastic License 2.0), and your documents stay on this computer. If you choose, you can list data for sale on ai.market: listing is free, and ai.market earns a 5% commission only when a listing sells.";
 
 it("B2 shows the exact branding paragraph once on first run, without repeating on Ask or restart", async () => {
   const mounted = render(<App />);
