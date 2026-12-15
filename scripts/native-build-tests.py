@@ -585,7 +585,7 @@ class PublisherGate(unittest.TestCase):
     def test_public_and_override_release_commands(self):
         for dest, branch in [(publisher.SOURCE, 'native'), ('other-owner/artifact-repo', 'main')]:
             with self.subTest(dest=dest), tempfile.TemporaryDirectory() as temporary:
-                output = Path(temporary) / 'out'
+                output = Path(temporary).resolve() / 'out'
                 source = f'repos/{publisher.SOURCE}'
                 releases = {
                     f'{source}/actions/runs/42': {
