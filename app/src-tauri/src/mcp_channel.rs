@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{atomic::Ordering, Arc, Mutex},
     time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -246,7 +246,18 @@ where
     let run = Arc::new(run);
     #[cfg(unix)]
     let result = async {
-        let listener = vz_mcp::channel::bind().await?;
+        let mut attempt = 1;
+        let listener = loop {
+            match vz_mcp::channel::bind().await {
+                Ok(listener) => break listener,
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse && attempt < 10 => {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        *state.error.lock().unwrap() = None;
         loop {
             let Some((stream, _)) = accept_next(&state.stop, || listener.accept()).await else {
                 break;
@@ -267,6 +278,7 @@ where
         *state.error.lock().unwrap() = Some(
             "vectorAIz can't open its local channel. Restart your computer, then try again.".into(),
         );
+        state.started.store(false, Ordering::SeqCst);
     }
 }
 

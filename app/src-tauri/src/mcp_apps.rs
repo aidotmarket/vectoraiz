@@ -147,9 +147,10 @@ impl Apps {
         if name.trim().is_empty() || name.chars().count() > 100 {
             return Err("Enter an app name (up to 100 characters).".into());
         }
+        #[cfg(not(test))]
         let bridge = bridge()?;
         #[cfg(test)]
-        let bridge = self.bridge_path.clone().unwrap_or(bridge);
+        let bridge = self.bridge_path.clone().map_or_else(bridge, Ok)?;
         let _access = self.app_access_lock.lock().await;
         let earlier = settings::with_state(dir, |s| {
             s.app_state()
@@ -446,8 +447,19 @@ impl Apps {
     }
 }
 
+fn requires_applications_move(exe: &Path) -> bool {
+    let path = exe.to_string_lossy();
+    path.starts_with("/Volumes/") || path.contains("/AppTranslocation/")
+}
+
 pub fn bridge() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if requires_applications_move(&exe) {
+        return Err(
+            "Move vectorAIz to your Applications folder and reopen it before connecting AI apps."
+                .into(),
+        );
+    }
     Ok(exe
         .parent()
         .ok_or("App location unavailable")?
@@ -632,6 +644,24 @@ mod extension_tests {
         }
     }
     #[test]
+    fn requires_move_for_dmg_or_app_translocation_paths() {
+        for path in [
+            "/Volumes/vectorAIz/vectorAIz.app/Contents/MacOS/vectoraiz",
+            "/private/var/folders/xx/T/AppTranslocation/UUID/d/vectorAIz.app/Contents/MacOS/vectoraiz",
+        ] {
+            assert!(requires_applications_move(Path::new(path)));
+        }
+        for path in [
+            "/Applications/vectorAIz.app/Contents/MacOS/vectoraiz",
+            "/Users/test/Volumes/vectoraiz",
+            "/VolumesBackup/vectoraiz",
+            "/tmp/AppTranslocationBackup/vectoraiz",
+        ] {
+            assert!(!requires_applications_move(Path::new(path)));
+        }
+    }
+
+    #[test]
     fn generated_manifest_for_pinned_ci_validator() {
         let target = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
@@ -640,7 +670,7 @@ mod extension_tests {
             .join("mcpb-manifest.json");
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         let value = manifest(
-            &bridge().unwrap(),
+            Path::new("/Applications/vectorAIz.app/Contents/MacOS/vectoraiz-mcp"),
             &target.parent().unwrap().join("claude-desktop.client"),
         );
         let bytes = serde_json::to_vec_pretty(&value).unwrap();

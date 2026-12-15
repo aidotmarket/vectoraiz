@@ -257,6 +257,9 @@ function at(view: "Ask" | "Library" | "AI apps" | "Settings" | "Diagnostics") {
 function controlView(name: string) {
   return at(name === "Index folder" ? "Library" : name === "Run self-test" ? "Diagnostics" : "Ask");
 }
+async function typeQuery() {
+  await userEvent.type(at("Ask").getByLabelText("Question or search"), "Retention policy?");
+}
 const installCalls = () => vi.mocked(invoke).mock.calls.filter(([command]) => command === "update_install");
 const selfTestCalls = () => vi.mocked(invoke).mock.calls.filter(([command]) => command === "self_test");
 const updateButton = () => at("Settings").getByRole("button", { name: "Check for updates" });
@@ -304,6 +307,23 @@ it("disables the button while the command is pending", async () => {
   await waitFor(() => expect(at("Diagnostics").getByRole("button", { name: "Run self-test" })).toBeEnabled());
 });
 
+it("disables Search and Ask until the user enters a query", async () => {
+  render(<App />);
+  const input = at("Ask").getByPlaceholderText("Ask a question or search your library");
+  const search = screen.getByRole("button", { name: "Search" });
+  const ask = screen.getByRole("button", { name: "Ask" });
+  await screen.findByText(/Your library is ready to search/);
+  expect(input).toHaveValue("");
+  expect(search).toBeDisabled();
+  expect(ask).toBeDisabled();
+  await userEvent.type(input, "   ");
+  expect(search).toBeDisabled();
+  expect(ask).toBeDisabled();
+  await typeQuery();
+  expect(search).toBeEnabled();
+  expect(ask).toBeEnabled();
+});
+
 it("indexes with progress then runs a search and a streaming chat", async () => {
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     const params = args as Record<string, unknown>;
@@ -319,6 +339,7 @@ it("indexes with progress then runs a search and a streaming chat", async () => 
     throw new Error("Unexpected command");
   });
   render(<App />);
+  await typeQuery();
   await userEvent.type(at("Library").getByLabelText("Folder"), "/documents");
   await userEvent.click(at("Library").getByRole("button", { name: "Index folder" }));
   expect(screen.getByRole("status")).toHaveTextContent("1/1 · 1 indexed · 0 skipped · 0 failed · fixture.txt");
@@ -428,6 +449,7 @@ it.each(["Index folder", "Search", "Ask", "Run self-test"])("prevents installing
   const pending = deferred();
   vi.mocked(invoke).mockImplementation(async command => command === "update_check" ? available : pending.promise);
   await renderAvailable();
+  if (name === "Search" || name === "Ask") await typeQuery();
   if (name === "Index folder") await userEvent.type(at("Library").getByLabelText("Folder"), "/documents");
   await userEvent.click(controlView(name).getByRole("button", { name }));
   expect(installButton()).toBeDisabled();
@@ -483,6 +505,7 @@ it("asks to check again when no Update is stored", async () => {
 it("shows model pins and disables the pipeline without ever downloading on startup", async () => {
   modelsInvoke.mockResolvedValue(missingModels);
   render(<StrictMode><App /></StrictMode>);
+  await typeQuery();
   expect(await at("Settings").findByLabelText("Models")).toHaveTextContent("Search model, 1 MB · Embedding model · MIT");
   expect(at("Ask").getByText("Search model needed: download or import it first.")).toBeInTheDocument();
   for (const name of ["Index folder", "Search", "Ask"]) expect(controlView(name).getByRole("button", { name })).toBeDisabled();
@@ -511,6 +534,7 @@ it("downloads only on click, streams progress, cancels, clears failure progress 
     }
   });
   render(<App />);
+  await typeQuery();
   await at("Settings").findByLabelText("Models");
   await userEvent.click(at("Settings").getByRole("button", { name: /Download search model/ }));
   expect(await screen.findByText(/40 \/ 100 bytes/)).toBeInTheDocument();
@@ -543,6 +567,7 @@ it("imports the typed folder and displays each result without an alert", async (
 
 it.each(["", "   "])("keeps Index disabled for Folder %j", async folder => {
   render(<App />);
+  await typeQuery();
   await waitFor(() => expect(at("Ask").getByRole("button", { name: "Search" })).toBeEnabled());
   expect(at("Library").getByLabelText("Folder")).toHaveAttribute("placeholder", "Choose a folder to index");
   if (folder) await userEvent.type(at("Library").getByLabelText("Folder"), folder);
@@ -560,6 +585,7 @@ it.each(["pipeline_index", "pipeline_search", "pipeline_ask"])("clears progress 
     return { available: false };
   });
   render(<App />);
+  await typeQuery();
   await waitFor(() => expect(at("Ask").getByRole("button", { name: "Search" })).toBeEnabled());
   await userEvent.type(at("Library").getByLabelText("Folder"), "/missing");
   const name = command === "pipeline_index" ? "Index folder" : command === "pipeline_search" ? "Search" : "Ask";
@@ -576,6 +602,7 @@ it.each([readyModels, missingModels])("shows only Checking models until the firs
   const pending = deferred();
   modelsInvoke.mockReturnValue(pending.promise);
   render(<StrictMode><App /></StrictMode>);
+  await typeQuery();
   const panel = at("Settings").getByLabelText("Models");
   expect(panel).toHaveTextContent("Checking models…");
   expect(within(panel).queryByRole("button")).not.toBeInTheDocument();
@@ -625,6 +652,7 @@ it("keeps Channel download states across models_changed until acquisition ends",
 it("closes the Models panel after a ready import and shows one plain success line", async () => {
   modelsInvoke.mockResolvedValue(missingModels);
   render(<App />);
+  await typeQuery();
   await at("Settings").findByText(/Embedding model/);
   await userEvent.click(at("Settings").getByRole("button", { name: "Import from a folder" }));
   await userEvent.type(at("Settings").getByLabelText("Model folder"), "/offline/models");
@@ -641,6 +669,7 @@ it.each(["Index folder", "Search", "Ask"])("keeps the self-test label while %s r
   const pending = deferred();
   invoke.mockImplementation(async command => command === "update_check" ? { available: false } : pending.promise);
   render(<App />);
+  await typeQuery();
   await waitFor(() => expect(at("Ask").getByRole("button", { name: "Search" })).toBeEnabled());
   await userEvent.type(at("Library").getByLabelText("Folder"), "/docs");
   await userEvent.click(controlView(name).getByRole("button", { name }));
@@ -656,6 +685,7 @@ it.each(["lighthouse.txt", undefined, null, ""])("renders filenames or the ID fa
     return { available: false };
   });
   render(<App />);
+  await typeQuery();
   await waitFor(() => expect(at("Ask").getByRole("button", { name: "Search" })).toBeEnabled());
   await userEvent.click(at("Ask").getByRole("button", { name: "Search" }));
   const label = `${file_name || "Document 12345678"} · Page 2`;
@@ -669,6 +699,7 @@ it.each([["Search", false], ["Ask", false], ["Ask", true]] as const)("shows busy
   const pending = deferred();
   invoke.mockImplementation(async command => command === "update_check" ? { available: false } : pending.promise);
   render(<App />);
+  await typeQuery();
   await waitFor(() => expect(controlView(name).getByRole("button", { name })).toBeEnabled());
   await userEvent.click(controlView(name).getByRole("button", { name }));
   expect(screen.getByRole("status")).toHaveTextContent(name === "Search" ? "Searching…" : "Thinking…");
@@ -689,6 +720,7 @@ it.each(["Search", "Ask"])("clears busy text when %s fails before any result or 
   const pending = new Promise((_, fail) => { reject = fail; });
   invoke.mockImplementation(async command => command === "update_check" ? { available: false } : pending);
   render(<App />);
+  await typeQuery();
   await waitFor(() => expect(controlView(name).getByRole("button", { name })).toBeEnabled());
   await userEvent.click(controlView(name).getByRole("button", { name }));
   expect(screen.getByRole("status")).toHaveTextContent(name === "Search" ? "Searching…" : "Thinking…");
@@ -741,6 +773,7 @@ it.each([false, true])("recovers from import rejection/cancellation (cancel=%s)"
     }
   });
   render(<App />);
+  await typeQuery();
   await at("Settings").findByText(/Embedding model/);
   await userEvent.click(at("Settings").getByRole("button", { name: "Import from a folder" }));
   await userEvent.type(at("Settings").getByLabelText("Model folder"), "/offline/models");
@@ -798,6 +831,7 @@ it.each(["Search", "Ask"])("clears the previous result when %s starts, before it
     if (command === "pipeline_ask") return { kind: "answer", text: "Previous answer", citations: [{ number: 1, doc_id: "doc", page: 1, file_name: "Previous source.txt" }] };
   });
   render(<App />);
+  await typeQuery();
   await waitFor(() => expect(controlView(name).getByRole("button", { name })).toBeEnabled());
   await userEvent.click(screen.getByRole("button", { name: name === "Search" ? "Ask" : "Search" }));
   expect(await screen.findByText(name === "Search" ? "Previous answer" : "Previous search hit")).toBeInTheDocument();
@@ -820,6 +854,7 @@ it.each(["Ask", "Search"])("clears the previous %s result when Index folder star
     return { available: false };
   });
   render(<App />);
+  await typeQuery();
   await waitFor(() => expect(controlView(name).getByRole("button", { name })).toBeEnabled());
   await userEvent.click(controlView(name).getByRole("button", { name }));
   expect(await screen.findByText(name === "Ask" ? "Previous answer" : "Previous search hit")).toBeInTheDocument();
@@ -843,6 +878,7 @@ it("ignores settled Ask tokens while Search runs and after its results arrive", 
     return { available: false };
   });
   render(<App />);
+  await typeQuery();
   await waitFor(() => expect(at("Ask").getByRole("button", { name: "Ask" })).toBeEnabled());
   await userEvent.click(at("Ask").getByRole("button", { name: "Ask" }));
   const channel = invoke.mock.calls.find(([command]) => command === "pipeline_ask")![1].tokens;
@@ -878,6 +914,7 @@ it("offers only the search model on first run", async () => {
 it("disables Search and Ask on a recipe mismatch at launch", async () => {
   modelsInvoke.mockResolvedValue({...readyModels, needs_reindex: true});
   render(<App />);
+  await typeQuery();
   expect(await screen.findByRole("alert")).toHaveTextContent("Your library needs re-indexing for the new search model");
   expect(at("Ask").getByRole("button", {name: "Search"})).toBeDisabled();
   expect(at("Ask").getByRole("button", {name: "Ask"})).toBeDisabled();
@@ -888,6 +925,7 @@ it("prefills Re-index and enables search after the recipe switch", async () => {
   modelsInvoke.mockResolvedValueOnce({...readyModels, needs_reindex: true, last_indexed_folder: "/previous/documents"})
     .mockResolvedValue({...readyModels, needs_reindex: false});
   render(<App />);
+  await typeQuery();
   const button = await at("Library").findByRole("button", {name: "Re-index"});
   expect(screen.getByPlaceholderText("Choose a folder to index")).toHaveValue("/previous/documents");
   await userEvent.click(button);
@@ -907,6 +945,7 @@ it("keeps Search disabled when Re-index is cancelled", async () => {
   const pending = deferred();
   invoke.mockImplementation((command: string) => command === "pipeline_index" ? pending.promise : Promise.resolve({available: false}));
   render(<App />);
+  await typeQuery();
   await userEvent.click(await at("Library").findByRole("button", {name: "Re-index"}));
   await userEvent.click(at("Library").getByRole("button", {name: "Cancel indexing"}));
   expect(modelsInvoke.mock.calls.some(([command]) => command === "models_cancel")).toBe(true);
@@ -926,6 +965,7 @@ it.each([true, false])("reports unfinished Re-index with counts and allows retry
     return {available: false};
   });
   render(<App />);
+  await typeQuery();
   await userEvent.click(await at("Library").findByRole("button", {name: "Re-index"}));
   const error = await screen.findByText(/Re-index did not finish: 1 indexed, 0 skipped, 1 failed/);
   expect(error).toHaveTextContent("file.pdf: PDFium asset missing");
@@ -944,6 +984,7 @@ it.each(["durability", "generation cleanup"])("shows a published index warning a
     return {available: false};
   });
   render(<App />);
+  await typeQuery();
   await userEvent.click(await at("Library").findByRole("button", {name: "Re-index"}));
   expect(await screen.findByText(message)).toBeInTheDocument();
   expect(screen.queryByText(/Re-index did not finish/)).not.toBeInTheDocument();
@@ -987,6 +1028,7 @@ it("renders both answer paths for no_answer without a failure", async () => {
   modelsInvoke.mockResolvedValue({...readyModels, answer:{state:"none"},offer:[answerTier]});
   invoke.mockImplementation(async command => command === "pipeline_ask" ? {kind:"no_answer"} : {available:false});
   render(<App />);
+  await typeQuery();
   await waitFor(() => expect(at("Ask").getByRole("button", {name:"Ask"})).toBeEnabled());
   await userEvent.click(at("Ask").getByRole("button", {name:"Ask"}));
   expect(await at("Settings").findByText("Get written answers on this computer.")).toBeInTheDocument();
@@ -1000,6 +1042,7 @@ it("renders both answer paths for no_answer without a failure", async () => {
 it.each(["downloading","checking","paused","failed"])("keeps Search and the active answer usable during target %s", async state => {
   modelsInvoke.mockResolvedValue({...readyModels,answer:{state:"ready",pin:answerPin},target:{pin:{...answerPin,sha256:"new"},state},offer:[answerTier]});
   render(<App />);
+  await typeQuery();
   await waitFor(() => expect(at("Ask").getByRole("button",{name:"Search"})).toBeEnabled());
   expect(at("Ask").getByRole("button",{name:"Ask"})).toBeEnabled();
 });
@@ -1007,6 +1050,7 @@ it.each(["downloading","checking","paused","failed"])("keeps Search and the acti
 it("refreshes background checking from models_changed without polling", async () => {
   modelsInvoke.mockResolvedValue({...readyModels,answer:{state:"checking",pin:answerPin}});
   render(<App />);
+  await typeQuery();
   expect(await at("Settings").findByText("Checking your answer model")).toBeInTheDocument();
   expect(at("Ask").getByRole("button",{name:"Search"})).toBeEnabled();
   modelsInvoke.mockResolvedValue({...readyModels,answer:{state:"ready",pin:answerPin}});
@@ -1021,6 +1065,7 @@ it("sends only the transfer cancel while adding answers and keeps Search enabled
   modelsInvoke.mockResolvedValue({...readyModels,answer:{state:"none"},offer:[answerTier]});
   invoke.mockImplementation(command => command === "pipeline_ask" ? Promise.resolve({kind:"no_answer"}) : command === "answer_add" ? pending.promise : Promise.resolve({available:false}));
   render(<App />);
+  await typeQuery();
   await waitFor(() => expect(at("Ask").getByRole("button",{name:"Ask"})).toBeEnabled());
   await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
   await userEvent.click(await at("Settings").findByRole("button",{name:/^Add answer model · /}));
@@ -1034,6 +1079,7 @@ it("sends only the transfer cancel while adding answers and keeps Search enabled
 it("keeps import failures visible while the verified search model remains usable", async () => {
   modelsInvoke.mockImplementation(async command => command === "models_status" ? readyModels : [{file:"answer.gguf",result:"sha256 mismatch"}]);
   render(<App />);
+  await typeQuery();
   await waitFor(() => expect(at("Ask").getByRole("button",{name:"Search"})).toBeEnabled());
   await userEvent.click(at("Settings").getByRole("button",{name:"Import from a folder"}));
   await userEvent.type(at("Settings").getByLabelText("Model folder"),"/offline/models");
@@ -1048,6 +1094,7 @@ it.each(["ready", "failed"])("clears checking Ask state when models_changed repo
   modelsInvoke.mockResolvedValue({...readyModels,answer:{state:"checking",pin:answerPin}});
   invoke.mockImplementation(async command => command === "pipeline_ask" ? {kind:"checking"} : {available:false});
   render(<App />);
+  await typeQuery();
   await waitFor(() => expect(at("Ask").getByRole("button",{name:"Ask"})).toBeEnabled());
   await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
   expect(at("Settings").getAllByText("Checking your answer model")).toHaveLength(1);
@@ -1063,6 +1110,7 @@ it("shows Checking during a cold Ask when verification could not be recorded", a
   modelsInvoke.mockResolvedValue({...readyModels,answer:{state:"ready",pin:answerPin},files:[{...answerPin,verified:false}]});
   invoke.mockImplementation(command => command === "pipeline_ask" ? pending.promise : Promise.resolve({available:false}));
   render(<App />);
+  await typeQuery();
   await waitFor(() => expect(at("Ask").getByRole("button",{name:"Ask"})).toBeEnabled());
   await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
   expect(screen.getByRole("status")).toHaveTextContent("Checking your answer model");
@@ -1080,6 +1128,7 @@ it("offers every eligible tier largest first and adds Qwen3-4B directly on a sea
   modelsInvoke.mockResolvedValue({...readyModels,answer:{state:"none"},ram_bytes:64 * 2**30,offer:[small,medium,large]});
   invoke.mockImplementation(async command => command === "pipeline_ask" ? {kind:"no_answer"} : {available:false});
   render(<App />);
+  await typeQuery();
   await waitFor(() => expect(at("Ask").getByRole("button",{name:"Ask"})).toBeEnabled());
   await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
   const buttons = await at("Settings").findAllByRole("button",{name:/^Add answer model · /});
@@ -1119,7 +1168,7 @@ it("refreshes a rejected answer_switch and re-enables model controls", async () 
 it("shows installed RAM as 48 GB in the large-model warning", async () => {
   modelsInvoke.mockResolvedValue({...readyModels,answer:{state:"ready",pin:{...answerPin,name:"qwen3.6-35b-a3b"}},ram_bytes:48 * 2**30,offer:[answerTier]});
   render(<App />);
-  expect(await at("Settings").findByText("This model uses about 39 GB of memory on a PC with 48 GB. A smaller model is available.")).toBeInTheDocument();
+  expect(await at("Settings").findByText("This model uses about 39 GB of memory on a Mac with 48 GB. A smaller model is available.")).toBeInTheDocument();
 });
 
 
@@ -1208,7 +1257,9 @@ it("keeps Search and Index enabled during cloud Ask and ignores cancelled callba
   if(command==="pipeline_search")return { hits: [{chunk:{chunk_id:"hit",doc_id:"doc",page:1,text:"Search hit"},score:1}], unavailable: [] };
   return {available:false};
  });
- render(<App />);await at("Settings").findByText("Saved key ending in 1234",{exact:false});
+ render(<App />);
+ await typeQuery();
+ await at("Settings").findByText("Saved key ending in 1234",{exact:false});
  await userEvent.type(at("Library").getByLabelText("Folder"),"/documents");await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
  expect(await screen.findByText("First token")).toBeInTheDocument();expect(at("Ask").getByRole("button",{name:"Search"})).toBeEnabled();expect(at("Library").getByRole("button",{name:"Index folder"})).toBeEnabled();
  await userEvent.click(at("Ask").getByRole("button",{name:"Search"}));expect(await screen.findByText("Search hit")).toBeInTheDocument();expect(screen.getByText("First token")).toBeInTheDocument();
@@ -1220,7 +1271,9 @@ it("keeps Search and Index enabled during cloud Ask and ignores cancelled callba
 it("labels the chosen provider and replaces partial tokens on failure", async () => {
  cloudInvoke.mockResolvedValue(apiReady);
  invoke.mockImplementation(async(command,args)=>{if(command==="pipeline_ask"){args.tokens.onmessage("Partial answer");return {kind:"cloud_error",reason:"quota",message:"Account out of credit",answered_by:null};}return {available:false};});
- render(<App />);await at("Settings").findByText("Saved key ending in 1234",{exact:false});await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));expect(await screen.findByText("Account out of credit")).toBeInTheDocument();expect(screen.queryByText("Partial answer")).not.toBeInTheDocument();
+ render(<App />);
+ await typeQuery();
+ await at("Settings").findByText("Saved key ending in 1234",{exact:false});await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));expect(await screen.findByText("Account out of credit")).toBeInTheDocument();expect(screen.queryByText("Partial answer")).not.toBeInTheDocument();
  invoke.mockImplementation(async(command)=>command==="pipeline_ask"?{kind:"answer",text:"Answer",citations:[],answered_by:"anthropic"}:{available:false});
  await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));expect(screen.getAllByText("Answered by Anthropic")).toHaveLength(2);
 });
@@ -1235,6 +1288,7 @@ it("completes a local Ask and releases the pipeline after cloud Stop", async () 
   return {available:false};
  });
  render(<App />);
+ await typeQuery();
  await at("Settings").findByText("Saved key ending in 1234",{exact:false});
  await userEvent.type(at("Library").getByLabelText("Folder"),"/documents");
  await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
@@ -1317,6 +1371,7 @@ it("offers answer models after turning off the smallest model from the smaller-m
     return command === "pipeline_ask" ? {kind:"no_answer"} : {available:false};
   });
   render(<App />);
+  await typeQuery();
   await userEvent.click(await at("Settings").findByRole("button",{name:"Use a smaller model"}));
   expect(screen.queryByRole("button",{name:/^Switch to /})).not.toBeInTheDocument();
   await userEvent.click(at("Settings").getByRole("button",{name:"Turn off"}));
@@ -1335,6 +1390,7 @@ it("keeps the offered tier rows in place through download, checking and completi
   const pending = deferred();
   invoke.mockImplementation(async command => command === "pipeline_ask" ? {kind:"no_answer"} : command === "answer_add" ? pending.promise : {available:false});
   const {container} = render(<App />);
+  await typeQuery();
   await waitFor(() => expect(at("Ask").getByRole("button",{name:"Ask"})).toBeEnabled());
   await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
   await at("Settings").findAllByRole("button",{name:/^Add answer model · /});
@@ -1357,6 +1413,7 @@ it("keeps the offered tier rows in place through download, checking and completi
 it("renders safe answer Markdown and leaves citations unchanged", async () => {
   invoke.mockImplementation(async command => command === "pipeline_ask" ? {kind:"answer",text:'**bold** and *italic* [1]\n- item\n<script>alert(1)</script> [web](https://example.com)',citations:[{number:1,doc_id:"doc",page:2}],answered_by:"local"} : {available:false});
   const {container} = render(<App />);
+  await typeQuery();
   await waitFor(() => expect(at("Ask").getByRole("button",{name:"Ask"})).toBeEnabled());
   await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
   expect(await screen.findByText("bold")).toHaveProperty("tagName","STRONG");
@@ -1419,6 +1476,7 @@ it("shows the handoff boundary after removal and retains the working Ask path", 
     if (command === "app_disconnect") {removed = true; return {message: "Research app can no longer read your library. A result vectorAIz already sent may still arrive in Research app, and what it already has can't be taken back."};}
   });
   render(<App />);
+  await typeQuery();
   expect(await screen.findByText("Connected to Research app. Ask in Research app, and it searches your library here.")).toBeInTheDocument();
   expect(at("Ask").getByRole("button", {name: "Ask"})).toBeEnabled();
   await userEvent.click(at("AI apps").getByRole("button", {name: "Remove Research app"}));
@@ -1442,6 +1500,7 @@ it("keeps Search retryable after an MCP-held inference lock reports busy", async
     return {};
   });
   render(<App />);
+  await typeQuery();
   await userEvent.click(at("Ask").getByRole("button", {name: "Search"}));
   expect(await screen.findByRole("alert")).toHaveTextContent("vectorAIz is busy indexing. Try again in a moment.");
   await userEvent.click(at("Ask").getByRole("button", {name: "Search"}));
@@ -1452,6 +1511,7 @@ it("shows the connected-app line and in-app chooser when no in-app answer path i
   appInvoke.mockResolvedValue(appStatus());
   cloudInvoke.mockResolvedValue({default: null, api_key: {enabled: false, provider: null, key_present: false}, consent_current: false});
   render(<App />);
+  await typeQuery();
   expect(await screen.findByText("Connected to Research app. Ask in Research app, and it searches your library here.")).toBeInTheDocument();
   expect(at("Ask").getByRole("button", {name: "Search"})).toBeEnabled();
   expect(screen.getByRole("button", {name: "Ask"})).toBeEnabled();
@@ -1501,6 +1561,7 @@ it("hides unfinished emphasis during Ask and restores a finished unmatched marke
     return {available:false};
   });
   render(<App />);
+  await typeQuery();
   await waitFor(() => expect(at("Ask").getByRole("button",{name:"Ask"})).toBeEnabled());
   await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
   expect(await screen.findByText("Key fa")).toBeInTheDocument();
@@ -1764,7 +1825,7 @@ it("A7 keeps the update banner on every view and manual results in Settings > Up
   expect(await within(updates).findByText("vectorAIz is up to date.")).toBeVisible();
   const diagnostics = screen.getByText("Network activity and diagnostics").closest("details")!;
   expect(diagnostics.open).toBe(false);
-  expect(within(diagnostics).getByText("Update checks: github.com/aidotmarket/vectoraiz-test-builds")).toBeInTheDocument();
+  expect(within(diagnostics).getByText("Update checks: github.com (vectorAIz releases)")).toBeInTheDocument();
 });
 
 it.each(["download", "cancel", "error"])("A7 fresh profile downloads from Ask, focuses Cancel, and keeps %s feedback in Models", async outcome => {
@@ -1875,12 +1936,13 @@ it.each(["success", "cancel", "disclosure error", "confirm error", "save error"]
 it.each(["success", "cancel", "error"])("A7 Claude from Ask follows disclosure, card install and %s focus", async outcome => {
   let clients: typeof connectedApp[] = [];
   const claude = {...connectedApp,app:"claude_desktop",name:"Claude Desktop",last_call:""};
+  const moveMessage = "Move vectorAIz to your Applications folder and reopen it before connecting AI apps.";
   cloudInvoke.mockResolvedValue({...apiReady,default:null,api_key:{enabled:false}});
   appInvoke.mockImplementation(async command => {
     if (command === "app_status") return appStatus(clients);
     if (command === "app_disclosure") return {version:"current",strings:["Connect Claude Desktop", "Anthropic handles what Claude reads.", "Whole documents", "Grant access"]};
     if (command === "app_connect_claude") {
-      if (outcome === "error") throw "Cannot write extension";
+      if (outcome === "error") throw moveMessage;
       clients = [claude];
       return {client_id:claude.client_id,bundle:"vectoraiz.mcpb",opened:"reveal"};
     }
@@ -1896,7 +1958,7 @@ it.each(["success", "cancel", "error"])("A7 Claude from Ask follows disclosure, 
   }
   await userEvent.click(screen.getByRole("button", {name:"Grant access"}));
   if (outcome === "error") {
-    expect(await screen.findByRole("status")).toHaveTextContent("Cannot write extension");
+    expect(await screen.findByRole("status")).toHaveTextContent(moveMessage);
     await userEvent.click(screen.getByRole("button", {name:"Cancel"}));
     expect(screen.getByRole("button", {name:"Connect Claude Desktop"})).toHaveFocus();
     return;
@@ -1921,6 +1983,7 @@ it.each(["local", "setup cancel", "setup error", "consent_required"])("A7 cloud 
     return apiReady;
   });
   render(<App />);
+  await typeQuery();
   await userEvent.click(await screen.findByRole("button", {name:"Ask"}));
   if (outcome === "local") {
     await userEvent.click(screen.getByRole("button", {name:"Use on this computer"}));
@@ -2007,6 +2070,7 @@ it("A7 attributes a cloud error finishing during indexing to Ask, then an index 
     return command === "pipeline_ask" ? asking.promise : {available:false};
   });
   render(<App />);
+  await typeQuery();
   await userEvent.click(await screen.findByRole("button", {name:"Ask"}));
   await userEvent.click(screen.getByRole("link", {name:"Library"}));
   await userEvent.type(screen.getByLabelText("Folder"), "/docs");
@@ -2038,6 +2102,7 @@ it.each(["chooser", "cloud recovery", "automatic consent recovery"])("A7 reopens
     ? {kind:"cloud_error",reason:origin === "automatic consent recovery" ? "consent_required" : "quota",message:"Cloud unavailable"}
     : {available:false});
   render(<App />);
+  if (origin !== "chooser") await typeQuery();
   if (origin !== "chooser") await userEvent.click(await screen.findByRole("button", {name:"Ask"}));
   const trigger = () => screen.getByRole("button", {name:origin === "chooser" ? "Set up" : "Use your Anthropic or OpenAI API key"});
   if (origin !== "automatic consent recovery") await userEvent.click(await screen.findByRole("button", {name:origin === "chooser" ? "Set up" : "Use your Anthropic or OpenAI API key"}));
@@ -2066,6 +2131,7 @@ it("A8 no_answer keeps the local chooser and model acquisition offers in Setting
   modelsInvoke.mockResolvedValue({...readyModels,answer:{state:"none"},offer:[answerTier]});
   invoke.mockImplementation(async command => command === "pipeline_ask" ? {kind:"no_answer"} : {available:false});
   render(<App />);
+  await typeQuery();
   await userEvent.click(await screen.findByRole("button", {name:"Ask"}));
   await userEvent.click(await screen.findByRole("button", {name:"Add answer model"}));
   expect(screen.getByRole("link", {name:"Settings"})).toHaveAttribute("aria-current", "page");
@@ -2121,6 +2187,7 @@ it.each([null, "local", "api_key"] as const)("A8 Search and Ask survive every cl
     appInvoke.mockResolvedValue(appStatus(client ? [client] : []));
     invoke.mockImplementation(async command => command === "pipeline_ask" ? {kind:source ? "answer" : "no_answer",text:"answer"} : {available:false});
     render(<App />);
+    await typeQuery();
     await waitFor(() => expect(screen.getByRole("button", {name:"Ask"})).toBeEnabled());
     await userEvent.click(screen.getByRole("button", {name:"Ask"}));
     expect(screen.getByRole("button", {name:"Search"})).toBeEnabled();
@@ -2135,6 +2202,7 @@ it("A8 a stale no_answer cannot override a newly selected source", async () => {
   modelsInvoke.mockResolvedValue({...readyModels,answer:{state:"ready",pin:answerPin}});
   invoke.mockImplementation(async command => command === "pipeline_ask" ? {kind:"no_answer"} : {available:false});
   render(<App />);
+  await typeQuery();
   await userEvent.click(await screen.findByRole("button", {name:"Ask"}));
   await userEvent.click(await screen.findByRole("button", {name:"Use on this computer"}));
   for (const view of ["Ask", "Settings"] as const) {
@@ -2148,6 +2216,7 @@ it.each(["cancel", "failure"])("A8 local chooser survives offers and acquisition
   const acquisition = deferred();
   invoke.mockImplementation(command => command === "pipeline_ask" ? Promise.resolve({kind:"no_answer"}) : command === "answer_add" ? acquisition.promise : Promise.resolve({available:false}));
   render(<App />);
+  await typeQuery();
   await userEvent.click(await screen.findByRole("button", {name:"Add answer model"}));
   expect(screen.getByRole("button", {name:"Add answer model"})).toBeInTheDocument();
   expect(screen.getAllByText(/uses about 4.0 GB/).length).toBeGreaterThan(0);
@@ -2237,6 +2306,7 @@ it("A8 confirming a different provider leaves the streamed saved-provider answer
     return {available:false};
   });
   render(<App />);
+  await typeQuery();
   await waitFor(() => expect(cloudInvoke).toHaveBeenCalledWith("cloud_status",undefined));
   await userEvent.click(screen.getByRole("button", {name:"Ask"}));
   expect(await screen.findByText("First")).toBeInTheDocument();
@@ -2261,6 +2331,7 @@ it.each(["anthropic", "openai"] as const)("A8 stale %s consent Cancel keeps Ask 
   });
   invoke.mockImplementation(async command => command === "pipeline_ask" ? current ? {kind:"answer",text:"Saved key works",answered_by:provider} : {kind:"cloud_error",reason:"consent_required"} : {available:false});
   render(<App />);
+  await typeQuery();
   await waitFor(() => expect(cloudInvoke).toHaveBeenCalled());
   await userEvent.click(screen.getByRole("button", {name:"Ask"}));
   await userEvent.click(await screen.findByRole("button", {name:"Cancel"}));
@@ -2309,6 +2380,7 @@ const firstRunBrand = "vectorAIz is made by ai.market. It is free and open sourc
 
 it("B2 shows the exact branding paragraph once on first run, without repeating on Ask or restart", async () => {
   const mounted = render(<App />);
+  await typeQuery();
   expect(await screen.findAllByText(firstRunBrand)).toHaveLength(1);
   await userEvent.click(screen.getByRole("button", {name:"Ask"}));
   expect(screen.queryByText(firstRunBrand)).not.toBeInTheDocument();

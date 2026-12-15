@@ -583,7 +583,7 @@ impl State {
                     .join("generations")
                     .join(&row.generation)
                     .join("lance");
-                let rankings = search_generation(&path, query, vector, top_k).await?;
+                let rankings = search_generation(&path, query, vector, top_k, false).await?;
                 Ok::<_, anyhow::Error>((doc, rankings))
             }
             .await;
@@ -768,7 +768,8 @@ pub fn readback_staged_generation(
             .first()
             .context("staged generation has no chunks")?;
         let query = chunk.text.split_whitespace().next().unwrap_or("probe");
-        search_generation(&generation.join("lance"), query, &chunk.embedding, 1).await?;
+        // Validate both indexes before publication.
+        search_generation(&generation.join("lance"), query, &chunk.embedding, 1, true).await?;
         Ok(())
     };
     tokio::runtime::Builder::new_current_thread()
@@ -802,6 +803,7 @@ async fn search_generation(
     query: &str,
     vector: &[f32],
     top_k: usize,
+    require_fts: bool,
 ) -> Result<(RankedChunks, RankedChunks)> {
     let mut semantic = Vec::new();
     let mut lexical = Vec::new();
@@ -818,17 +820,31 @@ async fn search_generation(
         .try_collect::<Vec<_>>()
         .await?;
     collect_scores(&batches, "_distance", &mut semantic)?;
-    let batches = table
-        .query()
-        .full_text_search(lance_index::scalar::FullTextSearchQuery::new(
-            query.to_owned(),
-        ))
-        .limit(top_k * 3)
-        .execute()
-        .await?
-        .try_collect::<Vec<_>>()
-        .await?;
-    collect_scores(&batches, "_score", &mut lexical)?;
+    if !query.trim().is_empty() {
+        let result = async {
+            let batches = table
+                .query()
+                .full_text_search(lance_index::scalar::FullTextSearchQuery::new(
+                    query.to_owned(),
+                ))
+                .limit(top_k * 3)
+                .execute()
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?;
+            collect_scores(&batches, "_score", &mut lexical)
+        }
+        .await;
+        if let Err(error) = result {
+            if require_fts {
+                return Err(error);
+            }
+            lexical.clear();
+            eprintln!(
+                "Warning: full-text search failed; using semantic results for this generation"
+            );
+        }
+    }
     Ok((semantic, lexical))
 }
 
@@ -1025,6 +1041,46 @@ impl crate::Store for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn search_keeps_semantic_results_without_a_full_text_index() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().canonicalize().unwrap();
+        let vector = vec![1.0, 0.0, 0.0];
+        let batch = chunks_batch(&[Chunk {
+            chunk_id: "chunk".into(),
+            doc_id: "document".into(),
+            text: "Searchable text".into(),
+            page: 1,
+            heading_path: vec![],
+            token_count: 2,
+            embedding: vector.clone(),
+        }])
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        lancedb::connect(path.to_str().unwrap())
+            .execute()
+            .await
+            .unwrap()
+            .create_table("chunks", Box::new(reader))
+            .execute()
+            .await
+            .unwrap();
+
+        assert!(search_generation(&path, "searchable", &vector, 1, true)
+            .await
+            .is_err());
+        let (semantic, lexical) = search_generation(&path, "searchable", &vector, 1, false)
+            .await
+            .unwrap();
+        assert_eq!(semantic, [("chunk".into(), 0.0)]);
+        assert!(lexical.is_empty());
+        let (blank_semantic, blank_lexical) = search_generation(&path, " \t", &vector, 1, true)
+            .await
+            .unwrap();
+        assert_eq!(blank_semantic, semantic);
+        assert!(blank_lexical.is_empty());
+    }
 
     #[test]
     fn wal_header_checks_protect_real_sqlite_commits() {

@@ -51,7 +51,7 @@ export const M1_COPY = {
   turnOff: "Turn off",
   inUse: "In use",
   switch: (name: string) => `Switch to ${name}`,
-  warning: (bytes: number) => `This model uses about 39 GB of memory on a PC with ${Math.round(bytes / 2**30)} GB. A smaller model is available.`,
+  warning: (bytes: number) => `This model uses about 39 GB of memory on a Mac with ${Math.round(bytes / 2**30)} GB. A smaller model is available.`,
   switching: "Switching after the current search finishes",
   targetState: {downloading: "Downloading answer model", paused: "Download paused", checking: "Checking answer model", failed: "Answer model download failed"},
   delete: "Delete",
@@ -85,7 +85,7 @@ export const M2_COPY = {
   review: "Review and confirm",
   last4: (s: string) => `Saved key ending in ${s}`, stored: "Your key is stored in this computer's password store.",
   network: "Network activity", downloads: "Model downloads: huggingface.co, only while downloading",
-  updates: "Update checks: github.com/aidotmarket/vectoraiz-test-builds",
+  updates: "Update checks: github.com (vectorAIz releases)",
   destinations: {anthropic: "api.anthropic.com", openai: "api.openai.com"}, on: "On", off: "Off",
   proxy: "Connections use this computer's network and proxy settings.",
   answered: {local: "Answered on this computer", anthropic: "Answered by Anthropic", openai: "Answered by OpenAI"},
@@ -160,7 +160,7 @@ export default function App() {
   const [selfTestRunning, setSelfTestRunning] = useState(false);
   const [folder, setFolder] = useState("");
   const [replaceFolder, setReplaceFolder] = useState(false);
-  const [query, setQuery] = useState("What is the orbital archive retention policy?");
+  const [query, setQuery] = useState("");
   const [progress, setProgress] = useState("");
   const [indexError, setIndexError] = useState("");
   const [indexProgress, setIndexProgress] = useState("");
@@ -578,10 +578,10 @@ export default function App() {
       {view === "Ask" && <section className="view stack" aria-label="Ask your library">
         <header><h1>Ask your library</h1>{models?.last_indexed_folder && <p className="muted library-summary" title={readableFolder(models.last_indexed_folder).path}>{readableFolder(models.last_indexed_folder).name}{indexedCount?.folder === models.last_indexed_folder ? ` · ${indexedCount.count}` : ""}</p>}</header>
         <div className="card stack">
-          <label>Question or search <input id="question" className="bg-white text-slate-950 p-2 w-full" value={query} onChange={event => setQuery(event.target.value)} /></label>
+          <label>Question or search <input id="question" className="bg-white text-slate-950 p-2 w-full" placeholder="Ask a question or search your library" value={query} onChange={event => setQuery(event.target.value)} /></label>
           <div className="actions">
-            <button className={buttonStyle} disabled={pipelineDisabled || models?.needs_reindex} onClick={search}>Search</button>
-            <button className="button primary" disabled={pipelineDisabled || answerRunning || models?.needs_reindex} onClick={ask}>Ask</button>
+            <button className={buttonStyle} disabled={pipelineDisabled || models?.needs_reindex || !query.trim()} onClick={search}>Search</button>
+            <button className="button primary" disabled={pipelineDisabled || answerRunning || models?.needs_reindex || !query.trim()} onClick={ask}>Ask</button>
             {cloud?.default && <span className="chip">{cloud.default === "local" ? M2_COPY.answered.local : M2_COPY.answered[cloud.api_key.provider ?? "anthropic"]}</span>}
           </div>
           {error && <p role="alert">{error}</p>}

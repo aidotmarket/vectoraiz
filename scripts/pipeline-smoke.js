@@ -211,6 +211,9 @@ const report = checkpoint => window.__TAURI_INTERNALS__.invoke('self_test', { ch
   await pipelineWait(() => document.querySelector('#index-feedback').textContent.includes('20/20') && !button('Index folder').disabled);
   await report('indexed');
   await navigate('Ask');
+  const question = document.querySelector('#question');
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(question, query);
+  question.dispatchEvent(new Event('input', { bubbles: true }));
   await pipelineWait(() => button('Search') && !button('Search').disabled);
   button('Search').click();
   await pipelineWait(() => activeView().querySelector('section ol li')?.textContent.includes('thirty days') && !button('Ask').disabled);

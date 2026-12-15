@@ -300,10 +300,26 @@ pub(crate) async fn scan(
         });
     }
     let mut files = Vec::new();
+    let mut stats = Progress::default();
     for entry in walk_entries(&folder, true) {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
+                if let Some(path) = error.path().filter(|path| {
+                    *path != folder
+                        && error.io_error().is_some_and(|error| {
+                            error.kind() == std::io::ErrorKind::PermissionDenied
+                        })
+                }) {
+                    stats.failed += 1;
+                    if stats.failure_examples.len() < 3 {
+                        let name = path.strip_prefix(&folder).unwrap_or(path).display();
+                        stats
+                            .failure_examples
+                            .push(format!("{name}: permission denied"));
+                    }
+                    continue;
+                }
                 return Ok(ScanOutcome {
                     source: Some(folder),
                     unavailable: true,
@@ -338,10 +354,7 @@ pub(crate) async fn scan(
         }
     }
     files.sort();
-    let mut stats = Progress {
-        total: files.len(),
-        ..Default::default()
-    };
+    stats.total = files.len() + stats.failed;
     let mut outcome = ScanOutcome {
         completed_walk: true,
         source: Some(folder.clone()),
@@ -741,6 +754,63 @@ fn validate_citations(text: &str, count: usize) -> Result<()> {
 mod tests {
     use super::*;
     include!("../tests/support/image_only_pdf.rs");
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scan_skips_unreadable_subdirectory_but_rejects_it_as_root() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let assets = repo.join(".assets");
+        let engines =
+            Engines::load_embedding(&assets, &repo.join("spike/fixtures/models.json"), true)
+                .unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let folder = source.path().canonicalize().unwrap();
+        let readable = folder.join("readable.txt");
+        fs::write(&readable, "A searchable document.").unwrap();
+        let denied = folder.join("denied");
+        fs::create_dir(&denied).unwrap();
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let index = tempfile::tempdir().unwrap();
+        let mut workspace =
+            ScanWorkspace::new(index.path(), index.path(), vec![], "source", "recipe").unwrap();
+        let result = scan(
+            &mut workspace,
+            &folder,
+            index.path(),
+            &engines,
+            &assets,
+            |_| {},
+        )
+        .await;
+        let root_result = scan(
+            &mut workspace,
+            &denied,
+            index.path(),
+            &engines,
+            &assets,
+            |_| {},
+        )
+        .await;
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let result = result.unwrap();
+        assert!(result.completed_walk);
+        assert!(!result.unavailable);
+        assert_eq!(result.stats.completed, 1);
+        assert_eq!(result.stats.failed, 1);
+        assert_eq!(result.stats.infrastructure_failed, 0);
+        assert_eq!(result.stats.failure_examples, ["denied: permission denied"]);
+        let documents = workspace.state.unwrap().documents().unwrap();
+        assert_eq!(documents.len(), 1);
+        assert_eq!(Path::new(&documents[0].path), readable);
+        assert!(root_result.unwrap().unavailable);
+    }
 
     #[tokio::test]
     async fn image_only_pdf_is_a_named_content_failure_alongside_good_files() {
