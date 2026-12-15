@@ -801,7 +801,7 @@ async fn pipeline_index<R: tauri::Runtime>(
     operations: tauri::State<'_, models::Operations>,
     folder: String,
     progress: tauri::ipc::Channel<vz_core::index::Progress>,
-) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, tauri::ipc::InvokeError> {
     let _timer = vz_core::engine::PhaseTimer::new("pipeline_index_total");
     let desktop_pipeline::IndexOperation {
         cache: guard,
@@ -821,7 +821,7 @@ async fn pipeline_index<R: tauri::Runtime>(
     }
     let data = data_root(&app)?;
     let (_, assets, pins) = pipeline_paths(&app)?;
-    tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
         let mut cache = guard;
         #[cfg(feature = "smoke-test")]
         if hold {
@@ -853,7 +853,12 @@ async fn pipeline_index<R: tauri::Runtime>(
                 ))?;
             Ok(serde_json::to_value(result)?)
         };
-        run().map_err(desktop_pipeline::reindex_error)
+        run().map_err(|error| -> tauri::ipc::InvokeError {
+            match error.downcast::<vz_core::active_index::IncompleteScan>() {
+                Ok(report) => report.into(),
+                Err(error) => desktop_pipeline::reindex_error(error).into(),
+            }
+        })
     })
     .await
     .map_err(|e| e.to_string())?

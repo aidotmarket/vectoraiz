@@ -106,6 +106,10 @@
               "score"
             ]
           }
+        },
+        "lexical_degraded": {
+          "type": "boolean",
+          "description": "Keyword search was unavailable for one or more files."
         }
       },
       "required": [

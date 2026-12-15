@@ -10,6 +10,12 @@ import { EstateInventory } from "./components/EstateInventory";
 
 interface SkippedFolder { path: string; reason: string; previously_indexed_removed: number }
 interface Progress { completed: number; failed: number; infrastructure_failed: number; failure_examples: string[]; skipped_folders?: SkippedFolder[]; seal_warnings?: string[]; infrastructure_examples: string[]; skipped: number; total: number; path: string; reason?: string }
+function formatSkippedFolders(folders: SkippedFolder[]) {
+  const skipped = folders.map(({path, reason, previously_indexed_removed: removed}) =>
+    `${readableFolder(path).path} (${reason})${removed ? ` (${removed} previously indexed ${removed === 1 ? "file" : "files"} removed from search)` : ""}`);
+  return `Skipped ${folders.length} ${folders.length === 1 ? "folder" : "folders"}: ${skipped.join("; ")}`;
+}
+
 export function formatIndexProgress(p: Progress) {
   const failures = p.failure_examples ?? [];
   const folders = p.skipped_folders ?? [];
@@ -18,11 +24,7 @@ export function formatIndexProgress(p: Progress) {
   if (p.path) details.push(readableFolder(p.path).path);
   if (p.reason) details.push(p.reason);
   if (failures.length) details.push(`Failed files: ${failures.join("; ")}${remaining ? `; and ${remaining} more` : ""}`);
-  if (folders.length) {
-    const skipped = folders.map(({path, reason, previously_indexed_removed: removed}) =>
-      `${readableFolder(path).path} (${reason})${removed ? ` (${removed} previously indexed ${removed === 1 ? "file" : "files"} removed from search)` : ""}`);
-    details.push(`Skipped ${folders.length} ${folders.length === 1 ? "folder" : "folders"}: ${skipped.join("; ")}`);
-  }
+  if (folders.length) details.push(formatSkippedFolders(folders));
   if (p.seal_warnings?.length) details.push(...p.seal_warnings);
   return details.join(" · ");
 }
@@ -339,10 +341,16 @@ export default function App() {
       setIndexedCount(result?.failed === 0 && Number.isInteger(result.completed) && Number.isInteger(result.skipped) && result.completed + result.skipped === result.total && next?.last_indexed_folder ? {folder: next.last_indexed_folder, count: result.completed + result.skipped} : undefined);
     }
     catch (cause) {
-      const detail = String(cause);
+      let detail = String(cause);
+      let skippedFolders: SkippedFolder[] = [];
+      if (typeof cause === "object" && cause !== null && "message" in cause && typeof cause.message === "string"
+        && "skipped_folders" in cause && Array.isArray(cause.skipped_folders)) {
+        detail = cause.message;
+        skippedFolders = cause.skipped_folders;
+      }
       setIndexError(detail.startsWith("Re-index did not finish") || detail.startsWith("Index published;") ? detail : !receivedProgress ? `Re-index did not finish: ${detail}` :
         `Re-index did not finish: ${counts.completed} indexed, ${counts.skipped} skipped, ${counts.failed} failed, ${counts.total} total; ${detail}`);
-      setIndexProgress("");
+      setIndexProgress(skippedFolders.length ? formatSkippedFolders(skippedFolders) : "");
       if (detail.startsWith("Index published;")) await refreshModels().catch(() => undefined);
     }
     finally { active = false; setIndexing(false); setRunning(false); }

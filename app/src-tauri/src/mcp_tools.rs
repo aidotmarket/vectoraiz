@@ -225,7 +225,11 @@ pub fn execute(
                 .iter()
                 .map(|item| name(&item.path))
                 .collect();
-            Ok(json!({"hits": hits, "unavailable": unavailable}))
+            Ok(json!({
+                "hits": hits,
+                "unavailable": unavailable,
+                "lexical_degraded": !report.lexical_degraded.is_empty(),
+            }))
         }
         "get_document" => {
             let docs = state.documents()?;

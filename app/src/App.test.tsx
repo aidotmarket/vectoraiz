@@ -594,6 +594,27 @@ it("shows the final skipped-folder report when no files could be processed", asy
   expect(status).not.toHaveTextContent("Scanning…");
 });
 
+it("shows committed removals alongside an unfinished re-index alert", async () => {
+  modelsInvoke.mockResolvedValue({...readyModels, last_indexed_folder: "/source"});
+  invoke.mockImplementation(async command => {
+    if (command === "pipeline_index") throw {
+      message: "Re-index did not finish: 0 indexed, 1 skipped, 2 failed (1 infrastructure), 3 total; readable/scan.pdf: indexing infrastructure unavailable; re-index to retry",
+      skipped_folders: [{ path: "/source/denied", reason: "permission denied", previously_indexed_removed: 1 }],
+    };
+    return { available: false };
+  });
+  render(<App />);
+  const library = at("Library");
+  const index = library.getByRole("button", { name: "Index folder" });
+  await waitFor(() => expect(index).toBeEnabled());
+  await userEvent.click(index);
+
+  const alert = await library.findByRole("alert");
+  expect(alert).toHaveTextContent("1 infrastructure");
+  expect(alert).toHaveTextContent("readable/scan.pdf: indexing infrastructure unavailable");
+  expect(library.getByRole("status")).toHaveTextContent("Skipped 1 folder: /source/denied (permission denied) (1 previously indexed file removed from search)");
+});
+
 it.each([true, false])("shows a keyword search warning with semantic hits available = %s", async hasHits => {
   invoke.mockImplementation(async command => {
     if (command !== "pipeline_search") return { available: false };

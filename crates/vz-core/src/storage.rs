@@ -554,12 +554,7 @@ impl State {
     }
     pub async fn search(&self, query: &str, vector: &[f32], top_k: usize) -> Result<Vec<Hit>> {
         let report = self.search_with_availability(query, vector, top_k).await?;
-        for document in report.unavailable {
-            eprintln!(
-                "Search unavailable: {} (generation {})",
-                document.path, document.generation
-            );
-        }
+        report.warn_unavailable();
         Ok(report.hits)
     }
 
@@ -816,6 +811,17 @@ pub struct SearchReport {
     pub unavailable: Vec<UnavailableDocument>,
     pub lexical_degraded: Vec<UnavailableDocument>,
     pub paths: std::collections::HashMap<String, String>,
+}
+
+impl SearchReport {
+    pub fn warn_unavailable(&self) {
+        for document in &self.unavailable {
+            eprintln!(
+                "Search unavailable: {} (generation {})",
+                document.path, document.generation
+            );
+        }
+    }
 }
 
 type RankedChunks = Vec<(String, f32)>;

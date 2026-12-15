@@ -796,24 +796,32 @@ mod tests {
     include!("../tests/support/image_only_pdf.rs");
 
     #[cfg(unix)]
+    struct RestoreAccess<'a>(&'a Path, std::fs::Permissions);
+
+    #[cfg(unix)]
+    impl Drop for RestoreAccess<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(self.0, self.1.clone());
+        }
+    }
+
+    #[cfg(unix)]
+    fn deny_access(path: &Path) -> RestoreAccess<'_> {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let original = fs::metadata(path).unwrap().permissions();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        RestoreAccess(path, original)
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn reindex_reports_revoked_documents_in_an_unreadable_subdirectory() {
-        use std::{fs, os::unix::fs::PermissionsExt};
+        use std::fs;
 
         if unsafe { libc::geteuid() } == 0 {
             return;
         }
-        struct RestoreAccess<'a>(&'a Path, fs::Permissions);
-        impl Drop for RestoreAccess<'_> {
-            fn drop(&mut self) {
-                let _ = fs::set_permissions(self.0, self.1.clone());
-            }
-        }
-        let deny_access = |path| {
-            let original = fs::metadata(path).unwrap().permissions();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
-            RestoreAccess(path, original)
-        };
 
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let assets = repo.join(".assets");
@@ -893,6 +901,63 @@ mod tests {
                 .await
                 .unwrap_err();
         assert!(error.to_string().contains("source unavailable"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reindex_reports_committed_folder_removals_with_an_infrastructure_failure() {
+        use crate::active_index::{reindex, IncompleteScan};
+        use std::fs;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let assets = repo.join(".assets");
+        let engines =
+            Engines::load_embedding(&assets, &repo.join("spike/fixtures/models.json"), true)
+                .unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let folder = source.path().canonicalize().unwrap();
+        let denied = folder.join("denied");
+        fs::create_dir(&denied).unwrap();
+        fs::write(
+            denied.join("indexed.txt"),
+            "This document will become unreadable.",
+        )
+        .unwrap();
+        let readable = folder.join("readable");
+        fs::create_dir(&readable).unwrap();
+        let kept = readable.join("kept.txt");
+        fs::write(&kept, "This document will remain searchable.").unwrap();
+
+        let index = tempfile::tempdir().unwrap();
+        let run = |assets| reindex(index.path(), &folder, &engines, assets, |_| {}, || false);
+        assert_eq!(run(&assets).await.unwrap().completed, 2);
+
+        let _restore = deny_access(&denied);
+        fs::write(readable.join("scan.pdf"), image_only_pdf()).unwrap();
+        let missing_assets = folder.join("missing-assets");
+        let error = run(&missing_assets).await.unwrap_err();
+        let report = error.downcast_ref::<IncompleteScan>().unwrap();
+        assert!(report.message.contains("1 infrastructure"));
+        assert!(report
+            .message
+            .contains("scan.pdf: indexing infrastructure unavailable"));
+        assert_eq!(report.skipped_folders.len(), 1);
+        assert_eq!(report.skipped_folders[0].path, denied);
+        assert_eq!(report.skipped_folders[0].reason, "permission denied");
+        assert_eq!(report.skipped_folders[0].previously_indexed_removed, 1);
+
+        let (state, _) = State::open_index(index.path(), &engines.recipe).unwrap();
+        let paths: Vec<_> = state
+            .documents()
+            .unwrap()
+            .into_iter()
+            .map(|doc| PathBuf::from(doc.path))
+            .collect();
+        assert_eq!(paths, [kept]);
     }
 
     #[tokio::test]
