@@ -28,6 +28,32 @@ mod desktop;
 
 #[cfg(not(test))]
 fn main() {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--build-info")
+    {
+        let features = [
+            ("custom-protocol", cfg!(feature = "custom-protocol")),
+            (
+                "listing-preview-test-switch",
+                cfg!(feature = "listing-preview-test-switch"),
+            ),
+            ("smoke-test", cfg!(feature = "smoke-test")),
+            ("ui-test", cfg!(feature = "ui-test")),
+        ]
+        .into_iter()
+        .filter_map(|(name, enabled)| enabled.then_some(name))
+        .collect::<Vec<_>>();
+        println!(
+            "{}",
+            serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "debug_assertions": cfg!(debug_assertions),
+                "features": features,
+            })
+        );
+        return;
+    }
     desktop::run();
 }
 

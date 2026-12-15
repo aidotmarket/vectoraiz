@@ -5,12 +5,16 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
 import tempfile
-import time
+from urllib.request import urlopen
+
+from native_release_bundle import verify_installed_resources, verify_self_test
 
 ROOT = Path(__file__).resolve().parents[1]
-REPO = 'aidotmarket/vectoraiz-test-builds'
+REPO = 'aidotmarket/vectoraiz'
+LEGACY_REPO = 'aidotmarket/vectoraiz-test-builds'
 ENDPOINT = f'https://github.com/{REPO}/releases/latest/download/latest.json'
 
 
@@ -29,31 +33,53 @@ def main():
     assert config['plugins']['updater']['endpoints'] == [ENDPOINT], 'Unexpected updater endpoint'
     assert not config['plugins']['updater']['pubkey'].startswith('PLACEHOLDER-')
     dry = os.environ.get('DRY_CHECK', 'true').lower() == 'true'
-    evidence = {'from_version': before, 'to_version': after, 'latest_url': ENDPOINT,
+    channel = os.environ.get('UPDATE_CHANNEL', 'legacy')
+    if channel not in ('legacy', 'public'):
+        raise SystemExit('UPDATE_CHANNEL must be legacy or public')
+    repo = LEGACY_REPO if channel == 'legacy' else REPO
+    feed_url = f'https://github.com/{repo}/releases/latest/download/latest.json'
+    evidence = {'from_version': before, 'to_version': after, 'configured_latest_url': ENDPOINT,
+                'channel': channel, 'latest_url': ENDPOINT if dry else feed_url,
                 'runner': platform.platform(), 'stand_in': True, 'dry_check': dry}
     if dry:
         evidence['status'] = 'PASS: inputs and configured latest.json URL validated; no install attempted'
     else:
-        exercise(before, after)
-        evidence['status'] = 'PASS: published install, signed in-app update, self-test and preserved data'
+        exercise(before, after, repo, feed_url)
+        evidence['status'] = f'PASS: signed {channel} in-app update with self-test, runtime resources and preserved data'
     Path('update-evidence.json').write_text(json.dumps(evidence, indent=2) + '\n')
     print(evidence['status'], flush=True)
 
 
-def exercise(before, after):
+def exercise(before, after, repo, feed_url):
     data = Path.home() / 'vectorAIz'
-    assert not data.exists(), 'Requires fresh hosted runner'
+    installed = Path('/Applications/vectorAIz.app')
+    assert not data.exists() and not installed.exists(), 'Requires fresh hosted runner'
     artifacts = Path('update-artifacts').resolve()
-    run('gh', 'release', 'download', f'native-v{before}', '--repo', REPO,
-        '--pattern', '*.dmg', '--dir', artifacts)
-    # The updater feed must be the expected published to_version before changing anything.
-    import urllib.request
-    with urllib.request.urlopen(ENDPOINT, timeout=30) as response:
-        assert json.load(response)['version'] == after, 'Latest is not to_version'
+    with urlopen(feed_url, timeout=30) as response:
+        feed = json.load(response)
+    assert feed['version'] == after, 'Latest is not to_version'
+    expected_archive = f'https://github.com/{repo}/releases/download/native-v{after}/vectorAIz_{after}_aarch64.app.tar.gz'
+    assert feed['platforms']['darwin-aarch64']['url'] == expected_archive, 'Unexpected updater asset URL'
+    if repo == LEGACY_REPO:
+        # The first public beta has no public predecessor. The legacy installer
+        # contains the debug updater stand-in and still points at the legacy feed.
+        run('gh', 'release', 'download', f'native-v{before}', '--repo', repo,
+            '--pattern', f'vectorAIz_{before}_aarch64.dmg', '--dir', artifacts)
+    else:
+        # Only the debug installer from the public predecessor's CI run has --update-test.
+        run('gh', 'release', 'download', f'native-v{before}', '--repo', repo,
+            '--pattern', 'publish-evidence.json', '--dir', artifacts)
+        receipt = json.loads((artifacts / 'publish-evidence.json').read_text())
+        match = re.fullmatch(rf'https://github\.com/{repo}/actions/runs/(\d+)', receipt['run_url'])
+        assert match, 'Predecessor release has no native CI run URL'
+        run('gh', 'run', 'download', match[1], '--repo', repo,
+            '--name', 'native-installers-macos-15', '--dir', artifacts)
+        build = json.loads((artifacts / 'build-aarch64-apple-darwin.json').read_text())
+        assert build['profile'] == 'debug' and build['version'] == before, 'Wrong stand-in installer'
+        assert build['source_sha'] == receipt['source_sha'], 'Stand-in does not match predecessor source'
     installer, = artifacts.glob('*.dmg')
     with tempfile.TemporaryDirectory(prefix='vz-update-mount-') as mount:
         run('hdiutil', 'attach', installer, '-nobrowse', '-mountpoint', mount)
-        installed = Path('/Applications/vectorAIz.app')
         try:
             run('ditto', Path(mount) / installed.name, installed)
         finally:
@@ -78,18 +104,18 @@ def exercise(before, after):
         with Path('update-updater.log').open('w') as log:
             run(binary, '--update-test', timeout=300, env=dict(env, VZ_UPDATE_TO_VERSION=after),
                 stdout=log, stderr=subprocess.STDOUT)
-        deadline = time.monotonic() + 180
-        while True:
-            try:
-                self_test(after)
-                break
-            except (AssertionError, OSError, subprocess.SubprocessError):
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(5)
+        run('codesign', '--verify', '--deep', '--strict', installed)
+        verify_installed_resources(installed, after)
+        if repo == LEGACY_REPO:
+            self_test(after)
+        cli_report = Path(f'update-cli-self-test-{after}.json')
+        with cli_report.open('w') as report, \
+                Path(f'update-cli-self-test-{after}.log').open('w') as log:
+            run(binary.with_name('vectoraiz-cli'), 'self-test', stdout=report, stderr=log)
+        result = json.loads(cli_report.read_text())
+        verify_self_test(result, after)
         assert sentinel.read_bytes() == preserved
     finally:
-        import shutil
         shutil.rmtree(installed)
     assert not binary.exists()
     assert sentinel.read_bytes() == preserved

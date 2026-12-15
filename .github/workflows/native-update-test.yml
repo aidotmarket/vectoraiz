@@ -3,13 +3,18 @@ on:
   workflow_dispatch:
     inputs:
       from_version:
-        description: Installed stage 1 version (0.0.N)
+        description: Published predecessor (0.0.N). Public runs need its unexpired debug CI installer.
         required: true
         default: '0.0.30'
       to_version:
-        description: Expected latest stage 1 version (0.0.N)
+        description: Expected latest stage 1 version on the selected channel (0.0.N)
         required: true
         default: '0.0.31'
+      channel:
+        description: Exercise the legacy fixture or a public release with a public predecessor
+        type: choice
+        options: [legacy, public]
+        default: legacy
       dry_check:
         description: Validate inputs and updater URL without installing
         type: boolean
@@ -19,6 +24,7 @@ on:
   push:
     branches: [native, 'build/vz-native-*']
 permissions:
+  actions: read
   contents: read
 jobs:
   update:
@@ -32,6 +38,7 @@ jobs:
     env:
       FROM_VERSION: ${{ inputs.from_version || '0.0.30' }}
       TO_VERSION: ${{ inputs.to_version || '0.0.31' }}
+      UPDATE_CHANNEL: ${{ inputs.channel || 'legacy' }}
       DRY_CHECK: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_check }}
       GH_TOKEN: ${{ github.token }}
       PYTHONUTF8: '1'
