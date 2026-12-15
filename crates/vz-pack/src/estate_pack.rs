@@ -115,6 +115,7 @@ pub struct AuthorityStamp {
     pub authority_document_sha256: Sha256,
 }
 
+#[cfg(test)]
 impl AuthorityStamp {
     pub(crate) fn fixture() -> Result<Self> {
         let statement = "Fixture mandate for local estate review.";
@@ -279,6 +280,8 @@ pub struct EstateProfile {
     pub scan_run: Uuid,
     pub projection_version: u32,
     pub authority_revision: Sha256,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_validity: Option<crate::estate_authority::EstateAuthorityValidity>,
     pub selection_sha256: Sha256,
     pub local_manifest_sha256: Sha256,
     pub zip: ZipCommitment,
@@ -979,6 +982,7 @@ mod tests {
                 SampleCommitment::None
             };
             let profile = EstateProfile {
+                authority_validity: None,
                 inventory_generation: generation,
                 scan_run: Uuid::new_v4(),
                 projection_version: vz_core::estate_inventory::VERSION,

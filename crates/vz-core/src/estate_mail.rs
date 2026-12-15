@@ -1,5 +1,6 @@
 //! Bounded MBOX framing and inert MIME projection for the estate worker.
 use crate::estate_inventory::{document_projection, Extraction, Kind, Status};
+use crate::pipeline::sha256;
 use anyhow::{bail, ensure, Context, Result};
 use mailparse::{DispositionType, MailHeaderMap};
 use serde::{Deserialize, Serialize};
@@ -233,9 +234,35 @@ pub(crate) fn project(input: &[u8], pdfium: Option<&Path>) -> Vec<MailItem> {
         parts: 0,
         budget: MAX_PROJECTED_BYTES,
         pdfium,
+        digest: None,
     };
     parser.message(input, vec![], None, 1);
     parser.items
+}
+
+pub(crate) fn decoded_digest(input: &[u8], part: &[u16], kind: Kind) -> Result<(u64, String)> {
+    let mut parser = Mime {
+        items: Vec::new(),
+        parts: 0,
+        budget: MAX_PROJECTED_BYTES,
+        pdfium: None,
+        digest: Some(DigestTarget {
+            part,
+            kind,
+            result: None,
+        }),
+    };
+    parser.message(input, vec![], None, 1);
+    parser
+        .digest
+        .and_then(|target| target.result)
+        .context("Inventory MIME part could not be verified")
+}
+
+struct DigestTarget<'a> {
+    part: &'a [u16],
+    kind: Kind,
+    result: Option<(u64, String)>,
 }
 
 struct Mime<'a> {
@@ -243,6 +270,7 @@ struct Mime<'a> {
     parts: usize,
     budget: usize,
     pdfium: Option<&'a Path>,
+    digest: Option<DigestTarget<'a>>,
 }
 
 #[derive(Default)]
@@ -252,7 +280,18 @@ struct Body {
 }
 
 impl Mime<'_> {
+    fn record_digest(&mut self, part: &[u16], kind: Kind, bytes: &[u8]) {
+        if let Some(target) = self
+            .digest
+            .as_mut()
+            .filter(|target| target.part == part && target.kind == kind)
+        {
+            target.result = Some((bytes.len() as u64, sha256(bytes)));
+        }
+    }
+
     fn message(&mut self, input: &[u8], part: Vec<u16>, parent: Option<usize>, depth: usize) {
+        self.record_digest(&part, Kind::Message, input);
         let index = self.items.len();
         self.items.push(MailItem {
             part: part.clone(),
@@ -266,16 +305,18 @@ impl Mime<'_> {
         let result = (|| -> Result<Extraction> {
             let (headers, content) = headers(input).inspect_err(|_| self.parts += 1)?;
             let mut projected = Extraction::default();
-            for name in ["From", "To", "Cc", "Bcc", "Date", "Subject"] {
-                for (index, header) in headers.get_all_headers(name).into_iter().enumerate() {
-                    let value = header.get_value_utf8()?;
-                    projected.add(format!("mail/header/{name}/{}", index + 1), value);
+            if self.digest.is_none() {
+                for name in ["From", "To", "Cc", "Bcc", "Date", "Subject"] {
+                    for (index, header) in headers.get_all_headers(name).into_iter().enumerate() {
+                        let value = header.get_value_utf8()?;
+                        projected.add(format!("mail/header/{name}/{}", index + 1), value);
+                    }
                 }
+                self.items[index].content_date = headers
+                    .get_first_value("Date")
+                    .as_deref()
+                    .and_then(rfc_date);
             }
-            self.items[index].content_date = headers
-                .get_first_value("Date")
-                .as_deref()
-                .and_then(rfc_date);
             let mut body = Body::default();
             let result = self.entity(
                 &headers, content, &part, index, depth, true, false, false, &mut body,
@@ -416,6 +457,9 @@ impl Mime<'_> {
                 .is_some_and(|value| value.disposition == DispositionType::Attachment)
             && (root || fields.get_first_header("Content-ID").is_none());
         if body_part {
+            if self.digest.is_some() {
+                return Ok(());
+            }
             let target = if mime.mimetype == "text/plain" {
                 &mut body.plain
             } else {
@@ -462,6 +506,9 @@ impl Mime<'_> {
     ) {
         let format = attachment_format(&mime.mimetype, filename);
         let decoded = decode_transfer(content, transfer);
+        if let Ok(bytes) = &decoded {
+            self.record_digest(part, Kind::Attachment, bytes);
+        }
         let size = decoded.as_ref().ok().map(|bytes| bytes.len() as u64);
         let index = self.items.len();
         let nested = format == "eml";
@@ -475,6 +522,7 @@ impl Mime<'_> {
             Ok(_) if mime.mimetype.starts_with("multipart/") => {
                 Extraction::with_status(Status::Unsupported)
             }
+            Ok(_) if self.digest.is_some() => Extraction::default(),
             Ok(bytes) => self.bounded(document_projection(&format, bytes, self.pdfium)),
         };
         self.items.push(MailItem {
@@ -802,6 +850,14 @@ mod tests {
         );
         assert_eq!(items[3].size, Some(5));
         assert_eq!(items[3].extraction.units[0].value, "hello");
+        assert_eq!(
+            decoded_digest(data, &items[3].part, Kind::Attachment).unwrap(),
+            (5, sha256(b"hello"))
+        );
+        assert_eq!(
+            decoded_digest(data, &items[2].part, Kind::Message).unwrap(),
+            decoded_digest(data, &items[1].part, Kind::Attachment).unwrap()
+        );
         let outer = &items[0].extraction;
         assert_eq!(outer.status, Status::Extracted);
         assert!(outer.units.iter().any(|unit| unit.value.contains("René")));

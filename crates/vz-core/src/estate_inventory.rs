@@ -797,7 +797,7 @@ fn relative_bytes(path: &Path) -> String {
     data_encoding::HEXLOWER.encode(path.as_os_str().as_encoded_bytes())
 }
 
-fn row_path(root: &Path, row: &Row) -> Result<PathBuf> {
+pub fn physical_source_path(root: &Path, row: &Row) -> Result<PathBuf> {
     let bytes = data_encoding::HEXLOWER.decode(
         row.relative_path_hex
             .as_deref()
@@ -822,7 +822,7 @@ fn row_path(root: &Path, row: &Row) -> Result<PathBuf> {
 
 pub fn check_physical_revision(root: &Path, row: &Row, excluded: Option<&Path>) -> Result<()> {
     if let Some(expected) = &row.source_revision {
-        let path = row_path(root, row)?;
+        let path = physical_source_path(root, row)?;
         let meta = open_source(
             &path,
             row.status == Status::Directory,
@@ -854,12 +854,65 @@ pub fn read_projection(
     excluded: Option<&Path>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Extraction> {
+    read_item(
+        root,
+        physical,
+        item,
+        excluded,
+        check,
+        |bytes, mbox| {
+            projector
+                .message(bytes, mbox, check, || {})?
+                .into_iter()
+                .find(|candidate| candidate.part == item.mime_part && candidate.kind == item.kind)
+                .map(|candidate| candidate.extraction)
+                .context("Inventory MIME part changed")
+        },
+        |source| projector.document(source, &physical.format, check, |_| {}),
+    )
+}
+
+/// Hash the decoded bytes of a selected message or attachment without projecting its content.
+pub fn decoded_child_digest(
+    root: &Path,
+    physical: &Row,
+    item: &Row,
+    excluded: Option<&Path>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<(u64, String)> {
+    read_item(
+        root,
+        physical,
+        item,
+        excluded,
+        check,
+        |bytes, mbox| {
+            let bytes = if mbox {
+                estate_mail::unescape_mbox(&bytes)
+            } else {
+                bytes
+            };
+            estate_mail::decoded_digest(&bytes, &item.mime_part, item.kind)
+        },
+        |_| bail!("Inventory child is missing its message range"),
+    )
+}
+
+fn read_item<T>(
+    root: &Path,
+    physical: &Row,
+    item: &Row,
+    excluded: Option<&Path>,
+    check: &dyn Fn() -> Result<()>,
+    read_message: impl FnOnce(Vec<u8>, bool) -> Result<T>,
+    read_document: impl FnOnce(&mut File) -> Result<T>,
+) -> Result<T> {
     check()?;
     ensure!(
         physical.root_id == item.root_id && physical.kind == Kind::PhysicalFile,
         "Invalid inventory source"
     );
-    let path = row_path(root, physical)?;
+    let path = physical_source_path(root, physical)?;
     let excluded = excluded_id(excluded)?;
     let mut source = open_source(&path, false, excluded)?;
     let expected = physical
@@ -867,7 +920,7 @@ pub fn read_projection(
         .as_deref()
         .context("missing inventory source revision")?;
     attest(&path, &source, expected, excluded)?;
-    let projection = if let Some(span) = item.message_span {
+    let result = if let Some(span) = item.message_span {
         let actual = child_revision(expected, span, &item.mime_part, item.kind);
         ensure!(
             item.source_revision.as_deref() == Some(actual.as_str()),
@@ -884,22 +937,17 @@ pub fn read_projection(
         let mut bytes = vec![0; span.length as usize];
         source.read_exact(&mut bytes)?;
         attest(&path, &source, expected, excluded)?;
-        let items = projector.message(bytes, physical.format == "mbox", check, || {})?;
-        items
-            .into_iter()
-            .find(|candidate| candidate.part == item.mime_part && candidate.kind == item.kind)
-            .context("Inventory MIME part changed")?
-            .extraction
+        read_message(bytes, physical.format == "mbox")?
     } else {
         ensure!(
             physical.item_id == item.item_id && item.source_revision == physical.source_revision,
             "Inventory source revision changed"
         );
-        projector.document(&mut source, &physical.format, check, |_| {})?
+        read_document(&mut source)?
     };
     attest(&path, &source, expected, excluded)?;
     check()?;
-    Ok(projection)
+    Ok(result)
 }
 
 pub fn scan(
