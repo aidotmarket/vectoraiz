@@ -28,6 +28,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - name: Verify byte-sensitive fixture checkout
         run: python scripts/native-fixture-bytes.py
       - uses: actions/setup-node@v4
@@ -192,29 +194,41 @@ jobs:
           path: target/stage1/*
           if-no-files-found: error
           retention-days: 3
-      # Only native pushes can supply publication artifacts. Keep the second
-      # Rust build profile off the PR path.
+      - name: Check PR for release packaging changes
+        id: release-scope
+        if: github.event_name == 'pull_request'
+        run: |
+          changes="$(git diff --name-only HEAD^1 HEAD -- .github/workflows/native-ci.yml scripts/native-package.py scripts/native_release_bundle.py scripts/publish-test-build.py Cargo.toml Cargo.lock rust-toolchain.toml app/src-tauri)"
+          if [[ -n "$changes" ]]; then
+            echo 'packaging=true' >> "$GITHUB_OUTPUT"
+          fi
+      # Only native pushes can supply publication artifacts. Packaging PRs
+      # build and exercise the same release profile before merge.
       - name: Build release sidecars for macOS
-        if: runner.os == 'macOS' && github.event_name == 'push' && github.ref == 'refs/heads/native'
+        if: runner.os == 'macOS' && ((github.event_name == 'push' && github.ref == 'refs/heads/native') || steps.release-scope.outputs.packaging == 'true')
         env:
           CARGO_PROFILE_RELEASE_STRIP: 'true'
         run: cargo build --locked --release --workspace --features vectoraiz/custom-protocol --bin vz-parser-worker --bin vectoraiz-cli --bin vectoraiz-mcp
       - name: Prepare release bundle inputs
-        if: runner.os == 'macOS' && github.event_name == 'push' && github.ref == 'refs/heads/native'
-        run: python scripts/native-package.py prepare --profile release --estate-runtime "$RUNNER_TEMP/estate-comparison"
+        if: runner.os == 'macOS' && ((github.event_name == 'push' && github.ref == 'refs/heads/native') || steps.release-scope.outputs.packaging == 'true')
+        # Estate scanning/listing preview needs debug assertions.
+        run: python scripts/native-package.py prepare --profile release
       # Tauri selects cargo --release by default. Collection archives the app
       # after ad-hoc signing, and the publisher signs the archive off CI.
       - name: Package ad-hoc macOS release app
-        if: runner.os == 'macOS' && github.event_name == 'push' && github.ref == 'refs/heads/native'
+        if: runner.os == 'macOS' && ((github.event_name == 'push' && github.ref == 'refs/heads/native') || steps.release-scope.outputs.packaging == 'true')
         env:
           CARGO_PROFILE_RELEASE_STRIP: 'true'
         working-directory: app
         run: npm run tauri -- build --ci --features custom-protocol --bundles app --config src-tauri/gen/stage1.conf.json -- --locked
       - name: Collect release installer and unsigned update archive
-        if: runner.os == 'macOS' && github.event_name == 'push' && github.ref == 'refs/heads/native'
+        if: runner.os == 'macOS' && ((github.event_name == 'push' && github.ref == 'refs/heads/native') || steps.release-scope.outputs.packaging == 'true')
         run: python scripts/native-package.py collect --profile release
+      - name: Verify and execute release installer
+        if: runner.os == 'macOS' && ((github.event_name == 'push' && github.ref == 'refs/heads/native') || steps.release-scope.outputs.packaging == 'true')
+        run: python scripts/native-package.py verify-release
       - uses: actions/upload-artifact@v4
-        if: runner.os == 'macOS' && github.event_name == 'push' && github.ref == 'refs/heads/native'
+        if: runner.os == 'macOS' && ((github.event_name == 'push' && github.ref == 'refs/heads/native') || steps.release-scope.outputs.packaging == 'true')
         with:
           name: native-release-installers-${{ matrix.os }}
           path: target/stage1-release/*

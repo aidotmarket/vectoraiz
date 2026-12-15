@@ -1764,7 +1764,7 @@ it("A7 keeps the update banner on every view and manual results in Settings > Up
   expect(await within(updates).findByText("vectorAIz is up to date.")).toBeVisible();
   const diagnostics = screen.getByText("Network activity and diagnostics").closest("details")!;
   expect(diagnostics.open).toBe(false);
-  expect(within(diagnostics).getByText(/^Update checks: /)).toBeInTheDocument();
+  expect(within(diagnostics).getByText("Update checks: github.com/aidotmarket/vectoraiz-test-builds")).toBeInTheDocument();
 });
 
 it.each(["download", "cancel", "error"])("A7 fresh profile downloads from Ask, focuses Cancel, and keeps %s feedback in Models", async outcome => {

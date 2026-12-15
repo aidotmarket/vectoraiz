@@ -12,10 +12,13 @@ import shutil
 import subprocess
 import tempfile
 
+from native_release_bundle import expected_build_info
+
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = 'aidotmarket/vectoraiz'
 DEST = 'aidotmarket/vectoraiz'
 RELEASE_ARTIFACT = 'native-release-installers-*'
+RELEASE_CHECK = 'Verify and execute release installer'
 
 
 def command(*args, **kwargs):
@@ -27,8 +30,40 @@ def sha256(file):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def api(path):
-    return json.loads(subprocess.check_output(['gh', 'api', path], text=True))
+def api(path, *, missing_ok=False, paginate=False):
+    flags = ['--paginate', '--slurp'] if paginate else []
+    result = subprocess.run(['gh', 'api', path, *flags], capture_output=True, text=True)
+    if missing_ok and result.returncode == 1 and result.stderr.rstrip().endswith('(HTTP 404)'):
+        return None
+    result.check_returncode()
+    payload = json.loads(result.stdout)
+    return [item for page in payload for item in page] if paginate else payload
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+
+def tag_commit(repo, tag):
+    ref = api(f'repos/{repo}/git/ref/tags/{tag}', missing_ok=True)
+    if ref is None:
+        return None
+    target = ref['object']
+    while target['type'] == 'tag':
+        target = api(f'repos/{repo}/git/tags/{target["sha"]}')['object']
+    require(target['type'] == 'commit', f'Tag {tag} does not point to a commit')
+    return target['sha']
+
+
+def check_release_target(repo, tag, commit):
+    releases = api(f'repos/{repo}/releases?per_page=100', paginate=True)
+    require(not any(release['tag_name'] == tag for release in releases),
+            f'Release already exists for {repo}:{tag}')
+    existing = tag_commit(repo, tag)
+    require(existing is None or existing == commit,
+            f'Tag {repo}:{tag} points to {existing}, expected {commit}')
+    return existing
 
 
 def docker_checks():
@@ -129,17 +164,28 @@ def main():
     public = config['plugins']['updater']['pubkey']
     if args.publish and public.startswith('PLACEHOLDER-'):
         raise SystemExit('Release blocked: updater key rotation freeze; placeholder public key')
-    run = api(f'repos/{SOURCE}/actions/runs/{args.run_id}')
-    assert run['head_sha'] == args.commit, 'CI run does not match requested commit'
-    assert run['path'] == '.github/workflows/native-ci.yml', 'Wrong CI workflow'
-    assert run['conclusion'] == 'success', 'CI must be complete and green'
+    tag = f'native-v{args.version}'
+    run_path = f'repos/{SOURCE}/actions/runs/{args.run_id}'
+    run = api(run_path)
+    require(run['head_sha'] == args.commit, 'CI run does not match requested commit')
+    require(run['path'] == '.github/workflows/native-ci.yml', 'Wrong CI workflow')
+    require(run['conclusion'] == 'success', 'CI must be complete and green')
     if args.publish:
-        assert run['event'] == 'push' and run['head_branch'] == 'native', 'Publish only a native push build'
+        require(run['event'] == 'push' and run['head_branch'] == 'native', 'Publish only a native push build')
         comparison = api(f'repos/{SOURCE}/compare/{args.commit}...native')
-        if args.dest.lower() == SOURCE:
-            assert comparison['status'] == 'identical', 'Publish the current native tip so the release tag matches the artifact'
-        else:
-            assert comparison['status'] in ('ahead', 'identical'), 'Source is not on native'
+        require(comparison['status'] in ('ahead', 'identical'), 'Source is not on native')
+        check_release_target(args.dest, tag, args.commit)
+        if args.dest.lower() != SOURCE:
+            target = api(f'repos/{args.dest}/git/commits/{args.commit}', missing_ok=True)
+            require(target is not None and target['sha'] == args.commit,
+                    f'Destination {args.dest} must contain the validated source commit')
+    attempt = run['run_attempt']
+    jobs = api(f'{run_path}/attempts/{attempt}/jobs')['jobs']
+    require(any(job['name'] == 'build (macos-15)' and job['conclusion'] == 'success'
+                and any(step['name'] == RELEASE_CHECK and step['conclusion'] == 'success'
+                        for step in job['steps'])
+                for job in jobs),
+            'Release installer execution step must pass in the Apple Silicon build job')
     checks = docker_checks()
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -147,24 +193,28 @@ def main():
         command('gh', 'run', 'download', args.run_id, '--repo', SOURCE,
                 '--pattern', RELEASE_ARTIFACT, '--dir', temporary)
         manifests = list(Path(temporary).rglob('build-*.json'))
-        assert len(manifests) == 1, 'Expected one Apple Silicon artifact manifest'
+        require(len(manifests) == 1, 'Expected one Apple Silicon artifact manifest')
         path, = manifests
         build = json.loads(path.read_text())
-        assert build['target'] == 'aarch64-apple-darwin', 'Expected the Apple Silicon build'
-        assert build.get('profile') == 'release', 'Expected the release-profile build'
-        assert build['version'] == args.version and build['source_sha'] == args.commit, 'Artifact provenance/version mismatch'
-        assert build['updater_signed'] is False
-        assert build['updater_public_key'] == public, 'Artifact embedded public key differs from app configuration'
+        require(build['target'] == 'aarch64-apple-darwin', 'Expected the Apple Silicon build')
+        require(build.get('profile') == 'release', 'Expected the release-profile build')
+        require(build['version'] == args.version and build['source_sha'] == args.commit
+                and build.get('run_id') == args.run_id and build.get('run_attempt') == attempt,
+                'Artifact provenance/version mismatch')
+        require(build.get('desktop_build') == expected_build_info(args.version),
+                'Artifact desktop binary must use the release profile and production features')
+        require(build['updater_signed'] is False, 'Expected an unsigned updater archive')
+        require(build['updater_public_key'] == public, 'Artifact embedded public key differs from app configuration')
         for name, digest in build['files'].items():
-            assert Path(name).name == name, 'Unsafe artifact filename'
+            require(Path(name).name == name and name not in ('', '.', '..'), 'Unsafe artifact filename')
             file = path.parent / name
-            assert sha256(file) == digest, f'Artifact hash mismatch: {name}'
-            assert not (output / name).exists(), f'Duplicate asset: {name}'
+            require(file.is_file() and sha256(file) == digest, f'Artifact hash mismatch: {name}')
+            require(not (output / name).exists(), f'Duplicate asset: {name}')
             shutil.copy2(file, output / name)
-    mac, = output.glob('*.app.tar.gz')
-    if len(list(output.glob('*.dmg'))) != 1:
-        raise SystemExit('Expected one release DMG')
-    tag = f'native-v{args.version}'
+    archives = list(output.glob('*.app.tar.gz'))
+    require(len(archives) == 1, 'Expected one release updater archive')
+    require(len(list(output.glob('*.dmg'))) == 1, 'Expected one release DMG')
+    mac, = archives
     with tempfile.TemporaryDirectory(prefix='vz-signing-') as signing:
         environment, verification_public = signing_environment(args.dry_run, public, Path(signing))
         signature = sign_and_verify(mac, environment, verification_public, args.version)
@@ -189,8 +239,12 @@ def main():
     if args.dry_run:
         print('Signed dry run: throwaway key signatures verified; no real key accessed; no GitHub writes.')
         return
-    # The legacy artifact-only repository has its own branch history.
-    branch = 'native' if args.dest.lower() == SOURCE else api(f'repos/{args.dest}')['default_branch']
+    if check_release_target(args.dest, tag, args.commit) is None:
+        # Ref creation is create-only. A competing writer cannot substitute a
+        # different SHA or have its ref overwritten by this publisher.
+        command('gh', 'api', f'repos/{args.dest}/git/refs', '-X', 'POST',
+                '-f', f'ref=refs/tags/{tag}', '-f', f'sha={args.commit}')
+    require(tag_commit(args.dest, tag) == args.commit, f'Tag {tag} must resolve to {args.commit}')
     with tempfile.NamedTemporaryFile(mode='w', suffix='.md', encoding='utf-8') as notes:
         notes.write('This beta is not yet notarized by Apple. Drag vectorAIz from the DMG into Applications. '
                     'If macOS blocks the first launch, use the steps for your version:\n\n'
@@ -199,9 +253,12 @@ def main():
                     '- macOS 13–14: In Finder, Control-click vectorAIz → Open, then confirm.\n\n'
                     f'Source commit: https://github.com/{SOURCE}/commit/{args.commit}\n\nCI: {run["html_url"]}\n')
         notes.flush()
-        command('gh', 'release', 'create', tag, *assets, '--repo', args.dest, '--target', branch,
+        command('gh', 'release', 'create', tag, *assets, '--repo', args.dest, '--verify-tag',
                 '--title', f'vectorAIz {args.version} beta for Mac (Apple Silicon)', '--notes-file', notes.name, '--latest')
-    assert api(f'repos/{args.dest}/releases/latest')['tag_name'] == tag
+    require(tag_commit(args.dest, tag) == args.commit,
+            f'Published tag {tag} does not resolve to {args.commit}')
+    require(api(f'repos/{args.dest}/releases/latest')['tag_name'] == tag,
+            f'Release created, but {args.dest}/releases/latest does not point to {tag}')
 
 
 if __name__ == '__main__':

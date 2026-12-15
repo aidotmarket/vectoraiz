@@ -14,6 +14,8 @@ import tomllib
 import time
 from urllib.request import urlopen
 
+from native_release_bundle import desktop_build_info, verify_installed_resources, verify_self_test
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -167,9 +169,36 @@ def sha256(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def verify_release(target_dir, version, triple):
+    output = target_dir / 'stage1-release'
+    build = json.loads((output / f'build-{triple}.json').read_text())
+    dmg = output / f'vectorAIz_{version}_aarch64.dmg'
+    if sha256(dmg) != build['files'][dmg.name]:
+        raise SystemExit('Release DMG hash differs from the collected manifest')
+    with tempfile.TemporaryDirectory(prefix='vz-release-mount-') as mount:
+        run('hdiutil', 'attach', dmg, '-nobrowse', '-readonly', '-mountpoint', mount, timeout=120)
+        try:
+            app = Path(mount) / 'vectorAIz.app'
+            run('codesign', '--verify', '--deep', '--strict', app, timeout=60)
+            verify_installed_resources(app, version)
+            if (app / 'Contents/Resources/assets/estate-presidio').exists():
+                raise SystemExit('Release DMG contains the debug-only estate runtime')
+            info = desktop_build_info(app, version)
+            if info != build['desktop_build']:
+                raise SystemExit('Release DMG and collected desktop build info differ')
+            print(f'Release desktop build: {json.dumps(info)}', flush=True)
+            result = run(app / 'Contents/MacOS/vectoraiz-cli', 'self-test',
+                         capture_output=True, text=True, timeout=30)
+            report = json.loads(result.stdout)
+            verify_self_test(report, version)
+            print(f'Release CLI self-test: {json.dumps(report)}', flush=True)
+        finally:
+            run('hdiutil', 'detach', mount, timeout=60)
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('phase', choices=['prepare', 'collect', 'estate-runtime'])
+    parser.add_argument('phase', choices=['prepare', 'collect', 'estate-runtime', 'verify-release'])
     parser.add_argument('--estate-runtime', type=Path)
     parser.add_argument('--estate-models', type=model_profile)
     parser.add_argument('--target-dir', type=Path, default=ROOT / 'target')
@@ -182,12 +211,17 @@ def main():
         return
     if args.estate_models is not None or (args.estate_runtime and args.phase != 'prepare'):
         parser.error('packaging accepts a prepared --estate-runtime only in the prepare phase')
+    if args.profile == 'release' and args.estate_runtime:
+        parser.error('the estate scanner runtime is restricted to debug packages')
     if (platform.system(), platform.machine()) != ('Darwin', 'arm64'):
         parser.error('packaging requires Apple Silicon')
     triple = 'aarch64-apple-darwin'
     generated = ROOT / 'app/src-tauri/gen'
     bundle = generated / 'bundle'
     version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
+    if args.phase == 'verify-release':
+        verify_release(args.target_dir, version, triple)
+        return
     if args.phase == 'prepare':
         validate_notices(ROOT / 'THIRD_PARTY_NOTICES')
         # Never copy the CI model cache into an installer (including stale inputs).
@@ -239,6 +273,11 @@ def main():
         installed_notices = app / 'Contents/Resources/THIRD_PARTY_NOTICES'
         if sha256(installed_notices) != sha256(ROOT / 'THIRD_PARTY_NOTICES'):
             raise SystemExit('Installed estate notices differ from the generated notices.')
+    release_metadata = {}
+    if args.profile == 'release':
+        release_metadata = {'desktop_build': desktop_build_info(app.resolve(), version),
+                            'run_id': int(os.environ['GITHUB_RUN_ID']) if 'GITHUB_RUN_ID' in os.environ else None,
+                            'run_attempt': int(os.environ['GITHUB_RUN_ATTEMPT']) if 'GITHUB_RUN_ATTEMPT' in os.environ else None}
     # Archive the final ad-hoc-signed app here to keep Tauri updater signing out of CI.
     run('tar', '-czf', output / f'vectorAIz_{version}_aarch64.app.tar.gz', '-C', app.parent, app.name)
     staging = args.target_dir / 'dmg-stage'
@@ -248,7 +287,7 @@ def main():
     (staging / 'Applications').symlink_to('/Applications', target_is_directory=True)
     create_dmg(staging, output / f'vectorAIz_{version}_aarch64.dmg')
     shutil.copy2(ROOT / 'THIRD_PARTY_NOTICES', output / f'THIRD_PARTY_NOTICES-{triple}.txt')
-    manifest = {'source_sha': os.environ['SOURCE_SHA'], 'version': version,
+    manifest = {'source_sha': os.environ['SOURCE_SHA'], 'version': version, **release_metadata,
                 'target': triple, 'profile': args.profile, 'updater_signed': False,
                 'updater_public_key': json.loads((ROOT / 'app/src-tauri/tauri.conf.json').read_text())['plugins']['updater']['pubkey'],
                 'sizes_bytes': {p.name: p.stat().st_size for p in sorted(output.iterdir()) if p.is_file()},
