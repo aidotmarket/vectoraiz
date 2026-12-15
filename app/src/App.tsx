@@ -51,7 +51,7 @@ export const M1_COPY = {
   downloadSearch: (bytes: number) => `Download search model (${size(bytes)})`,
   searchNeeded: "Search model needed: download or import it first.",
   firstRun: "Your library is ready to search. vectorAIz has downloaded its search model (635 MB). You can add folders and search them now. Everything stays on this computer. Want written answers too? Choose how when you first ask a question.",
-  firstRunBrand: "vectorAIz is made by ai.market. It is free and open source, and your documents stay on this computer. If you choose, you can list data for sale on ai.market: listing is free, and ai.market earns a 5% commission only when a listing sells.",
+  firstRunBrand: "vectorAIz is made by ai.market. It is free and source-available (Elastic License 2.0), and your documents stay on this computer. If you choose, you can list data for sale on ai.market: listing is free, and ai.market earns a 5% commission only when a listing sells.",
   getAnswers: "Get written answers on this computer.",
   answerOffer: (tier: AnswerTier) => `Download an answer model (${size(tier.pin.size)}, uses about ${gb(tier.memory?.bytes ?? tier.pin.size)} of memory${tier.memory?.measured ? "" : " (estimate)"}). Your documents and questions never leave this computer. Works offline. Search keeps working without it.`,
   diskNeeded: (bytes: number) => `Disk space needed: ${size(Math.ceil(bytes * 1.1))}`,
