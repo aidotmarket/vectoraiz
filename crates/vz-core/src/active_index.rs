@@ -221,6 +221,21 @@ impl std::fmt::Display for PublishedFailure {
 }
 impl std::error::Error for PublishedFailure {}
 
+/// A refused scan that already removed documents from skipped folders.
+#[derive(Debug, serde::Serialize)]
+pub struct IncompleteScan {
+    pub message: String,
+    pub skipped_folders: Vec<crate::index::SkippedFolder>,
+}
+
+impl std::fmt::Display for IncompleteScan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for IncompleteScan {}
+
 #[cfg(test)]
 thread_local! {
     static FAULTS: std::cell::RefCell<Vec<(PathBuf, &'static str)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1188,6 +1203,11 @@ pub(crate) async fn scan_candidate(
     // Enter the phase boundary only for an actual publication write set.
     match decision {
         ScanDecision::Publish => {
+            outcome
+                .stats
+                .count_skipped_folder_removals(workspace.baseline_paths().filter(|&path| {
+                    !outcome.succeeded.contains(path) && !outcome.retain.contains(path)
+                }));
             let staged = workspace.staged()?;
             let changed = !staged.is_empty()
                 || !outcome.jobs.is_empty()
@@ -1381,6 +1401,9 @@ pub(crate) async fn scan_candidate(
                     }
                     publication_step(data, "before revoke commit")?;
                     tx.commit()?;
+                    outcome
+                        .stats
+                        .count_skipped_folder_removals(revoked.iter().map(String::as_str));
                     defer_cleanup(
                         &mut outcome.stats,
                         &active,
@@ -1440,7 +1463,7 @@ pub(crate) async fn scan_candidate(
             .err()
             .unwrap_or_else(|| anyhow::anyhow!("publication refused"));
         let message = error.to_string().replace("; Re-index to resume", "");
-        anyhow::bail!(
+        let message = format!(
             "{message}{}{}",
             if previous.is_some() && !current {
                 "; the previous folder is still active"
@@ -1449,6 +1472,19 @@ pub(crate) async fn scan_candidate(
             },
             if resume { "; Re-index to resume" } else { "" }
         );
+        if outcome
+            .stats
+            .skipped_folders
+            .iter()
+            .any(|folder| folder.previously_indexed_removed > 0)
+        {
+            return Err(IncompleteScan {
+                message,
+                skipped_folders: outcome.stats.skipped_folders,
+            }
+            .into());
+        }
+        anyhow::bail!(message);
     }
     Ok(outcome.stats)
 }

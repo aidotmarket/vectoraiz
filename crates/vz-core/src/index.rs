@@ -9,7 +9,26 @@ use crate::{
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
-use std::{collections::HashSet, path::Path, time::Duration};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SkippedFolder {
+    #[serde(serialize_with = "serialize_folder_path")]
+    pub path: PathBuf,
+    pub reason: &'static str,
+    pub previously_indexed_removed: usize,
+}
+
+fn serialize_folder_path<S: serde::Serializer>(
+    path: &Path,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(&path.display())
+}
 
 #[derive(Clone, Debug, Serialize, Default)]
 pub struct Progress {
@@ -19,6 +38,8 @@ pub struct Progress {
     pub skipped: usize,
     pub total: usize,
     pub failure_examples: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_folders: Vec<SkippedFolder>,
     pub infrastructure_examples: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub seal_warnings: Vec<String>,
@@ -27,6 +48,23 @@ pub struct Progress {
     pub reason: Option<String>,
 }
 impl Progress {
+    pub(crate) fn count_skipped_folder_removals<'a>(
+        &mut self,
+        removed: impl IntoIterator<Item = &'a str>,
+    ) {
+        if self.skipped_folders.is_empty() {
+            return;
+        }
+        for path in removed {
+            if let Some(folder) = self.skipped_folders.iter_mut().find(|folder| {
+                let path = Path::new(path);
+                path != folder.path && path.starts_with(&folder.path)
+            }) {
+                folder.previously_indexed_removed += 1;
+            }
+        }
+    }
+
     pub(crate) fn seal_warning(&mut self, path: &Path, error: &std::io::Error) {
         let name = path
             .file_name()
@@ -188,6 +226,9 @@ impl ScanWorkspace {
     pub fn set_baseline(&mut self, rows: Vec<ScanRow>) {
         self.baseline_rows = rows.into_iter().map(|r| (r.path.clone(), r)).collect();
     }
+    pub fn baseline_paths(&self) -> impl Iterator<Item = &str> {
+        self.baseline_rows.keys().map(String::as_str)
+    }
     fn writable(&mut self) -> Result<&mut State> {
         if self.state.is_none() {
             if self.reset_before_write {
@@ -300,10 +341,25 @@ pub(crate) async fn scan(
         });
     }
     let mut files = Vec::new();
+    let mut stats = Progress::default();
     for entry in walk_entries(&folder, true) {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
+                if let Some(path) = error.path().filter(|path| {
+                    *path != folder
+                        && error.io_error().is_some_and(|error| {
+                            error.kind() == std::io::ErrorKind::PermissionDenied
+                        })
+                }) {
+                    stats.failed += 1;
+                    stats.skipped_folders.push(SkippedFolder {
+                        path: path.to_owned(),
+                        reason: "permission denied",
+                        previously_indexed_removed: 0,
+                    });
+                    continue;
+                }
                 return Ok(ScanOutcome {
                     source: Some(folder),
                     unavailable: true,
@@ -338,10 +394,7 @@ pub(crate) async fn scan(
         }
     }
     files.sort();
-    let mut stats = Progress {
-        total: files.len(),
-        ..Default::default()
-    };
+    stats.total = files.len() + stats.failed;
     let mut outcome = ScanOutcome {
         completed_walk: true,
         source: Some(folder.clone()),
@@ -741,6 +794,171 @@ fn validate_citations(text: &str, count: usize) -> Result<()> {
 mod tests {
     use super::*;
     include!("../tests/support/image_only_pdf.rs");
+
+    #[cfg(unix)]
+    struct RestoreAccess<'a>(&'a Path, std::fs::Permissions);
+
+    #[cfg(unix)]
+    impl Drop for RestoreAccess<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(self.0, self.1.clone());
+        }
+    }
+
+    #[cfg(unix)]
+    fn deny_access(path: &Path) -> RestoreAccess<'_> {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let original = fs::metadata(path).unwrap().permissions();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        RestoreAccess(path, original)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reindex_reports_revoked_documents_in_an_unreadable_subdirectory() {
+        use std::fs;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let assets = repo.join(".assets");
+        let engines =
+            Engines::load_embedding(&assets, &repo.join("spike/fixtures/models.json"), true)
+                .unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let folder = source.path().canonicalize().unwrap();
+        let readable = folder.join("a.txt");
+        let deleted = folder.join("deleted.txt");
+        let denied = folder.join("denied");
+        let nested = denied.join("x.txt");
+        fs::create_dir(&denied).unwrap();
+        fs::write(&readable, "A searchable document.").unwrap();
+        fs::write(&deleted, "This document will be deleted.").unwrap();
+        fs::write(&nested, "This document will become unreadable.").unwrap();
+
+        let index = tempfile::tempdir().unwrap();
+        let index_root = index.path().canonicalize().unwrap();
+        let progress_calls = std::cell::Cell::new(0);
+        let reindex = || {
+            crate::active_index::reindex(
+                &index_root,
+                &folder,
+                &engines,
+                &assets,
+                |_| progress_calls.set(progress_calls.get() + 1),
+                || false,
+            )
+        };
+        let indexed_paths = || {
+            let (state, _) = State::open_index(&index_root, &engines.recipe).unwrap();
+            state
+                .documents()
+                .unwrap()
+                .into_iter()
+                .map(|doc| PathBuf::from(doc.path))
+                .collect::<HashSet<_>>()
+        };
+        let check_skipped_folder = |report: &Progress| {
+            assert_eq!(report.failed, 1);
+            assert_eq!(report.infrastructure_failed, 0);
+            assert_eq!(report.skipped_folders.len(), 1);
+            assert_eq!(report.skipped_folders[0].path, denied);
+            assert_eq!(report.skipped_folders[0].reason, "permission denied");
+            assert_eq!(report.skipped_folders[0].previously_indexed_removed, 1);
+        };
+
+        assert_eq!(reindex().await.unwrap().completed, 3);
+        assert_eq!(
+            indexed_paths(),
+            HashSet::from([readable.clone(), nested.clone(), deleted.clone()])
+        );
+        {
+            let _restore = deny_access(&denied);
+            fs::remove_file(&deleted).unwrap();
+            let report = reindex().await.unwrap();
+            check_skipped_folder(&report);
+            assert_eq!(indexed_paths(), HashSet::from([readable.clone()]));
+        }
+        let restored = reindex().await.unwrap();
+        assert!(restored.skipped_folders.is_empty());
+        assert_eq!(indexed_paths(), HashSet::from([readable.clone(), nested]));
+
+        let _restore = deny_access(&denied);
+        fs::remove_file(&readable).unwrap();
+        progress_calls.set(0);
+        let report = reindex().await.unwrap();
+        check_skipped_folder(&report);
+        assert_eq!((report.completed, report.skipped), (0, 0));
+        assert!(report.path.is_empty());
+        assert_eq!(progress_calls.get(), 0);
+        assert!(indexed_paths().is_empty());
+
+        let error =
+            crate::active_index::reindex(&index_root, &denied, &engines, &assets, |_| {}, || false)
+                .await
+                .unwrap_err();
+        assert!(error.to_string().contains("source unavailable"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reindex_reports_committed_folder_removals_with_an_infrastructure_failure() {
+        use crate::active_index::{reindex, IncompleteScan};
+        use std::fs;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let assets = repo.join(".assets");
+        let engines =
+            Engines::load_embedding(&assets, &repo.join("spike/fixtures/models.json"), true)
+                .unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let folder = source.path().canonicalize().unwrap();
+        let denied = folder.join("denied");
+        fs::create_dir(&denied).unwrap();
+        fs::write(
+            denied.join("indexed.txt"),
+            "This document will become unreadable.",
+        )
+        .unwrap();
+        let readable = folder.join("readable");
+        fs::create_dir(&readable).unwrap();
+        let kept = readable.join("kept.txt");
+        fs::write(&kept, "This document will remain searchable.").unwrap();
+
+        let index = tempfile::tempdir().unwrap();
+        let run = |assets| reindex(index.path(), &folder, &engines, assets, |_| {}, || false);
+        assert_eq!(run(&assets).await.unwrap().completed, 2);
+
+        let _restore = deny_access(&denied);
+        fs::write(readable.join("scan.pdf"), image_only_pdf()).unwrap();
+        let missing_assets = folder.join("missing-assets");
+        let error = run(&missing_assets).await.unwrap_err();
+        let report = error.downcast_ref::<IncompleteScan>().unwrap();
+        assert!(report.message.contains("1 infrastructure"));
+        assert!(report
+            .message
+            .contains("scan.pdf: indexing infrastructure unavailable"));
+        assert_eq!(report.skipped_folders.len(), 1);
+        assert_eq!(report.skipped_folders[0].path, denied);
+        assert_eq!(report.skipped_folders[0].reason, "permission denied");
+        assert_eq!(report.skipped_folders[0].previously_indexed_removed, 1);
+
+        let (state, _) = State::open_index(index.path(), &engines.recipe).unwrap();
+        let paths: Vec<_> = state
+            .documents()
+            .unwrap()
+            .into_iter()
+            .map(|doc| PathBuf::from(doc.path))
+            .collect();
+        assert_eq!(paths, [kept]);
+    }
 
     #[tokio::test]
     async fn image_only_pdf_is_a_named_content_failure_alongside_good_files() {

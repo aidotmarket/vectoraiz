@@ -369,7 +369,7 @@ fn run() -> Result<()> {
                     let report = state.search_with_availability(question, &engines.vector(question, true)?, top_k.clamp(1, 100)).await?;
                     let query_ms = started.elapsed().as_secs_f64() * 1000.0;
                     let hits = report.hits.iter().enumerate().map(|(i, h)| Ok(serde_json::json!({"rank": i + 1, "doc_path": report.paths.get(&h.chunk.doc_id).context("hit document")?, "page": h.chunk.page, "chunk_id": h.chunk.chunk_id, "score": h.score}))).collect::<Result<Vec<_>>>()?;
-                    println!("{}", serde_json::json!({"id": item.get("id").context("id")?, "hits": hits, "query_ms": query_ms, "unavailable": report.unavailable}));
+                    println!("{}", serde_json::json!({"id": item.get("id").context("id")?, "hits": hits, "query_ms": query_ms, "unavailable": report.unavailable, "lexical_degraded": !report.lexical_degraded.is_empty()}));
                 }
             }
             Operation::Embed { text } => { println!("{}",serde_json::to_string(&serde_json::json!({"embedding":engines.vector(&text,true)?,"recipe":engines.recipe}))?); }
@@ -385,10 +385,14 @@ fn run() -> Result<()> {
             }
             Operation::Search { query, top_k } => {
                 let (state, _) = State::open_index(&args.state, &engines.recipe)?;
-                let hits = state
-                    .search(&query, &engines.vector(&query, true)?, top_k.clamp(1, 100))
+                let report = state
+                    .search_with_availability(&query, &engines.vector(&query, true)?, top_k.clamp(1, 100))
                     .await?;
-                println!("{}", serde_json::to_string(&hits)?);
+                report.warn_unavailable();
+                if !report.lexical_degraded.is_empty() {
+                    eprintln!("Keyword search unavailable for some files");
+                }
+                println!("{}", serde_json::to_string(&report.hits)?);
             }
             Operation::Ask { question } => {
                 let (state, _) = State::open_index(&args.state, &engines.recipe)?;

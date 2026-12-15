@@ -554,12 +554,7 @@ impl State {
     }
     pub async fn search(&self, query: &str, vector: &[f32], top_k: usize) -> Result<Vec<Hit>> {
         let report = self.search_with_availability(query, vector, top_k).await?;
-        for document in report.unavailable {
-            eprintln!(
-                "Search unavailable: {} (generation {})",
-                document.path, document.generation
-            );
-        }
+        report.warn_unavailable();
         Ok(report.hits)
     }
 
@@ -575,6 +570,7 @@ impl State {
         let mut chunks = std::collections::HashMap::new();
         let mut paths = std::collections::HashMap::new();
         let mut unavailable = Vec::new();
+        let mut lexical_degraded = Vec::new();
         for row in crate::index::ScanRow::read(&self.db, self.table())? {
             let result = async {
                 let doc = self.document(&row.generation)?;
@@ -583,20 +579,45 @@ impl State {
                     .join("generations")
                     .join(&row.generation)
                     .join("lance");
-                let rankings = search_generation(&path, query, vector, top_k).await?;
+                let rankings = search_generation(&path, query, vector, top_k, false).await?;
                 Ok::<_, anyhow::Error>((doc, rankings))
             }
             .await;
             match result {
-                Ok((doc, (mut vectors, mut words))) => {
+                Ok((doc, mut rankings)) => {
+                    if let Some(error) = rankings.lexical_error {
+                        eprintln!(
+                            "Warning: full-text search failed for generation {}: {error:#}",
+                            row.generation
+                        );
+                        lexical_degraded.push(UnavailableDocument {
+                            generation: row.generation.clone(),
+                            path: row.path.clone(),
+                        });
+                        let chunk_ids: HashSet<_> = doc
+                            .chunks
+                            .iter()
+                            .map(|chunk| chunk.chunk_id.as_str())
+                            .collect();
+                        rankings
+                            .semantic
+                            .retain(|(id, _)| chunk_ids.contains(id.as_str()));
+                        if rankings.semantic.is_empty() {
+                            unavailable.push(UnavailableDocument {
+                                generation: row.generation,
+                                path: row.path,
+                            });
+                            continue;
+                        }
+                    }
                     chunks.extend(
                         doc.chunks
                             .into_iter()
                             .map(|chunk| (chunk.chunk_id.clone(), chunk)),
                     );
                     paths.insert(row.doc_id, row.path);
-                    semantic.append(&mut vectors);
-                    lexical.append(&mut words);
+                    semantic.append(&mut rankings.semantic);
+                    lexical.append(&mut rankings.lexical);
                 }
                 Err(_) => unavailable.push(UnavailableDocument {
                     generation: row.generation,
@@ -622,6 +643,7 @@ impl State {
         Ok(SearchReport {
             hits,
             unavailable,
+            lexical_degraded,
             paths,
         })
     }
@@ -768,7 +790,8 @@ pub fn readback_staged_generation(
             .first()
             .context("staged generation has no chunks")?;
         let query = chunk.text.split_whitespace().next().unwrap_or("probe");
-        search_generation(&generation.join("lance"), query, &chunk.embedding, 1).await?;
+        // Validate both indexes before publication.
+        search_generation(&generation.join("lance"), query, &chunk.embedding, 1, true).await?;
         Ok(())
     };
     tokio::runtime::Builder::new_current_thread()
@@ -786,10 +809,29 @@ pub struct UnavailableDocument {
 pub struct SearchReport {
     pub hits: Vec<Hit>,
     pub unavailable: Vec<UnavailableDocument>,
+    pub lexical_degraded: Vec<UnavailableDocument>,
     pub paths: std::collections::HashMap<String, String>,
 }
 
+impl SearchReport {
+    pub fn warn_unavailable(&self) {
+        for document in &self.unavailable {
+            eprintln!(
+                "Search unavailable: {} (generation {})",
+                document.path, document.generation
+            );
+        }
+    }
+}
+
 type RankedChunks = Vec<(String, f32)>;
+
+#[derive(Default)]
+struct GenerationRankings {
+    semantic: RankedChunks,
+    lexical: RankedChunks,
+    lexical_error: Option<anyhow::Error>,
+}
 
 fn check_lance_directory(path: &Path) -> Result<()> {
     generation_seal::ordinary_directory(path)
@@ -802,9 +844,9 @@ async fn search_generation(
     query: &str,
     vector: &[f32],
     top_k: usize,
-) -> Result<(RankedChunks, RankedChunks)> {
-    let mut semantic = Vec::new();
-    let mut lexical = Vec::new();
+    require_fts: bool,
+) -> Result<GenerationRankings> {
+    let mut rankings = GenerationRankings::default();
     check_lance_directory(path)?;
     let db = lancedb::connect(path.to_str().context("UTF-8 path")?)
         .execute()
@@ -817,19 +859,31 @@ async fn search_generation(
         .await?
         .try_collect::<Vec<_>>()
         .await?;
-    collect_scores(&batches, "_distance", &mut semantic)?;
-    let batches = table
-        .query()
-        .full_text_search(lance_index::scalar::FullTextSearchQuery::new(
-            query.to_owned(),
-        ))
-        .limit(top_k * 3)
-        .execute()
-        .await?
-        .try_collect::<Vec<_>>()
-        .await?;
-    collect_scores(&batches, "_score", &mut lexical)?;
-    Ok((semantic, lexical))
+    collect_scores(&batches, "_distance", &mut rankings.semantic)?;
+    if !query.trim().is_empty() {
+        let result = async {
+            let batches = table
+                .query()
+                .full_text_search(lance_index::scalar::FullTextSearchQuery::new(
+                    query.to_owned(),
+                ))
+                .limit(top_k * 3)
+                .execute()
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?;
+            collect_scores(&batches, "_score", &mut rankings.lexical)
+        }
+        .await;
+        if let Err(error) = result {
+            if require_fts {
+                return Err(error);
+            }
+            rankings.lexical.clear();
+            rankings.lexical_error = Some(error);
+        }
+    }
+    Ok(rankings)
 }
 
 // SQLite WAL header: big-endian fields, magic selects checksum word order.
@@ -1025,6 +1079,90 @@ impl crate::Store for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn search_keeps_semantic_results_without_a_full_text_index() {
+        check_search_without_fts(true).await;
+    }
+
+    #[tokio::test]
+    async fn search_reports_unavailable_without_a_full_text_index_or_semantic_results() {
+        check_search_without_fts(false).await;
+    }
+
+    async fn check_search_without_fts(has_semantic_results: bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = State::open(&directory.path().canonicalize().unwrap()).unwrap();
+        let generation = uuid::Uuid::new_v4().simple().to_string();
+        let generation_dir = state.root.join("generations").join(&generation);
+        std::fs::create_dir(&generation_dir).unwrap();
+        let path = generation_dir.join("lance");
+        let vector = vec![1.0, 0.0, 0.0];
+        let document = Document {
+            doc_id: "document".into(),
+            path: "/source/document.txt".into(),
+            sha256: "source-hash".into(),
+            bytes: 15,
+            pages: 1,
+            kind: "txt".into(),
+            needs_ocr_pages: vec![],
+            chunks: vec![Chunk {
+                chunk_id: "chunk".into(),
+                doc_id: "document".into(),
+                text: "Searchable text".into(),
+                page: 1,
+                heading_path: vec![],
+                token_count: 2,
+                embedding: vector.clone(),
+            }],
+        };
+        let batch = chunks_batch(&document.chunks).unwrap();
+        let schema = batch.schema();
+        let batches = has_semantic_results.then_some(Ok(batch));
+        let reader = RecordBatchIterator::new(batches.into_iter(), schema);
+        lancedb::connect(path.to_str().unwrap())
+            .execute()
+            .await
+            .unwrap()
+            .create_table("chunks", Box::new(reader))
+            .execute()
+            .await
+            .unwrap();
+        serde_json::to_writer(
+            std::fs::File::create(generation_dir.join("document.json")).unwrap(),
+            &document,
+        )
+        .unwrap();
+        state.commit(&document, "mtime", &generation).unwrap();
+
+        assert!(search_generation(&path, "searchable", &vector, 1, true)
+            .await
+            .is_err());
+        let report = state
+            .search_with_availability("searchable", &vector, 1)
+            .await
+            .unwrap();
+        assert_eq!(report.lexical_degraded.len(), 1);
+        assert_eq!(report.lexical_degraded[0].generation, generation);
+        assert_eq!(report.lexical_degraded[0].path, document.path);
+        if has_semantic_results {
+            assert_eq!(report.hits.len(), 1);
+            assert_eq!(report.hits[0].chunk.chunk_id, "chunk");
+            assert!(report.unavailable.is_empty());
+        } else {
+            assert!(report.hits.is_empty());
+            assert_eq!(report.unavailable.len(), 1);
+            assert_eq!(report.unavailable[0].generation, generation);
+            assert_eq!(report.unavailable[0].path, document.path);
+        }
+        let blank = state
+            .search_with_availability(" \t", &vector, 1)
+            .await
+            .unwrap();
+        assert!(blank.lexical_degraded.is_empty());
+        assert!(blank.unavailable.is_empty());
+        assert_eq!(blank.hits.len(), report.hits.len());
+    }
 
     #[test]
     fn wal_header_checks_protect_real_sqlite_commits() {
