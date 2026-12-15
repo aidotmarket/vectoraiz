@@ -8,15 +8,27 @@ import { repositoryLicenceName } from "./licence";
 import { ListingReview } from "./components/ListingReview";
 import { EstateInventory } from "./components/EstateInventory";
 
-interface Progress { completed: number; failed: number; infrastructure_failed: number; failure_examples: string[]; seal_warnings?: string[]; infrastructure_examples: string[]; skipped: number; total: number; path: string; reason?: string }
+interface SkippedFolder { path: string; reason: string; previously_indexed_removed: number }
+interface Progress { completed: number; failed: number; infrastructure_failed: number; failure_examples: string[]; skipped_folders?: SkippedFolder[]; seal_warnings?: string[]; infrastructure_examples: string[]; skipped: number; total: number; path: string; reason?: string }
 export function formatIndexProgress(p: Progress) {
   const failures = p.failure_examples ?? [];
-  const remaining = Math.max(0, p.failed - failures.length);
-  return `${p.completed + p.failed + p.skipped}/${p.total} · ${p.completed} indexed · ${p.skipped} skipped · ${p.failed} failed · ${readableFolder(p.path).path}${p.reason ? ` · ${p.reason}` : ""}${failures.length ? ` · Failed files: ${failures.join("; ")}${remaining ? `; and ${remaining} more` : ""}` : ""}${p.seal_warnings?.length ? ` · ${p.seal_warnings.join("; ")}` : ""}`;
+  const folders = p.skipped_folders ?? [];
+  const remaining = Math.max(0, p.failed - failures.length - folders.length);
+  const details = [`${p.completed + p.failed + p.skipped}/${p.total}`, `${p.completed} indexed`, `${p.skipped} skipped`, `${p.failed} failed`];
+  if (p.path) details.push(readableFolder(p.path).path);
+  if (p.reason) details.push(p.reason);
+  if (failures.length) details.push(`Failed files: ${failures.join("; ")}${remaining ? `; and ${remaining} more` : ""}`);
+  if (folders.length) {
+    const skipped = folders.map(({path, reason, previously_indexed_removed: removed}) =>
+      `${readableFolder(path).path} (${reason})${removed ? ` (${removed} previously indexed ${removed === 1 ? "file" : "files"} removed from search)` : ""}`);
+    details.push(`Skipped ${folders.length} ${folders.length === 1 ? "folder" : "folders"}: ${skipped.join("; ")}`);
+  }
+  if (p.seal_warnings?.length) details.push(...p.seal_warnings);
+  return details.join(" · ");
 }
 
 interface Hit { chunk: { chunk_id: string; doc_id: string; page: number; text: string }; score: number; file_name?: string | null }
-interface SearchReport { hits: Hit[]; unavailable: string[] }
+interface SearchReport { hits: Hit[]; unavailable: string[]; lexical_degraded: boolean }
 interface Citation { number: number; doc_id: string; page: number; file_name?: string | null }
 interface SelfTestResult { status: string; version: string; os: string; arch: string }
 
@@ -85,7 +97,7 @@ export const M2_COPY = {
   review: "Review and confirm",
   last4: (s: string) => `Saved key ending in ${s}`, stored: "Your key is stored in this computer's password store.",
   network: "Network activity", downloads: "Model downloads: huggingface.co, only while downloading",
-  updates: "Update checks: github.com (vectorAIz releases)",
+  updates: "Update checks: github.com (aidotmarket release downloads)",
   destinations: {anthropic: "api.anthropic.com", openai: "api.openai.com"}, on: "On", off: "Off",
   proxy: "Connections use this computer's network and proxy settings.",
   answered: {local: "Answered on this computer", anthropic: "Answered by Anthropic", openai: "Answered by OpenAI"},
@@ -166,6 +178,7 @@ export default function App() {
   const [indexProgress, setIndexProgress] = useState("");
   const [hits, setHits] = useState<Hit[]>([]);
   const [searchUnavailable, setSearchUnavailable] = useState<string[]>([]);
+  const [lexicalDegraded, setLexicalDegraded] = useState(false);
   const [appClients, setAppClients] = useState<AppClient[]>();
   const [claudeDisclosure, setClaudeDisclosure] = useState(false);
   const [appSetup, setAppSetup] = useState(0);
@@ -311,7 +324,7 @@ export default function App() {
     else void indexFolder();
   }
   async function indexFolder() {
-    setIndexing(true); setRunning(true); setIndexError(""); setIndexProgress("Scanning…"); if (!answerActive.current) { setAnswer(""); setCitations([]); setAskState(""); } setHits([]); setSearchUnavailable([]);
+    setIndexing(true); setRunning(true); setIndexError(""); setIndexProgress("Scanning…"); if (!answerActive.current) { setAnswer(""); setCitations([]); setAskState(""); } setHits([]); setSearchUnavailable([]); setLexicalDegraded(false);
     let active = true;
     let receivedProgress = false;
     setIndexedCount(undefined);
@@ -320,7 +333,8 @@ export default function App() {
     channel.onmessage = p => { if (active) { receivedProgress = true; counts = p; setIndexProgress(formatIndexProgress(p)); } };
     try {
       const result = await invoke<Progress>("pipeline_index", { folder, progress: channel });
-      if (result?.path) setIndexProgress(formatIndexProgress(result));
+      active = false;
+      if (typeof result?.path === "string") setIndexProgress(formatIndexProgress(result));
       const next = await refreshModels();
       setIndexedCount(result?.failed === 0 && Number.isInteger(result.completed) && Number.isInteger(result.skipped) && result.completed + result.skipped === result.total && next?.last_indexed_folder ? {folder: next.last_indexed_folder, count: result.completed + result.skipped} : undefined);
     }
@@ -336,11 +350,13 @@ export default function App() {
   async function search() {
     setShowFirstRunBrand(false);
     setSearchUnavailable([]);
+    setLexicalDegraded(false);
     setRunning(true); setError(""); setProgress("Searching…"); if (!answerActive.current) { setAnswer(""); setCitations([]); setAskState(""); }
     try {
       const report = await invoke<SearchReport>("pipeline_search", { query });
       setHits(report.hits);
       setSearchUnavailable(report.unavailable);
+      setLexicalDegraded(report.lexical_degraded === true);
     }
     catch (cause) { setError(String(cause)); setProgress(""); }
     finally { setRunning(false); setProgress(""); }
@@ -355,7 +371,7 @@ export default function App() {
     if (cloudAsk) setAnswerRunning(true); else setRunning(true);
     const unrecordedAnswer = !cloudAsk && models?.answer?.state === "ready" && models.answer.pin &&
       !models.files.some(file => file.sha256 === models.answer?.pin?.sha256 && file.verified);
-    setError(""); setAnswer(""); setCitations([]); setProgress(unrecordedAnswer ? M1_COPY.checking : "Thinking…"); setHits([]); setSearchUnavailable([]); setAskState("");
+    setError(""); setAnswer(""); setCitations([]); setProgress(unrecordedAnswer ? M1_COPY.checking : "Thinking…"); setHits([]); setSearchUnavailable([]); setLexicalDegraded(false); setAskState("");
     let active = true;
     const channel = new Channel<string>();
     channel.onmessage = token => {
@@ -585,7 +601,11 @@ export default function App() {
             {cloud?.default && <span className="chip">{cloud.default === "local" ? M2_COPY.answered.local : M2_COPY.answered[cloud.api_key.provider ?? "anthropic"]}</span>}
           </div>
           {error && <p role="alert">{error}</p>}
-          <div role="status" aria-live="polite">{progress && <p>{progress}</p>}{searchUnavailable.length > 0 && <p>Unavailable for search: {searchUnavailable.join(", ")}</p>}</div>
+          <div role="status" aria-live="polite">
+            {progress && <p>{progress}</p>}
+            {lexicalDegraded && <p>{hits.length > 0 ? "Keyword search unavailable for some files; showing meaning-based results" : "Keyword search unavailable for some files"}</p>}
+            {searchUnavailable.length > 0 && <p>Unavailable for search: {searchUnavailable.join(", ")}</p>}
+          </div>
           {answerRunning && <button className={buttonStyle} onClick={() => void cancelAnswer()}>{M2_COPY.cancelAnswer}</button>}
           {askState === "cloud_error" && <div className="actions">{models?.answer?.state === "ready" && <button className={buttonStyle} onClick={() => void choosePath("local")}>{M2_COPY.useLocal}</button>}<button id="cloud-recovery" className={buttonStyle} onClick={() => void openSetup(cloud?.api_key.provider ?? "anthropic")}>{M2_COPY.setup}</button></div>}
           {models?.needs_reindex && <div className="notice warning stack"><p role="alert">Your library needs re-indexing for the new search model.</p><button className={buttonStyle} disabled={pipelineDisabled} onClick={() => {navigate("Library", folder.trim() ? "#index-feedback" : "#library-folder"); if (folder.trim()) requestIndexFolder();}}>Re-index</button></div>}

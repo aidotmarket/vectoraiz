@@ -1188,6 +1188,11 @@ pub(crate) async fn scan_candidate(
     // Enter the phase boundary only for an actual publication write set.
     match decision {
         ScanDecision::Publish => {
+            outcome
+                .stats
+                .count_skipped_folder_removals(workspace.baseline_paths().filter(|&path| {
+                    !outcome.succeeded.contains(path) && !outcome.retain.contains(path)
+                }));
             let staged = workspace.staged()?;
             let changed = !staged.is_empty()
                 || !outcome.jobs.is_empty()
@@ -1381,6 +1386,9 @@ pub(crate) async fn scan_candidate(
                     }
                     publication_step(data, "before revoke commit")?;
                     tx.commit()?;
+                    outcome
+                        .stats
+                        .count_skipped_folder_removals(revoked.iter().map(String::as_str));
                     defer_cleanup(
                         &mut outcome.stats,
                         &active,

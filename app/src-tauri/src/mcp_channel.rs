@@ -14,9 +14,14 @@ use vz_core::cloud_gate::{check_mcp, GateError};
 
 #[derive(Default)]
 pub struct ChannelState {
-    pub started: std::sync::atomic::AtomicBool,
+    started: std::sync::atomic::AtomicBool,
     pub error: Mutex<Option<String>>,
     pub stop: CancellationToken,
+}
+impl ChannelState {
+    pub fn try_start(&self) -> bool {
+        !self.stop.is_cancelled() && !self.started.swap(true, Ordering::SeqCst)
+    }
 }
 #[derive(Deserialize)]
 pub struct Request {
@@ -238,47 +243,62 @@ where
     }
 }
 
+#[cfg(unix)]
+async fn bind_with_retry<F, Fut>(
+    state: &ChannelState,
+    mut bind: F,
+) -> Option<vz_mcp::channel::Listener>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = io::Result<vz_mcp::channel::Listener>>,
+{
+    let mut attempt = 1;
+    while !state.stop.is_cancelled() {
+        match bind().await {
+            Ok(listener) => {
+                *state.error.lock().unwrap() = None;
+                return Some(listener);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse && attempt < 10 => {
+                attempt += 1;
+                tokio::select! {
+                    biased;
+                    _ = state.stop.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {},
+                }
+            }
+            Err(_) => {
+                eprintln!("AI apps local channel unavailable");
+                *state.error.lock().unwrap() = Some(
+                    "vectorAIz can't open its local channel. Restart your computer, then try again."
+                        .into(),
+                );
+                break;
+            }
+        }
+    }
+    state.started.store(false, Ordering::SeqCst);
+    None
+}
+
+#[cfg(unix)]
 pub async fn listen<F, Fut>(state: Arc<ChannelState>, dir: PathBuf, run: F)
 where
     F: Fn(Request, CancellationToken) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = Value> + Send + 'static,
 {
+    let Some(listener) = bind_with_retry(&state, vz_mcp::channel::bind).await else {
+        return;
+    };
     let run = Arc::new(run);
-    #[cfg(unix)]
-    let result = async {
-        let mut attempt = 1;
-        let listener = loop {
-            match vz_mcp::channel::bind().await {
-                Ok(listener) => break listener,
-                Err(error) if error.kind() == io::ErrorKind::AddrInUse && attempt < 10 => {
-                    attempt += 1;
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-                Err(error) => return Err(error),
-            }
-        };
-        *state.error.lock().unwrap() = None;
-        loop {
-            let Some((stream, _)) = accept_next(&state.stop, || listener.accept()).await else {
-                break;
-            };
-            if vz_mcp::channel::verify_peer(&stream).is_err() {
-                continue;
-            }
-            let (dir, run) = (dir.clone(), run.clone());
-            tokio::spawn(async move {
-                serve(stream, dir, move |r, c| run(r, c)).await;
-            });
+    while let Some((stream, _)) = accept_next(&state.stop, || listener.accept()).await {
+        if vz_mcp::channel::verify_peer(&stream).is_err() {
+            continue;
         }
-        Ok::<_, io::Error>(())
-    }
-    .await;
-    if result.is_err() {
-        eprintln!("AI apps local channel unavailable");
-        *state.error.lock().unwrap() = Some(
-            "vectorAIz can't open its local channel. Restart your computer, then try again.".into(),
-        );
-        state.started.store(false, Ordering::SeqCst);
+        let (dir, run) = (dir.clone(), run.clone());
+        tokio::spawn(async move {
+            serve(stream, dir, move |r, c| run(r, c)).await;
+        });
     }
 }
 
@@ -323,6 +343,107 @@ mod accept_tests {
         .await;
         writer.await.unwrap();
         assert!(accepts.next().is_none());
+        assert!(state.error.lock().unwrap().is_none());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod bind_tests {
+    use super::*;
+    use vz_mcp::channel::bind_at;
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_after_a_live_listener_releases_the_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.sock");
+        let live = bind_at(&path).await.unwrap();
+        let state = ChannelState::default();
+        assert!(state.try_start());
+        let (contended, wait_for_contention) = tokio::sync::oneshot::channel();
+        let mut contended = Some(contended);
+        let mut attempts = 0;
+        let (listener, ()) = tokio::join!(
+            bind_with_retry(&state, || {
+                attempts += 1;
+                let path = &path;
+                let contended = contended.take();
+                async move {
+                    let result = bind_at(path).await;
+                    if let Some(contended) = contended {
+                        assert_eq!(
+                            result.as_ref().unwrap_err().kind(),
+                            io::ErrorKind::AddrInUse
+                        );
+                        contended.send(()).unwrap();
+                    }
+                    result
+                }
+            }),
+            async {
+                wait_for_contention.await.unwrap();
+                assert!(!state.try_start());
+                drop(live);
+            },
+        );
+        assert!(listener.is_some());
+        assert_eq!(attempts, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exhausted_bind_retries_allow_one_restart_and_success_clears_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.sock");
+        let state = ChannelState::default();
+        assert!(state.try_start());
+        let mut attempts = 0;
+        let listener = bind_with_retry(&state, || {
+            attempts += 1;
+            std::future::ready(Err(io::Error::from(io::ErrorKind::AddrInUse)))
+        })
+        .await;
+        assert!(listener.is_none());
+        assert_eq!(attempts, 10);
+        assert!(!state.started.load(Ordering::SeqCst));
+        assert!(state.error.lock().unwrap().is_some());
+
+        let restart = || async {
+            if state.try_start() {
+                bind_with_retry(&state, || async {
+                    // Let the competing start attempt run while this one still owns the guard.
+                    tokio::task::yield_now().await;
+                    bind_at(&path).await
+                })
+                .await
+            } else {
+                None
+            }
+        };
+        let (first, second) = tokio::join!(restart(), restart());
+        assert_ne!(first.is_some(), second.is_some());
+        assert!(state.started.load(Ordering::SeqCst));
+        assert!(state.error.lock().unwrap().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_interrupts_bind_backoff() {
+        let state = ChannelState::default();
+        assert!(state.try_start());
+        let started_at = tokio::time::Instant::now();
+        let mut attempts = 0;
+        let (listener, ()) = tokio::join!(
+            bind_with_retry(&state, || {
+                attempts += 1;
+                std::future::ready(Err(io::Error::from(io::ErrorKind::AddrInUse)))
+            }),
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                state.stop.cancel();
+            },
+        );
+        assert!(listener.is_none());
+        assert_eq!(attempts, 1);
+        assert!(started_at.elapsed() < Duration::from_millis(200));
+        assert!(!state.started.load(Ordering::SeqCst));
         assert!(state.error.lock().unwrap().is_none());
     }
 }

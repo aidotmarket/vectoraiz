@@ -576,6 +576,42 @@ it.each(["", "   "])("keeps Index disabled for Folder %j", async folder => {
   expect(invoke.mock.calls.some(([command]) => command === "pipeline_index")).toBe(false);
 });
 
+it("shows the final skipped-folder report when no files could be processed", async () => {
+  const pending = deferred();
+  invoke.mockImplementation(async command => command === "pipeline_index" ? pending.promise : { available: false });
+  render(<App />);
+  const library = at("Library");
+  await userEvent.type(library.getByLabelText("Folder"), "/source");
+  await userEvent.click(library.getByRole("button", { name: "Index folder" }));
+  const status = library.getByRole("status");
+  expect(status).toHaveTextContent("Scanning…");
+  await act(async () => pending.resolve({
+    completed: 0, skipped: 0, failed: 1, total: 1, path: "",
+    skipped_folders: [{ path: "/source/denied", reason: "permission denied", previously_indexed_removed: 12 }],
+  }));
+  expect(status).toHaveTextContent("0 indexed");
+  expect(status).toHaveTextContent("Skipped 1 folder: /source/denied (permission denied) (12 previously indexed files removed from search)");
+  expect(status).not.toHaveTextContent("Scanning…");
+});
+
+it.each([true, false])("shows a keyword search warning with semantic hits available = %s", async hasHits => {
+  invoke.mockImplementation(async command => {
+    if (command !== "pipeline_search") return { available: false };
+    return {
+      hits: hasHits ? [{ chunk: { chunk_id: "c", doc_id: "doc", page: 1, text: "Semantic match" }, score: 1 }] : [],
+      unavailable: hasHits ? [] : ["document.txt"],
+      lexical_degraded: true,
+    };
+  });
+  render(<App />);
+  await typeQuery();
+  const askView = at("Ask");
+  await userEvent.click(askView.getByRole("button", { name: "Search" }));
+  const notice = hasHits ? "Keyword search unavailable for some files; showing meaning-based results" : "Keyword search unavailable for some files";
+  expect(await askView.findByText(notice)).toBeInTheDocument();
+  expect(askView.getByText(hasHits ? "Semantic match" : "Unavailable for search: document.txt")).toBeInTheDocument();
+});
+
 it.each(["pipeline_index", "pipeline_search", "pipeline_ask"])("clears progress on %s error and places the only alert in the operation view", async command => {
   invoke.mockImplementation(async (name, args) => {
     if (name === command) {
@@ -1825,7 +1861,7 @@ it("A7 keeps the update banner on every view and manual results in Settings > Up
   expect(await within(updates).findByText("vectorAIz is up to date.")).toBeVisible();
   const diagnostics = screen.getByText("Network activity and diagnostics").closest("details")!;
   expect(diagnostics.open).toBe(false);
-  expect(within(diagnostics).getByText("Update checks: github.com (vectorAIz releases)")).toBeInTheDocument();
+  expect(within(diagnostics).getByText("Update checks: github.com (aidotmarket release downloads)")).toBeInTheDocument();
 });
 
 it.each(["download", "cancel", "error"])("A7 fresh profile downloads from Ask, focuses Cancel, and keeps %s feedback in Models", async outcome => {

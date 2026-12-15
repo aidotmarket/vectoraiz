@@ -596,10 +596,7 @@ fn start_mcp<R: tauri::Runtime>(app: &tauri::AppHandle<R>, dir: &std::path::Path
         let _ = handle.emit("mcp-activity", ());
     }));
     let channel = apps.channel.clone();
-    if channel
-        .started
-        .swap(true, std::sync::atomic::Ordering::SeqCst)
-    {
+    if !channel.try_start() {
         return;
     }
     let handle = app.clone();
@@ -916,7 +913,11 @@ async fn pipeline_search<R: tauri::Runtime>(
             let unavailable: Vec<_> = report.unavailable.iter().map(|item| {
                 item.path.rsplit(['/', '\\']).next().unwrap_or(&item.generation)
             }).collect();
-            Ok(serde_json::json!({"hits": hits, "unavailable": unavailable}))
+            Ok(serde_json::json!({
+                "hits": hits,
+                "unavailable": unavailable,
+                "lexical_degraded": !report.lexical_degraded.is_empty(),
+            }))
         };
         run().map_err(|e| format!("{e:#}"))
     })
