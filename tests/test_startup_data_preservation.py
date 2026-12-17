@@ -97,7 +97,9 @@ elif name == "curl":
         sys.exit(1 if os.environ.get("HEALTH_FAIL") else 0)
     elif any("/serials/generate" in a for a in args):
         print('{"serial":"fresh-serial","bootstrap_token":"fresh-bootstrap"}')
-    elif any("releases/latest" in a for a in args):
+    elif any("releases?per_page=50" in a for a in args):
+        print('[{"tag_name":"v1.20.43","draft":false,"prerelease":false}]')
+    elif any("releases/latest" in a for a in args):  # Historical installer fixture.
         print('{"tag_name":"v1.20.43"}')
     else:
         unexpected()

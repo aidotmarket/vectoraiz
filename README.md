@@ -40,13 +40,13 @@ The updated source scripts preserve existing Docker data volumes on reruns and r
 
 ### Option 2: Platform installers
 
-Download from the [latest release](https://github.com/aidotmarket/vectoraiz/releases/latest):
+Download the installer for your platform.
 
 | Platform | Download | Run |
 |----------|----------|-----|
-| **macOS** | `install-mac.sh` | `chmod +x install-mac.sh && ./install-mac.sh` |
-| **Linux** | `install-linux.sh` | `chmod +x install-linux.sh && ./install-linux.sh` |
-| **Windows** | `install-vectoraiz.ps1` | Run in PowerShell as Administrator |
+| **macOS** | [install-mac.sh](https://raw.githubusercontent.com/aidotmarket/vectoraiz/main/installers/mac/install-mac.sh) | `chmod +x install-mac.sh && ./install-mac.sh` |
+| **Linux** | [install-linux.sh](https://raw.githubusercontent.com/aidotmarket/vectoraiz/main/installers/linux/install-linux.sh) | `chmod +x install-linux.sh && ./install-linux.sh` |
+| **Windows** | [install-vectoraiz.ps1](https://raw.githubusercontent.com/aidotmarket/vectoraiz/main/installers/windows/install-vectoraiz.ps1) | Run in PowerShell as Administrator |
 
 To install the `aim-data` channel instead of the standard deployment:
 

@@ -64,7 +64,38 @@ if [ -n "$INSTALL_REF" ]; then
 elif [ -n "${VECTORAIZ_VERSION:-}" ]; then
     COMPOSE_URL="https://raw.githubusercontent.com/${GITHUB_REPO}/${VECTORAIZ_VERSION}/${COMPOSE_FILE}"
 else
-    LATEST_TAG=$(curl -fsSL "https://api.github.com/repos/${GITHUB_REPO}/releases/latest" 2>/dev/null | grep '"tag_name"' | head -1 | sed 's/.*"tag_name": *"\([^"]*\)".*/\1/')
+    RELEASES=$(curl -fsSL "https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=50" 2>/dev/null) || RELEASES=""
+    # Read only top-level release fields. Nested objects and strings may contain
+    # their own keys or braces, so tokenize before tracking the object depth.
+    LATEST_TAG=$(awk '
+        {
+            while (match($0, /"([^"\\]|\\.)*"|[][{}:,]|[[:alnum:].+-]+/)) {
+                token = substr($0, RSTART, RLENGTH)
+                $0 = substr($0, RSTART + RLENGTH)
+
+                if (depth == 0 && token != "[") exit
+                if (token == "{" && depth == 1) {
+                    tag = draft = prerelease = ""
+                }
+                if (token == "}" && depth == 2 &&
+                    tag ~ /^"v[0-9]+\.[0-9]+\.[0-9]+"$/ &&
+                    draft == "false" && prerelease == "false") {
+                    print substr(tag, 2, length(tag) - 2)
+                    exit
+                }
+
+                if (depth == 2) {
+                    if (field == "\"tag_name\"") tag = token
+                    if (field == "\"draft\"") draft = token
+                    if (field == "\"prerelease\"") prerelease = token
+                    field = (token == ":" ? previous : "")
+                }
+                if (token == "[" || token == "{") depth++
+                if (token == "]" || token == "}") depth--
+                previous = token
+            }
+        }
+    ' <<< "$RELEASES")
     if [ -z "$LATEST_TAG" ]; then
         LATEST_TAG="main"
     fi
