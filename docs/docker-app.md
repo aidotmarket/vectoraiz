@@ -8,7 +8,7 @@ The `main` branch still holds the Docker app's source: a FastAPI backend and a R
 curl -fsSL https://get.vectoraiz.com/install.sh | bash
 ```
 
-The text below is the README of the Docker app as it stood before the Mac app, moved here unchanged except for relative links.
+The text below is the README of the Docker app as it stood before the Mac app, moved here unchanged except for relative links; the title, licence and links sections are left out.
 
 ---
 

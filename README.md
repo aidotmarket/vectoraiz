@@ -23,11 +23,11 @@ This beta is not yet signed with an Apple Developer ID or notarized by Apple, so
 
 ## Privacy
 
-Your documents, the search index and your questions stay on your Mac. vectorAIz connects to other services only when you download a model (Hugging Face), when it checks for updates (GitHub), when you use your own API key (Anthropic or OpenAI) and when you connect an AI app. vectorAIz has no analytics, advertising identifiers or usage tracking. It sends nothing to ai.market. In the app, see Settings, then Network activity and diagnostics. Details: [What leaves your Mac](https://ai.market/vectoraiz#privacy) and the [privacy notice](https://ai.market/legal/privacy#vectoraiz).
+Your documents, the search index and your questions stay on your Mac unless you connect an AI app or service. vectorAIz connects to other services only when you download a model (Hugging Face), when it checks for updates (GitHub), when you use your own API key (Anthropic or OpenAI) and when you connect an AI app. With your own API key, your question and the matching passages go to that provider; a connected AI app such as Claude Desktop can read whole documents in your library. vectorAIz has no analytics, advertising identifiers or usage tracking. It sends nothing to ai.market. In the app, see Settings, then Network activity and diagnostics. Details: [What leaves your Mac](https://ai.market/vectoraiz#privacy) and the [privacy notice](https://ai.market/legal/privacy#vectoraiz).
 
 ## Licence
 
-vectorAIz is source-available under the [Elastic License 2.0](LICENSE). It is **not** open source: among other limits, you may not provide it to third parties as a hosted or managed service. See also [ai.market/legal/vectoraiz-license](https://ai.market/legal/vectoraiz-license).
+vectorAIz is source-available under the [Elastic License 2.0](LICENSE). It is **not** open source: among other limits, you may not provide it to third parties as a hosted or managed service that gives users access to any substantial set of its features or functionality. See also [ai.market/legal/vectoraiz-license](https://ai.market/legal/vectoraiz-license).
 
 ## Source and building
 
