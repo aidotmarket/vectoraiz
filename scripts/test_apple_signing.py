@@ -10,6 +10,7 @@ from pathlib import Path
 import plistlib
 import secrets
 import shlex
+import signal
 import stat
 import string
 import subprocess
@@ -25,6 +26,30 @@ import apple_signing  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 MACHO = bytes.fromhex('cffaedfe')
 STAGES = ('submit', 'staple', 'validate', 'spctl')
+# Runs one signing session in a child process and blocks mid-session until signalled.
+SIGNAL_CHILD = r"""
+import json, sys, time
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import apple_signing, test_apple_signing
+environment = json.loads(Path(sys.argv[2]).read_text())
+calls = Path(sys.argv[3])
+fake = test_apple_signing.FakeApple(environment, [])
+def run(argv, input=None, **kwargs):
+    with calls.open('a') as stream:
+        stream.write(json.dumps([str(arg) for arg in argv]) + '\n')
+    if argv[0] == 'codesign':
+        print('ready', flush=True)
+        time.sleep(60)
+    return fake(argv, input=input, **kwargs)
+with patch.object(apple_signing.subprocess, 'run', side_effect=run):
+    credentials = apple_signing.load_credentials(environment)
+    with apple_signing.DeveloperIdSigner(credentials, temp_parent=sys.argv[4], log=lambda *a, **k: None) as signer:
+        signer.codesign(signer.root / 'fixture')
+print('not interrupted', flush=True)
+sys.exit(3)
+"""
 
 
 def synthetic_environment():
@@ -356,6 +381,107 @@ class KeychainLifecycleTests(unittest.TestCase):
         text = str(raised.exception) + output.getvalue()
         for value in secret_values(environment, fake):
             self.assertNotIn(value, text)
+
+    def test_signal_handlers_are_installed_only_during_the_session(self):
+        environment = synthetic_environment()
+        fake = FakeApple(environment, [])
+        before = {name: signal.getsignal(getattr(signal, name)) for name in apple_signing.CLEANUP_SIGNALS}
+        with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(apple_signing.subprocess, 'run', side_effect=fake):
+            with self.assertRaisesRegex(RuntimeError, 'boom'):
+                with self.session(fake, environment, temporary) as signer:
+                    for name in apple_signing.CLEANUP_SIGNALS:
+                        self.assertEqual(signal.getsignal(getattr(signal, name)), signer._on_signal)
+                    raise RuntimeError('boom')
+        after = {name: signal.getsignal(getattr(signal, name)) for name in apple_signing.CLEANUP_SIGNALS}
+        self.assertEqual(after, before)
+
+    def test_sigterm_and_sighup_mid_session_clean_up_and_exit_128_plus_signum(self):
+        for signum, code in ((signal.SIGTERM, 143), (signal.SIGHUP, 129)):
+            with self.subTest(signal=signal.Signals(signum).name), tempfile.TemporaryDirectory() as temporary:
+                temporary = Path(temporary)
+                parent = temporary / 'parent'
+                parent.mkdir()
+                environment_file = temporary / 'environment.json'
+                environment_file.write_text(json.dumps(synthetic_environment()))
+                calls_file = temporary / 'calls.jsonl'
+                child = subprocess.Popen(
+                    [sys.executable, '-c', SIGNAL_CHILD, str(Path(__file__).resolve().parent),
+                     str(environment_file), str(calls_file), str(parent)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                try:
+                    self.assertEqual(child.stdout.readline(), 'ready\n')
+                    self.assertTrue(list(parent.glob('vz-apple-signing-*')), 'session must be open')
+                    child.send_signal(signum)
+                    stdout, stderr = child.communicate(timeout=30)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.communicate()
+                self.assertEqual(child.returncode, code, stderr)
+                self.assertNotIn('not interrupted', stdout)
+                self.assertEqual(list(parent.glob('vz-apple-signing-*')), [])
+                self.assertEqual(os.listdir(parent), [])
+                calls = [json.loads(line) for line in calls_file.read_text().splitlines()]
+                blocked = next(index for index, argv in enumerate(calls) if argv[0] == 'codesign')
+                after = calls[blocked + 1:]
+                self.assertIn(['security', 'list-keychains', '-d', 'user', '-s',
+                               '/Users/fixture/Library/Keychains/login.keychain-db'], after)
+                self.assertEqual(sum(argv[:2] == ['security', 'delete-keychain'] for argv in after), 1)
+
+    def test_overlong_security_line_is_refused_before_security_runs(self):
+        environment = synthetic_environment()
+        password = secrets.token_hex(2500)
+        environment['APPLE_DEVELOPER_ID_P12_PASSWORD'] = password
+        fake = FakeApple(environment, [])
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(output), \
+                patch.object(apple_signing.subprocess, 'run', side_effect=fake) as run:
+            signer = self.session(fake, environment, temporary)
+            with self.assertRaises(SystemExit) as direct:
+                signer.security('Developer ID certificate import', apple_signing._Bare('import'),
+                                '/tmp/fixture.p12', apple_signing._Bare('-P'), password)
+            run.assert_not_called()
+            with self.assertRaises(SystemExit) as session:
+                with self.session(fake, environment, temporary):
+                    self.fail('session must not open')
+            self.assertEqual(os.listdir(temporary), [])
+        self.assertFalse([words for _, words in fake.calls if words and words.startswith('import')],
+                         'security must never receive the overlong import line')
+        self.assertEqual(sum(argv[:2] == ['security', 'delete-keychain'] for argv, _ in fake.calls), 1)
+        for error in (direct.exception, session.exception):
+            self.assertEqual(str(error), 'Developer ID certificate import failed: the security command line '
+                                         'exceeds 4000 bytes (credential value too long)')
+        text = str(direct.exception) + str(session.exception) + output.getvalue()
+        for start in range(0, len(password) - 8):
+            self.assertNotIn(password[start:start + 8], text)
+
+    def test_staple_retries_briefly_then_fails_closed(self):
+        environment = synthetic_environment()
+        for failures, succeeds in ((1, True), (3, False)):
+            with self.subTest(failures=failures):
+                remaining = [failures]
+
+                def fail(argv, words):
+                    if argv[:3] == ['xcrun', 'stapler', 'staple'] and remaining[0]:
+                        remaining[0] -= 1
+                        return True
+                    return False
+                fake = FakeApple(environment, [], fail=fail)
+                with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()), \
+                        patch.object(apple_signing.subprocess, 'run', side_effect=fake), \
+                        patch.object(apple_signing.time, 'sleep') as sleep:
+                    with self.session(fake, environment, temporary) as signer:
+                        if succeeds:
+                            signer.staple(Path(temporary) / 'vectorAIz.app')
+                        else:
+                            with self.assertRaisesRegex(SystemExit, 'Stapling vectorAIz.app failed'):
+                                signer.staple(Path(temporary) / 'vectorAIz.app')
+                staples = [argv for argv, _ in fake.calls if argv[:3] == ['xcrun', 'stapler', 'staple']]
+                self.assertEqual(len(staples), 2 if succeeds else 3)
+                self.assertEqual(sleep.call_count, len(staples) - 1)
+                validated = any(argv[:3] == ['xcrun', 'stapler', 'validate'] for argv, _ in fake.calls)
+                self.assertEqual(validated, succeeds)
 
 
 class DeveloperIdCollectTests(Harness):

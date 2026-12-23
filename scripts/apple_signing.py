@@ -10,6 +10,8 @@ Secret handling:
   0700 temporary directory and removed in ``close()`` (also on failure);
 - passwords reach ``security`` only through stdin (``security -i``), never argv;
 - the signing identity is isolated in an ephemeral keychain deleted on exit;
+- while a session is open, SIGTERM and SIGHUP raise ``SystemExit(128 + signum)``
+  so the same cleanup runs when CI cancels the job;
 - every command output and failure message is redacted, and failures never
   include argv.
 """
@@ -22,8 +24,11 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import signal
 import subprocess
 import tempfile
+import threading
+import time
 
 MODES = ('adhoc', 'developer-id')
 MODE_ENV = 'APPLE_SIGNING_MODE'
@@ -41,6 +46,11 @@ PARTITION_LIST = 'apple-tool:,apple:,codesign:'
 REDACTED = '<redacted>'
 NOTARY_TIMEOUT = 3 * 60 * 60
 MAX_ISSUES = 20
+# ``security -i`` reads commands in 4096-byte chunks and would split a longer line.
+SECURITY_LINE_LIMIT = 4000
+STAPLE_ATTEMPTS = 3
+STAPLE_RETRY_DELAY = 10
+CLEANUP_SIGNALS = ('SIGTERM', 'SIGHUP')
 # PKCS#8 PEM header, assembled so secret scanners do not flag this source file.
 P8_MARKER = b'-----BEGIN ' + b'PRIVATE KEY-----'
 _TEAM = re.compile(r'[A-Z0-9]{10}')
@@ -147,6 +157,9 @@ class DeveloperIdSigner:
         self._keychain_created = False
         self._search_list = None
         self._password = None
+        self._previous_handlers = {}
+        self._closing = False
+        self._pending_signal = None
         self.root = self.keychain = self.api_key = None
 
     # -- process helpers -------------------------------------------------
@@ -178,13 +191,46 @@ class DeveloperIdSigner:
 
     def security(self, label, *words):
         """Run one ``security`` subcommand with its arguments on stdin only."""
-        line = ' '.join(word if isinstance(word, _Bare) else _quote(word) for word in words)
-        return self.run(['security', '-i'], label, stdin=line + '\n', quiet=True)
+        line = ' '.join(word if isinstance(word, _Bare) else _quote(word) for word in words) + '\n'
+        if len(line.encode('utf-8')) >= SECURITY_LINE_LIMIT:
+            raise SigningError(f'{label} failed: the security command line exceeds '
+                               f'{SECURITY_LINE_LIMIT} bytes (credential value too long)')
+        return self.run(['security', '-i'], label, stdin=line, quiet=True)
+
+    # -- signal handling -------------------------------------------------
+
+    def _on_signal(self, signum, frame):
+        if self._closing:
+            # Cleanup is already running; let it finish, then exit with this signal.
+            self._pending_signal = self._pending_signal or signum
+            return
+        raise SystemExit(128 + signum)
+
+    def _install_signal_handlers(self):
+        if threading.current_thread() is not threading.main_thread():
+            return
+        for name in CLEANUP_SIGNALS:
+            signum = getattr(signal, name, None)
+            if signum is None:
+                continue
+            try:
+                self._previous_handlers[signum] = signal.signal(signum, self._on_signal)
+            except (OSError, ValueError):
+                pass
+
+    def _restore_signal_handlers(self):
+        previous, self._previous_handlers = self._previous_handlers, {}
+        for signum, handler in previous.items():
+            try:
+                signal.signal(signum, handler if handler is not None else signal.SIG_DFL)
+            except (OSError, ValueError, TypeError):
+                pass
 
     # -- keychain lifecycle ----------------------------------------------
 
     def __enter__(self):
         try:
+            self._install_signal_handlers()
             self._open()
         except BaseException:
             self.close(failing=True)
@@ -229,6 +275,17 @@ class DeveloperIdSigner:
         self._log('Developer ID signing keychain ready.', flush=True)
 
     def close(self, failing=False):
+        self._closing = True
+        try:
+            self._cleanup(failing)
+        finally:
+            self._restore_signal_handlers()
+            self._closing = False
+            pending, self._pending_signal = self._pending_signal, None
+        if pending is not None:
+            raise SystemExit(128 + pending)
+
+    def _cleanup(self, failing):
         errors = []
         if self._search_list is not None:
             try:
@@ -322,7 +379,17 @@ class DeveloperIdSigner:
 
     def staple(self, artifact):
         name = Path(artifact).name
-        self.run(['xcrun', 'stapler', 'staple', artifact], f'Stapling {name}')
+        for attempt in range(1, STAPLE_ATTEMPTS + 1):
+            # A freshly accepted ticket can take a moment to propagate to Apple's CDN.
+            result = self.run(['xcrun', 'stapler', 'staple', artifact], f'Stapling {name}', check=False)
+            if not result.returncode:
+                break
+            if attempt == STAPLE_ATTEMPTS:
+                raise SigningError(f'Stapling {name} failed with exit status {result.returncode}')
+            delay = STAPLE_RETRY_DELAY * attempt
+            self._log(f'Stapling {name} failed (exit status {result.returncode}); retrying in {delay} s.',
+                      flush=True)
+            time.sleep(delay)
         self.run(['xcrun', 'stapler', 'validate', artifact], f'Staple validation of {name}')
 
     def notarize_app(self, app):
