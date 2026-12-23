@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Hardened Runtime entitlements for Developer ID builds (scripts/apple_signing.py).
+  Applied to vectorAIz.app and its executables: vectoraiz, vz-parser-worker,
+  vectoraiz-mcp, vectoraiz-cli and vz-vision-ocr.
+
+  Intentionally empty. Add an exception only with a measured need and a comment.
+  - disable-library-validation: not needed. libpdfium.dylib (and the debug-only
+    estate Python runtime) are re-signed with the same Team ID before the app,
+    and the runtime copy in ~/vectorAIz/models is byte-identical, so it keeps
+    that signature.
+  - allow-jit / allow-unsigned-executable-memory: not needed. llama.cpp is
+    linked statically and its Metal kernels compile in the GPU driver. WebKit
+    runs JavaScript JIT in its own system WebContent process.
+  - get-task-allow: never set. Notarization rejects it.
+-->
+<plist version="1.0">
+<dict/>
+</plist>

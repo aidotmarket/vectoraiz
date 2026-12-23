@@ -1029,6 +1029,8 @@ class PackageGate(unittest.TestCase):
 def load_tests(loader, tests, pattern):
     # Keep the bake-off's offline scoring/download tests in the existing Python gate.
     tests.addTests(loader.discover(str(Path(__file__).resolve().parents[1] / 'spike/bakeoff'), pattern='test_*.py'))
+    # Offline Developer ID signing/notarization tests (no Apple tools run).
+    tests.addTests(loader.discover(str(Path(__file__).resolve().parent), pattern='test_apple_signing.py'))
     return tests
 
 

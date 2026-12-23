@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
-"""Prepare unsigned updater artifacts. No updater key is used on hosted CI."""
+"""Prepare unsigned updater artifacts. No updater key is used on hosted CI.
+
+macOS code signing is ad-hoc by default. `collect --sign developer-id` (or
+APPLE_SIGNING_MODE=developer-id) signs with Developer ID and the Hardened
+Runtime, notarizes and staples; see scripts/apple_signing.py.
+"""
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -14,9 +20,11 @@ import tomllib
 import time
 from urllib.request import urlopen
 
+import apple_signing
 from native_release_bundle import desktop_build_info, verify_installed_resources, verify_self_test
 
 ROOT = Path(__file__).resolve().parents[1]
+ENTITLEMENTS = 'app/src-tauri/entitlements.plist'
 
 
 def run(*argv, **kwargs):
@@ -203,7 +211,11 @@ def main():
     parser.add_argument('--estate-models', type=model_profile)
     parser.add_argument('--target-dir', type=Path, default=ROOT / 'target')
     parser.add_argument('--profile', choices=['debug', 'release'], default='debug')
+    parser.add_argument('--sign', choices=apple_signing.MODES,
+                        help=f'macOS signing for collect (default: ${apple_signing.MODE_ENV} or adhoc)')
     args = parser.parse_args()
+    if args.sign and args.phase != 'collect':
+        parser.error('--sign applies only to the collect phase')
     if args.phase == 'estate-runtime':
         if args.estate_runtime is None or args.estate_models is None:
             parser.error('estate-runtime requires --estate-runtime and --estate-models')
@@ -255,6 +267,15 @@ def main():
         config['bundle']['externalBin'].append('gen/bin/vz-vision-ocr')
         (generated / 'stage1.conf.json').write_text(json.dumps(config, indent=2) + '\n')
         return
+    mode = apple_signing.signing_mode(args.sign, os.environ)
+    # Fail closed before touching outputs; Developer ID never falls back to ad-hoc.
+    credentials = apple_signing.load_credentials(os.environ) if mode == 'developer-id' else None
+    print(f'macOS signing mode: {mode}', flush=True)
+    with (apple_signing.DeveloperIdSigner(credentials) if credentials else contextlib.nullcontext()) as signer:
+        collect(args, version, triple, signer)
+
+
+def collect(args, version, triple, signer):
     output = args.target_dir / ('stage1-release' if args.profile == 'release' else 'stage1')
     # target/ is restored by rust-cache, including prior packaging outputs.
     # Never reuse stale installers/manifests or DMG symlinks.
@@ -262,9 +283,12 @@ def main():
     output.mkdir(parents=True)
     app = args.target_dir / args.profile / 'bundle/macos/vectorAIz.app'
     # Sign every Mach-O leaf, including resource libraries, then the container.
-    for file in macho_files(app):
-        run('codesign', '--force', '--sign', '-', file)
-    run('codesign', '--force', '--sign', '-', app)
+    if signer is None:
+        for file in macho_files(app):
+            run('codesign', '--force', '--sign', '-', file)
+        run('codesign', '--force', '--sign', '-', app)
+    else:
+        signer.sign_app(app, list(macho_files(app)), ROOT / ENTITLEMENTS)
     run('codesign', '--verify', '--deep', '--strict', '--verbose=2', app)
     estate = app / 'Contents/Resources/assets/estate-presidio'
     if estate.is_dir():
@@ -278,17 +302,24 @@ def main():
         release_metadata = {'desktop_build': desktop_build_info(app.resolve(), version),
                             'run_id': int(os.environ['GITHUB_RUN_ID']) if 'GITHUB_RUN_ID' in os.environ else None,
                             'run_attempt': int(os.environ['GITHUB_RUN_ATTEMPT']) if 'GITHUB_RUN_ATTEMPT' in os.environ else None}
-    # Archive the final ad-hoc-signed app here to keep Tauri updater signing out of CI.
+    if signer is not None:
+        # Staple before archiving so updater downloads carry the ticket too.
+        signer.notarize_app(app)
+    # Archive the final signed app here to keep Tauri updater signing out of CI.
     run('tar', '-czf', output / f'vectorAIz_{version}_aarch64.app.tar.gz', '-C', app.parent, app.name)
     staging = args.target_dir / 'dmg-stage'
     shutil.rmtree(staging, ignore_errors=True)
     staging.mkdir()
     shutil.copytree(app, staging / app.name, symlinks=True, dirs_exist_ok=True)
     (staging / 'Applications').symlink_to('/Applications', target_is_directory=True)
-    create_dmg(staging, output / f'vectorAIz_{version}_aarch64.dmg')
+    dmg = output / f'vectorAIz_{version}_aarch64.dmg'
+    create_dmg(staging, dmg)
+    if signer is not None:
+        signer.notarize_dmg(dmg)
     shutil.copy2(ROOT / 'THIRD_PARTY_NOTICES', output / f'THIRD_PARTY_NOTICES-{triple}.txt')
     manifest = {'source_sha': os.environ['SOURCE_SHA'], 'version': version, **release_metadata,
                 'target': triple, 'profile': args.profile, 'updater_signed': False,
+                'macos_signing': 'adhoc' if signer is None else 'developer-id',
                 'updater_public_key': json.loads((ROOT / 'app/src-tauri/tauri.conf.json').read_text())['plugins']['updater']['pubkey'],
                 'sizes_bytes': {p.name: p.stat().st_size for p in sorted(output.iterdir()) if p.is_file()},
                 'files': {p.name: sha256(p)
