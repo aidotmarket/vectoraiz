@@ -5,15 +5,25 @@ Ad-hoc signing stays the default. Developer ID mode is opt-in
 closed: it never falls back to ad-hoc signing.
 
 Secret handling:
-- credentials are read only from the environment and validated before use;
+- credentials are read only from the environment and validated once; the
+  caller then removes all seven variables from ``os.environ``
+  (``scrub_environment``) and every child process gets ``child_environment()``,
+  so neither packaging tools nor the packaged app ever see them;
 - the .p12 and App Store Connect .p8 are decoded into 0600 files inside a
   0700 temporary directory and removed in ``close()`` (also on failure);
-- passwords reach ``security`` only through stdin (``security -i``), never argv;
+- passwords reach ``security`` only through stdin (``security -i``), never argv,
+  and the output of those password-bearing commands is never shown;
 - the signing identity is isolated in an ephemeral keychain deleted on exit;
 - while a session is open, SIGTERM and SIGHUP raise ``SystemExit(128 + signum)``
   so the same cleanup runs when CI cancels the job;
-- every command output and failure message is redacted, and failures never
-  include argv.
+- every command output and failure message is redacted in full (including
+  quoted and escaped forms) before it is truncated, and failures never include
+  argv.
+
+The ephemeral keychain is added to the user keychain search list for the
+session. Cleanup removes only that entry from the current list, so unrelated
+changes made meanwhile survive. Run one signing session at a time per macOS
+user account; CI runners already serialize jobs on a signing host.
 """
 import base64
 import binascii
@@ -44,6 +54,8 @@ REQUIRED_ENV = (
 CODESIGN_TOOLS = ('/usr/bin/codesign', '/usr/bin/security')
 PARTITION_LIST = 'apple-tool:,apple:,codesign:'
 REDACTED = '<redacted>'
+# Diagnostics are redacted in full first, then cut to this many trailing characters.
+OUTPUT_LIMIT = 2000
 NOTARY_TIMEOUT = 3 * 60 * 60
 MAX_ISSUES = 20
 # ``security -i`` reads commands in 4096-byte chunks and would split a longer line.
@@ -59,6 +71,40 @@ _ISSUER = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 
 class SigningError(SystemExit):
     """A Developer ID step failed. Messages never contain credential values."""
+
+
+def child_environment(environ=None):
+    """A copy of the environment without the seven Developer ID variables."""
+    source = os.environ if environ is None else environ
+    return {name: value for name, value in source.items() if name not in REQUIRED_ENV}
+
+
+def scrub_environment(environ=None):
+    """Remove the Developer ID variables after ``load_credentials`` has consumed them."""
+    environ = os.environ if environ is None else environ
+    for name in REQUIRED_ENV:
+        environ.pop(name, None)
+
+
+def secret_forms(values):
+    """Each secret plus the quoted and escaped forms a tool might print, longest first."""
+    forms = set()
+    for value in values:
+        if not value:
+            continue
+        quoted = _quote(value)
+        for form in (value, repr(value), repr(value)[1:-1], json.dumps(value), json.dumps(value)[1:-1],
+                     quoted, quoted[1:-1], shlex.quote(value), re.sub(r'(\W)', r'\\\1', value)):
+            forms.add(form)
+    return tuple(sorted(forms, key=len, reverse=True))
+
+
+def redact(text, values, limit=None):
+    """Redact every form of every secret in the complete text, and only then truncate."""
+    text = str(text or '')
+    for form in secret_forms(values):
+        text = text.replace(form, REDACTED)
+    return text[-limit:] if limit is not None else text
 
 
 def signing_mode(requested, environ):
@@ -154,8 +200,9 @@ class DeveloperIdSigner:
         self._temp_parent = temp_parent
         self._log = log
         self._temp = None
-        self._keychain_created = False
-        self._search_list = None
+        # Set before ``security create-keychain`` runs, so an interruption at any
+        # point after creation starts still deletes the keychain.
+        self._keychain_started = False
         self._password = None
         self._previous_handlers = {}
         self._closing = False
@@ -164,38 +211,45 @@ class DeveloperIdSigner:
 
     # -- process helpers -------------------------------------------------
 
-    def redact(self, text):
-        for value in (*self.credentials.secret_values, *([self._password] if self._password else [])):
-            text = text.replace(value, REDACTED)
-        return text
+    def redact(self, text, limit=None):
+        """Redact the complete text (all secret forms), then keep at most ``limit`` trailing characters."""
+        return redact(text, (*self.credentials.secret_values, self._password), limit)
 
-    def _emit(self, text):
-        text = self.redact(text or '').rstrip()
+    def _emit(self, text, limit=None):
+        text = self.redact(text, limit).rstrip()
         if text:
             self._log(text, flush=True)
 
-    def run(self, argv, label, *, stdin=None, quiet=False, check=True, timeout=600):
+    def _error(self, message):
+        return SigningError(self.redact(message, OUTPUT_LIMIT))
+
+    def run(self, argv, label, *, stdin=None, quiet=False, check=True, timeout=600, sensitive=False):
+        """Run a tool with the credential-free environment.
+
+        ``sensitive`` commands carry a password on stdin; their output is never shown,
+        only the step label and exit status.
+        """
         try:
             result = subprocess.run([str(arg) for arg in argv], input=stdin, capture_output=True,
-                                    text=True, timeout=timeout)
+                                    text=True, timeout=timeout, env=child_environment())
         except (OSError, subprocess.TimeoutExpired) as error:
-            raise SigningError(f'{label} failed: {type(error).__name__}') from None
-        if not quiet:
+            raise self._error(f'{label} failed: {type(error).__name__}') from None
+        if not quiet and not sensitive:
             self._emit(result.stdout)
             self._emit(result.stderr)
         if check and result.returncode:
-            if quiet:
-                self._emit(result.stderr[-2000:])
-            raise SigningError(f'{label} failed with exit status {result.returncode}')
+            if quiet and not sensitive:
+                self._emit(result.stderr, OUTPUT_LIMIT)
+            raise self._error(f'{label} failed with exit status {result.returncode}')
         return result
 
     def security(self, label, *words):
-        """Run one ``security`` subcommand with its arguments on stdin only."""
+        """Run one password-bearing ``security`` subcommand with its arguments on stdin only."""
         line = ' '.join(word if isinstance(word, _Bare) else _quote(word) for word in words) + '\n'
         if len(line.encode('utf-8')) >= SECURITY_LINE_LIMIT:
-            raise SigningError(f'{label} failed: the security command line exceeds '
-                               f'{SECURITY_LINE_LIMIT} bytes (credential value too long)')
-        return self.run(['security', '-i'], label, stdin=line, quiet=True)
+            raise self._error(f'{label} failed: the security command line exceeds '
+                              f'{SECURITY_LINE_LIMIT} bytes (credential value too long)')
+        return self.run(['security', '-i'], label, stdin=line, quiet=True, sensitive=True)
 
     # -- signal handling -------------------------------------------------
 
@@ -250,9 +304,11 @@ class DeveloperIdSigner:
         self.api_key = _write_private(self.root / f'AuthKey_{credentials.key_id}.p8', credentials.api_key)
         self.keychain = self.root / 'vz-signing.keychain-db'
         self._password = secrets.token_hex(32)
+        # Mark creation as started first: cleanup then always attempts deletion and
+        # tolerates a keychain that was never written.
+        self._keychain_started = True
         self.security('Temporary keychain creation', _Bare('create-keychain'), _Bare('-p'),
                       self._password, self.keychain)
-        self._keychain_created = True
         os.chmod(self.keychain, 0o600)
         self.security('Temporary keychain unlock', _Bare('unlock-keychain'), _Bare('-p'),
                       self._password, self.keychain)
@@ -264,9 +320,8 @@ class DeveloperIdSigner:
         p12.unlink()
         self.security('Temporary keychain partition list', _Bare('set-key-partition-list'),
                       _Bare('-S'), PARTITION_LIST, _Bare('-s'), _Bare('-k'), self._password, self.keychain)
-        listed = self.run(['security', 'list-keychains', '-d', 'user'], 'Keychain search list', quiet=True)
-        self._search_list = shlex.split(listed.stdout)
-        self.run(['security', 'list-keychains', '-d', 'user', '-s', self.keychain, *self._search_list],
+        others = [entry for entry in self._search_list() if not self._is_ephemeral(entry)]
+        self.run(['security', 'list-keychains', '-d', 'user', '-s', self.keychain, *others],
                  'Keychain search list update', quiet=True)
         identities = self.run(['security', 'find-identity', '-v', '-p', 'codesigning', self.keychain],
                               'Developer ID identity lookup', quiet=True)
@@ -285,21 +340,36 @@ class DeveloperIdSigner:
         if pending is not None:
             raise SystemExit(128 + pending)
 
+    def _search_list(self):
+        listed = self.run(['security', 'list-keychains', '-d', 'user'], 'Keychain search list', quiet=True)
+        return shlex.split(listed.stdout)
+
+    def _is_ephemeral(self, entry):
+        return os.path.realpath(entry) == os.path.realpath(self.keychain)
+
     def _cleanup(self, failing):
         errors = []
-        if self._search_list is not None:
+        if self._keychain_started:
+            # Remove only this session's keychain from the *current* search list, so
+            # entries another process added or removed meanwhile are preserved.
             try:
-                self.run(['security', 'list-keychains', '-d', 'user', '-s', *self._search_list],
-                         'Keychain search list restore', quiet=True)
+                current = self._search_list()
+                remaining = [entry for entry in current if not self._is_ephemeral(entry)]
+                if remaining != current:
+                    self.run(['security', 'list-keychains', '-d', 'user', '-s', *remaining],
+                             'Keychain search list restore', quiet=True)
             except SigningError as error:
                 errors.append(str(error))
-            self._search_list = None
-        if self._keychain_created:
             try:
-                self.run(['security', 'delete-keychain', self.keychain], 'Temporary keychain deletion', quiet=True)
+                result = self.run(['security', 'delete-keychain', self.keychain], 'Temporary keychain deletion',
+                                  quiet=True, check=False)
+                # Interrupted before the keychain existed: nothing to delete.
+                if result.returncode and self.keychain.exists():
+                    self._emit(result.stderr, OUTPUT_LIMIT)
+                    errors.append(f'Temporary keychain deletion failed with exit status {result.returncode}')
             except SigningError as error:
                 errors.append(str(error))
-            self._keychain_created = False
+            self._keychain_started = False
         if self._temp is not None:
             try:
                 self._temp.cleanup()
@@ -352,14 +422,18 @@ class DeveloperIdSigner:
         except ValueError:
             response = None
         if not isinstance(response, dict):
-            self._emit(result.stderr[-2000:])
-            raise SigningError(f'Notarization of {name} returned no status (exit status {result.returncode})')
+            self._emit(result.stderr, OUTPUT_LIMIT)
+            raise self._error(f'Notarization of {name} returned no status (exit status {result.returncode})')
         submission = str(response.get('id', 'unknown'))
         status = response.get('status')
-        self._emit(f'Notarization of {name}: submission {submission}, status {status}')
-        if status != 'Accepted':
+        self._emit(f'Notarization of {name}: submission {submission}, status {status}, '
+                   f'exit status {result.returncode}', OUTPUT_LIMIT)
+        # Both are required: an "Accepted" body from a failing notarytool is not trusted.
+        if result.returncode or status != 'Accepted':
+            self._emit(result.stderr, OUTPUT_LIMIT)
             self._issues(submission)
-            raise SigningError(f'Notarization of {name} was not accepted (status {status})')
+            raise self._error(f'Notarization of {name} was not accepted '
+                              f'(status {status}, exit status {result.returncode})')
         return submission
 
     def _issues(self, submission):

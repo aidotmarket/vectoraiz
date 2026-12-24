@@ -25,6 +25,7 @@ import apple_signing  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 MACHO = bytes.fromhex('cffaedfe')
+LOGIN_KEYCHAIN = '/Users/fixture/Library/Keychains/login.keychain-db'
 STAGES = ('submit', 'staple', 'validate', 'spctl')
 # Runs one signing session in a child process and blocks mid-session until signalled.
 SIGNAL_CHILD = r"""
@@ -72,27 +73,45 @@ def synthetic_environment():
 class FakeApple:
     """Stands in for subprocess.run inside apple_signing and records every call."""
 
-    def __init__(self, environment, events, statuses=('Accepted', 'Accepted'), fail=None):
+    def __init__(self, environment, events, statuses=('Accepted', 'Accepted'), fail=None,
+                 submit_codes=(), before_create=None, after_create=None, search_list=(LOGIN_KEYCHAIN,)):
         self.environment = environment
         self.events = events
         self.statuses = list(statuses)
+        self.submit_codes = list(submit_codes)
         self.fail = fail
+        self.before_create = before_create
+        self.after_create = after_create
+        self.search_list = list(search_list)
         self.calls = []
+        # (argv, environment the child would see) for every process started.
+        self.environments = []
         self.keychain_password = None
         self.permissions = {}
 
     def __call__(self, argv, input=None, **kwargs):
+        argv = [str(arg) for arg in argv]
         self.calls.append((list(argv), input))
+        self.environments.append((argv, dict(kwargs['env'] if kwargs.get('env') is not None else os.environ)))
         words = shlex.split(input) if input else []
         key = ' '.join(argv[:3]) if argv[0] == 'xcrun' else argv[0]
         target = argv[3] if argv[0] == 'xcrun' else argv[-1]
         self.events.append((key, words[0] if words else (argv[1] if len(argv) > 1 else ''), target))
         stdout = stderr = ''
+        returncode = 0
         if self.fail and self.fail(argv, words):
             return subprocess.CompletedProcess(argv, 1, '', 'failed for ' + self.environment['APPLE_ASC_KEY_ID'])
-        if words[:1] == ['create-keychain']:
+        if argv[-1] == '--build-info':
+            stdout = json.dumps({'version': '0.0.1', 'debug_assertions': False, 'features': ['custom-protocol']})
+        elif words[:1] == ['create-keychain']:
             self.keychain_password = words[2]
+            if self.before_create:
+                self.before_create()
             Path(words[-1]).write_bytes(b'keychain')
+            # Like security(1), creating a keychain also adds it to the search list.
+            self.search_list.append(words[-1])
+            if self.after_create:
+                self.after_create()
         elif words[:1] == ['import']:
             p12 = Path(words[1])
             self.permissions = {'root': stat.S_IMODE(p12.parent.stat().st_mode),
@@ -100,11 +119,17 @@ class FakeApple:
                                 'p8': stat.S_IMODE(next(p12.parent.glob('*.p8')).stat().st_mode),
                                 'keychain': stat.S_IMODE(Path(words[3]).stat().st_mode)}
         elif argv[:2] == ['security', 'list-keychains'] and '-s' not in argv:
-            stdout = '    "/Users/fixture/Library/Keychains/login.keychain-db"\n'
+            stdout = ''.join(f'    "{entry}"\n' for entry in self.search_list)
+        elif argv[:2] == ['security', 'list-keychains']:
+            self.search_list = argv[argv.index('-s') + 1:]
         elif argv[:2] == ['security', 'find-identity']:
             stdout = f'  1) {secrets.token_hex(20).upper()} "{self.environment["APPLE_DEVELOPER_ID_IDENTITY"]}"\n'
         elif argv[:2] == ['security', 'delete-keychain']:
-            Path(argv[-1]).unlink()
+            self.search_list = [entry for entry in self.search_list if entry != argv[-1]]
+            if Path(argv[-1]).exists():
+                Path(argv[-1]).unlink()
+            else:
+                returncode, stderr = 50, 'security: SecKeychainDelete: The specified keychain could not be found.'
         elif argv[:2] == ['codesign', '--display']:
             stderr = f'Authority={self.environment["APPLE_DEVELOPER_ID_IDENTITY"]}\n' \
                      f'TeamIdentifier={self.environment["APPLE_TEAM_ID"]}\nflags=0x10000(runtime)\n'
@@ -114,12 +139,13 @@ class FakeApple:
             Path(argv[-1]).write_bytes(b'zip')
         elif argv[:3] == ['xcrun', 'notarytool', 'submit']:
             status = self.statuses.pop(0)
+            returncode = self.submit_codes.pop(0) if self.submit_codes else 0
             stdout = status if status.startswith('<') else json.dumps(
                 {'id': str(uuid.uuid4()), 'status': status, 'message': 'fixture'})
         elif argv[:3] == ['xcrun', 'notarytool', 'log']:
             stdout = json.dumps({'issues': [{'severity': 'error', 'path': 'vectorAIz.app/Contents/MacOS/x',
                                              'message': 'unsigned ' + self.environment['APPLE_ASC_KEY_ID']}]})
-        return subprocess.CompletedProcess(argv, 0, stdout, stderr)
+        return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
 
     def argv_text(self):
         return '\n'.join(' '.join(map(str, argv)) for argv, _ in self.calls)
@@ -174,27 +200,34 @@ def apple_free_environment(extra=None):
 
 
 class Harness(unittest.TestCase):
-    def collect(self, root, flags=(), environment=None, fake=None, events=None):
+    def collect(self, root, flags=(), environment=None, fake=None, events=None, real_build_info=False,
+                package_environments=None):
         package = package_module()
         events = [] if events is None else events
+        package_environments = [] if package_environments is None else package_environments
 
         def run_package(*args, **kwargs):
             events.append(('package', *map(str, args[:2])))
+            # Record the inherited environment: it must already be scrubbed, even
+            # before ``run`` filters it again.
+            package_environments.append((list(map(str, args)), dict(kwargs.get('env', os.environ))))
             if args[0] == 'tar':
                 Path(args[2]).write_bytes(b'update archive')
             return subprocess.CompletedProcess(args, 0, '', '')
 
         def dmg(staging, output):
             events.append(('package', 'hdiutil', 'create'))
+            package_environments.append((['hdiutil', 'create'], dict(os.environ)))
             output.write_bytes(b'dmg')
 
+        build_info = contextlib.nullcontext() if real_build_info else \
+            patch.object(package, 'desktop_build_info', return_value={'version': '0.0.1'})
         with patch.object(package, 'ROOT', root), \
                 patch.object(package.platform, 'system', return_value='Darwin'), \
                 patch.object(package.platform, 'machine', return_value='arm64'), \
                 patch.dict(os.environ, environment or apple_free_environment(), clear=True), \
                 patch.object(package, 'run', side_effect=run_package) as run, \
-                patch.object(package, 'create_dmg', side_effect=dmg), \
-                patch.object(package, 'desktop_build_info', return_value={'version': '0.0.1'}), \
+                patch.object(package, 'create_dmg', side_effect=dmg), build_info, \
                 patch.object(apple_signing.subprocess, 'run', side_effect=fake) as apple_run, \
                 patch.object(sys, 'argv', ['native-package.py', 'collect', *flags]):
             package.main()
@@ -485,10 +518,10 @@ class KeychainLifecycleTests(unittest.TestCase):
 
 
 class DeveloperIdCollectTests(Harness):
-    def run_collect(self, statuses=('Accepted', 'Accepted'), profile='debug'):
+    def run_collect(self, statuses=('Accepted', 'Accepted'), profile='debug', submit_codes=()):
         environment = synthetic_environment()
         events = []
-        fake = FakeApple(environment, events, statuses)
+        fake = FakeApple(environment, events, statuses, submit_codes=submit_codes)
         output = io.StringIO()
         flags = ['--sign', 'developer-id', *(['--profile', profile] if profile == 'release' else [])]
         temporary = tempfile.TemporaryDirectory()
@@ -593,11 +626,233 @@ class DeveloperIdCollectTests(Harness):
                 if not status.startswith('<'):
                     self.assertIn('Notary issue: error', text)
 
+    def test_nonzero_notarytool_exit_fails_closed_even_when_accepted(self):
+        root, _, fake, events, error, text = self.run_collect(statuses=('Accepted',), submit_codes=(1,))
+        self.assertIsInstance(error, SystemExit)
+        self.assertEqual(str(error), 'Notarization of vectorAIz-notarize.zip was not accepted '
+                                     '(status Accepted, exit status 1)')
+        kinds = [event[0] for event in events]
+        self.assertNotIn('xcrun stapler staple', kinds)
+        self.assertIn('xcrun notarytool log', kinds, 'issues are still collected on failure')
+        self.assertIn('Notary issue: error', text)
+        self.assertFalse((root / 'target/stage1/build-aarch64-apple-darwin.json').exists())
+
     def test_dmg_notarization_failure_still_cleans_up(self):
         _, _, fake, events, error, _ = self.run_collect(statuses=('Accepted', 'Invalid'))
         self.assertRegex(str(error), 'vectorAIz_0.0.1_aarch64.dmg was not accepted')
         self.assertEqual([event[2].rsplit('/', 1)[-1] for event in events if event[0] == 'xcrun stapler staple'],
                          ['vectorAIz.app'])
+
+
+def assert_no_signing_variables(test, environments):
+    test.assertTrue(environments)
+    for argv, environment in environments:
+        leaked = sorted(set(environment) & set(apple_signing.REQUIRED_ENV))
+        test.assertEqual(leaked, [], f'{argv[:3]} inherits {leaked}')
+
+
+class EnvironmentIsolationTests(Harness):
+    def test_every_child_process_including_build_info_gets_no_signing_variables(self):
+        for flags in (['--sign', 'developer-id'], []):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as temporary, \
+                    contextlib.redirect_stdout(io.StringIO()), patch.object(tempfile, 'tempdir', temporary):
+                root = Path(temporary)
+                app = make_app(root, 'release')
+                environment = synthetic_environment()
+                fake = FakeApple(environment, [])
+                package_environments = []
+                self.collect(root, [*flags, '--profile', 'release'],
+                             apple_free_environment({**environment, 'VZ_ORDINARY_BUILD_VARIABLE': 'kept'}),
+                             fake, real_build_info=True, package_environments=package_environments)
+                # The real desktop_build_info ran the packaged app through the mocked subprocess.
+                build_info = [(argv, env) for argv, env in fake.environments if argv[-1] == '--build-info']
+                self.assertEqual([argv for argv, _ in build_info],
+                                 [[str(app.resolve() / 'Contents/MacOS/vectoraiz'), '--build-info']])
+                manifest = json.loads((root / 'target/stage1-release/build-aarch64-apple-darwin.json').read_text())
+                self.assertEqual(manifest['desktop_build']['version'], '0.0.1')
+                everything = fake.environments + package_environments
+                assert_no_signing_variables(self, everything)
+                for _, child in everything:
+                    self.assertEqual(child.get('VZ_ORDINARY_BUILD_VARIABLE'), 'kept')
+                    self.assertEqual(child.get('SOURCE_SHA'), 'a' * 40)
+                tools = {argv[0] if argv[0] != 'xcrun' else ' '.join(argv[:2]) for argv, _ in everything}
+                tools.discard(str(app.resolve() / 'Contents/MacOS/vectoraiz'))
+                expected = {'tar', 'hdiutil'} | ({'security', 'codesign', 'ditto', 'xcrun notarytool',
+                                                  'xcrun stapler', 'spctl'} if flags else {'codesign'})
+                self.assertEqual(tools, expected)
+                if flags:
+                    # Signing tools receive only their specific non-secret arguments or temp-file paths.
+                    submit = next(argv for argv, _ in fake.calls if argv[:3] == ['xcrun', 'notarytool', 'submit'])
+                    self.assertTrue(submit[submit.index('--key') + 1].endswith('.p8'))
+                for name in ('APPLE_DEVELOPER_ID_P12_PASSWORD', 'APPLE_DEVELOPER_ID_P12_BASE64',
+                             'APPLE_ASC_API_KEY_P8_BASE64'):
+                    self.assertNotIn(environment[name], fake.argv_text())
+                if fake.keychain_password:
+                    self.assertNotIn(fake.keychain_password, fake.argv_text())
+
+    def test_package_run_and_signer_pass_a_sanitized_environment(self):
+        package = package_module()
+        environment = synthetic_environment()
+        with patch.dict(os.environ, {**environment, 'VZ_ORDINARY_BUILD_VARIABLE': 'kept'}), \
+                patch.object(package.subprocess, 'run') as run:
+            package.run('tar', '-czf', 'out.tar.gz', 'in')
+            child = run.call_args.kwargs['env']
+            self.assertEqual(child['VZ_ORDINARY_BUILD_VARIABLE'], 'kept')
+            self.assertFalse(set(child) & set(apple_signing.REQUIRED_ENV))
+            signer = apple_signing.DeveloperIdSigner(apple_signing.load_credentials(environment), log=lambda *a, **k: None)
+            run.return_value = subprocess.CompletedProcess([], 0, '', '')
+            signer.run(['spctl', '--assess', 'x'], 'probe')
+            self.assertFalse(set(run.call_args.kwargs['env']) & set(apple_signing.REQUIRED_ENV))
+            scrubbed = dict(os.environ)
+            apple_signing.scrub_environment(scrubbed)
+            self.assertEqual(scrubbed, apple_signing.child_environment())
+            self.assertEqual(scrubbed['VZ_ORDINARY_BUILD_VARIABLE'], 'kept')
+
+
+def boundary_password():
+    """A synthetic 64-character password with a space, quotes and a backslash."""
+    base = secrets.token_hex(30)
+    password = base[:20] + ' "' + base[20:40] + "\\'" + base[40:]
+    assert len(password) == 64
+    return password
+
+
+def password_forms(password):
+    quoted = apple_signing._quote(password)
+    return {'plain': password, 'quoted': quoted, 'quoted-inner': quoted[1:-1], 'repr': repr(password),
+            'json': json.dumps(password), 'shell': shlex.quote(password),
+            'escaped': ''.join('\\' + char if not (char.isalnum() or char == '_') else char for char in password)}
+
+
+class RedactionTests(unittest.TestCase):
+    FRAGMENT = 8
+
+    def assert_no_fragments(self, password, text):
+        for name, form in password_forms(password).items():
+            for start in range(len(form) - self.FRAGMENT + 1):
+                fragment = form[start:start + self.FRAGMENT]
+                self.assertNotIn(fragment, text, f'{name} fragment {start} leaked')
+
+    def signer(self, password_kind):
+        environment = synthetic_environment()
+        password = boundary_password()
+        if password_kind == 'p12':
+            environment['APPLE_DEVELOPER_ID_P12_PASSWORD'] = password
+        logs = []
+        signer = apple_signing.DeveloperIdSigner(apple_signing.load_credentials(environment),
+                                                 log=lambda text, **_: logs.append(text))
+        if password_kind == 'keychain':
+            signer._password = password
+        return signer, password, logs
+
+    def test_password_across_the_truncation_boundary_never_leaks(self):
+        limit = apple_signing.OUTPUT_LIMIT
+        for kind in ('p12', 'keychain'):
+            for name in ('plain', 'quoted', 'escaped', 'repr', 'json', 'shell'):
+                with self.subTest(password=kind, form=name):
+                    signer, password, logs = self.signer(kind)
+                    form = password_forms(password)[name]
+                    # Half of the form sits inside the trailing window, half outside it.
+                    stderr = 'x' * 500 + form + 'y' * (limit - len(form) // 2)
+                    self.assertIn(form[len(form) // 2:], stderr[-limit:])
+                    self.assertNotIn(form, stderr[-limit:], 'the old truncate-first order would leak a fragment')
+                    result = subprocess.CompletedProcess([], 1, stderr, stderr)
+                    with patch.object(apple_signing.subprocess, 'run', return_value=result):
+                        with self.assertRaises(SystemExit) as raised:
+                            signer.run(['codesign', '--display', 'fixture'], 'Signature inspection', quiet=True)
+                        signer.run(['codesign', '--display', 'fixture'], 'Signature inspection', check=False)
+                    text = '\n'.join(logs) + str(raised.exception)
+                    self.assertIn(apple_signing.REDACTED, '\n'.join(logs))
+                    self.assertLessEqual(len(logs[0]), limit)
+                    self.assert_no_fragments(password, text)
+
+    def test_exception_messages_redact_before_truncating(self):
+        limit = apple_signing.OUTPUT_LIMIT
+        for kind in ('p12', 'keychain'):
+            for name in ('plain', 'quoted', 'escaped'):
+                with self.subTest(password=kind, form=name), tempfile.TemporaryDirectory() as temporary:
+                    signer, password, logs = self.signer(kind)
+                    signer.root = Path(temporary)
+                    signer.api_key = Path(temporary) / 'AuthKey.p8'
+                    form = password_forms(password)[name]
+                    status = 'z' * 600 + form + 'w' * (limit - len(form) // 2 - len(', exit status 0)'))
+                    result = subprocess.CompletedProcess([], 0, json.dumps({'id': 'not-a-uuid', 'status': status}), '')
+                    with patch.object(apple_signing.subprocess, 'run', return_value=result):
+                        with self.assertRaises(SystemExit) as raised:
+                            signer.notarize(Path(temporary) / 'vectorAIz.dmg')
+                    message = str(raised.exception)
+                    self.assertLessEqual(len(message), limit)
+                    self.assertIn(apple_signing.REDACTED, message, 'the secret sat inside the kept window')
+                    self.assert_no_fragments(password, message + '\n'.join(logs))
+
+    def test_password_bearing_security_commands_never_show_output(self):
+        for kind in ('p12', 'keychain'):
+            with self.subTest(password=kind):
+                signer, password, logs = self.signer(kind)
+                stderr = 'DIAGNOSTIC ' + password[:40] + ' ' + password + ' ' + password[30:]
+                result = subprocess.CompletedProcess([], 1, stderr, stderr)
+                with patch.object(apple_signing.subprocess, 'run', return_value=result) as run:
+                    with self.assertRaises(SystemExit) as raised:
+                        signer.security('Developer ID certificate import', apple_signing._Bare('import'),
+                                        '/tmp/fixture.p12', apple_signing._Bare('-P'), password)
+                self.assertEqual(run.call_args.args[0], ['security', '-i'])
+                self.assertEqual(str(raised.exception), 'Developer ID certificate import failed with exit status 1')
+                self.assertEqual(logs, [], 'no raw security -i output, not even redacted partial lines')
+
+
+class KeychainRaceTests(unittest.TestCase):
+    def run_interrupted(self, hook):
+        environment = synthetic_environment()
+        logs = []
+        holder = {}
+        fake = FakeApple(environment, [], **{hook: lambda: signal.raise_signal(signal.SIGTERM)})
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(apple_signing.subprocess, 'run', side_effect=fake):
+            signer = apple_signing.DeveloperIdSigner(apple_signing.load_credentials(environment),
+                                                     temp_parent=temporary, log=lambda text, **_: logs.append(text))
+            with self.assertRaises(SystemExit) as raised:
+                with signer:
+                    self.fail('session must not open')
+            holder['left'] = os.listdir(temporary)
+            keychain = signer.keychain
+        return fake, logs, raised.exception, keychain, holder['left']
+
+    def test_sigterm_right_after_keychain_creation_still_deletes_it(self):
+        fake, logs, error, keychain, left = self.run_interrupted('after_create')
+        self.assertEqual(error.code, 128 + signal.SIGTERM)
+        deletes = [argv for argv, _ in fake.calls if argv[:2] == ['security', 'delete-keychain']]
+        self.assertEqual(deletes, [['security', 'delete-keychain', str(keychain)]])
+        self.assertFalse(keychain.exists())
+        self.assertNotIn(str(keychain), fake.search_list)
+        self.assertEqual(fake.search_list, [LOGIN_KEYCHAIN])
+        self.assertEqual(left, [])
+        self.assertFalse([text for text in logs if 'Cleanup warning' in text])
+
+    def test_sigterm_before_the_keychain_exists_is_cleaned_up_quietly(self):
+        fake, logs, error, keychain, left = self.run_interrupted('before_create')
+        self.assertEqual(error.code, 128 + signal.SIGTERM)
+        self.assertEqual(sum(argv[:2] == ['security', 'delete-keychain'] for argv, _ in fake.calls), 1)
+        self.assertFalse(keychain.exists())
+        self.assertEqual(fake.search_list, [LOGIN_KEYCHAIN])
+        self.assertEqual(left, [])
+        self.assertFalse([text for text in logs if 'Cleanup warning' in text], 'a missing keychain is not an error')
+
+    def test_cleanup_preserves_concurrent_search_list_changes(self):
+        environment = synthetic_environment()
+        shared = '/Users/fixture/Library/Keychains/shared.keychain-db'
+        added = '/Users/fixture/Library/Keychains/added-meanwhile.keychain-db'
+        fake = FakeApple(environment, [], search_list=(LOGIN_KEYCHAIN, shared))
+        with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(apple_signing.subprocess, 'run', side_effect=fake):
+            with apple_signing.DeveloperIdSigner(apple_signing.load_credentials(environment),
+                                                 temp_parent=temporary) as signer:
+                self.assertEqual(fake.search_list, [str(signer.keychain), LOGIN_KEYCHAIN, shared])
+                # Another process changes the list during the long notarization window.
+                fake.search_list.append(added)
+                fake.search_list.remove(shared)
+        self.assertEqual(fake.search_list, [LOGIN_KEYCHAIN, added])
+        restore = [argv for argv, _ in fake.calls if argv[:2] == ['security', 'list-keychains'] and '-s' in argv]
+        self.assertEqual(restore[-1], ['security', 'list-keychains', '-d', 'user', '-s', LOGIN_KEYCHAIN, added])
 
 
 if __name__ == '__main__':

@@ -28,6 +28,8 @@ ENTITLEMENTS = 'app/src-tauri/entitlements.plist'
 
 
 def run(*argv, **kwargs):
+    # Packaging tools never receive the Developer ID signing variables.
+    kwargs.setdefault('env', apple_signing.child_environment())
     return subprocess.run(list(map(str, argv)), check=True, **kwargs)
 
 
@@ -227,6 +229,14 @@ def main():
         parser.error('the estate scanner runtime is restricted to debug packages')
     if (platform.system(), platform.machine()) != ('Darwin', 'arm64'):
         parser.error('packaging requires Apple Silicon')
+    mode = credentials = None
+    if args.phase == 'collect':
+        mode = apple_signing.signing_mode(args.sign, os.environ)
+        # Fail closed before touching outputs; Developer ID never falls back to ad-hoc.
+        credentials = apple_signing.load_credentials(os.environ) if mode == 'developer-id' else None
+    # Credentials are consumed once; no child process (packaging tools, signing
+    # tools or the packaged app's --build-info) inherits the signing variables.
+    apple_signing.scrub_environment(os.environ)
     triple = 'aarch64-apple-darwin'
     generated = ROOT / 'app/src-tauri/gen'
     bundle = generated / 'bundle'
@@ -267,9 +277,6 @@ def main():
         config['bundle']['externalBin'].append('gen/bin/vz-vision-ocr')
         (generated / 'stage1.conf.json').write_text(json.dumps(config, indent=2) + '\n')
         return
-    mode = apple_signing.signing_mode(args.sign, os.environ)
-    # Fail closed before touching outputs; Developer ID never falls back to ad-hoc.
-    credentials = apple_signing.load_credentials(os.environ) if mode == 'developer-id' else None
     print(f'macOS signing mode: {mode}', flush=True)
     with (apple_signing.DeveloperIdSigner(credentials) if credentials else contextlib.nullcontext()) as signer:
         collect(args, version, triple, signer)
