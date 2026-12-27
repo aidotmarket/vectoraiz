@@ -557,7 +557,7 @@ class PublisherGate(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary) / 'out'
 
-            with patch.object(publisher, 'api', side_effect=self.ci_responses().__getitem__), \
+            with patch.object(publisher, 'api', side_effect=self.ci_responses(event='pull_request', head_branch='pr').__getitem__), \
                     patch.object(publisher, 'docker_checks', return_value={'first_stable': 'v1.2.3'}), \
                     patch.object(publisher, 'command', side_effect=self.download_fixture) as command, \
                     patch.object(publisher, 'signing_environment', return_value=({}, 'throwaway-public')) as signing, \
@@ -1031,6 +1031,7 @@ def load_tests(loader, tests, pattern):
     tests.addTests(loader.discover(str(Path(__file__).resolve().parents[1] / 'spike/bakeoff'), pattern='test_*.py'))
     # Offline Developer ID signing/notarization tests (no Apple tools run).
     tests.addTests(loader.discover(str(Path(__file__).resolve().parent), pattern='test_apple_signing.py'))
+    tests.addTests(loader.discover(str(Path(__file__).resolve().parent), pattern='test_publish_test_build.py'))
     return tests
 
 

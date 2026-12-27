@@ -5,12 +5,15 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import apple_signing
 from test_apple_signing import FakeApple, make_app, synthetic_environment
 
@@ -25,7 +28,7 @@ class Extraction(unittest.TestCase):
         for name, link in [
             ('../outside', None), ('/absolute', None), ('vectorAIz.app/../outside', None),
             ('vectorAIz.app/link', '/Applications'), ('vectorAIz.app/link', '../outside'),
-            ('vectorAIz.app/Contents/link', '../../outside'),
+            ('vectorAIz.app/Contents/link', '../../outside'), ('vectorAIz.app/link', 'missing'),
         ]:
             with self.subTest(name=name, link=link), tempfile.TemporaryDirectory() as work:
                 root = Path(work)
@@ -42,6 +45,81 @@ class Extraction(unittest.TestCase):
                     publisher.extract_app(archive, stage)
                 self.assertFalse((root / 'outside').exists())
 
+    def test_updater_rejects_bad_members_before_apple_checks(self):
+        for name, kind, link in [
+            ('._vectorAIz.app', tarfile.REGTYPE, ''),
+            ('vectorAIz.app/Contents/._file', tarfile.REGTYPE, ''),
+            ('vectorAIz.app/copy', tarfile.LNKTYPE, 'vectorAIz.app/file'),
+            ('other/file', tarfile.REGTYPE, ''),
+            ('/vectorAIz.app/file', tarfile.REGTYPE, ''),
+            ('vectorAIz.app/../file', tarfile.REGTYPE, ''),
+            ('vectorAIz.app/link', tarfile.SYMTYPE, '/Applications'),
+            ('vectorAIz.app/link', tarfile.SYMTYPE, '../outside'),
+            ('vectorAIz.app/link', tarfile.SYMTYPE, 'missing'),
+            ('vectorAIz.app/fifo', tarfile.FIFOTYPE, ''),
+            ('vectorAIz.app', tarfile.DIRTYPE, ''),
+            ('vectorAIz.app/file', tarfile.REGTYPE, ''),
+        ]:
+            with self.subTest(name=name, kind=kind), tempfile.TemporaryDirectory() as work:
+                archive = Path(work) / 'app.tar.gz'
+                with tarfile.open(archive, 'w:gz') as bundle:
+                    root = tarfile.TarInfo('vectorAIz.app')
+                    root.type = tarfile.DIRTYPE
+                    bundle.addfile(root)
+                    bundle.addfile(tarfile.TarInfo('vectorAIz.app/file'))
+                    member = tarfile.TarInfo(name)
+                    member.type = kind
+                    member.linkname = link
+                    bundle.addfile(member)
+                signer = Mock()
+                with self.assertRaises((tarfile.FilterError, FileExistsError)):
+                    publisher.verify_updater_archive(archive, signer)
+                signer.run.assert_not_called()
+
+    def test_host_tar_sidecars_and_hard_links_are_absent_from_repack(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            app = make_app(root)
+            binary = app / 'Contents/MacOS/vectoraiz'
+            binary.chmod(0o751)
+            copy = binary.with_name('copy')
+            os.link(binary, copy)
+            (app / 'Contents/link').symlink_to('../Contents/MacOS/vectoraiz')
+            (app / 'Contents/._file').touch()
+            (app.parent / '._vectorAIz.app').touch()
+            bad = root / 'host.tar.gz'
+            rtk = ['rtk', 'proxy'] if shutil.which('rtk') else []
+            subprocess.run([*rtk, '/usr/bin/tar', '-czf', bad, '-C', app.parent,
+                            '._vectorAIz.app', app.name], check=True, env=dict(os.environ, COPYFILE_DISABLE='1'))
+            with tarfile.open(bad) as bundle:
+                self.assertIn('._vectorAIz.app', bundle.getnames())
+                self.assertIn('vectorAIz.app/Contents/._file', bundle.getnames())
+                self.assertTrue(any(member.islnk() for member in bundle))
+            with self.assertRaises(tarfile.FilterError):
+                publisher.verify_updater_archive(bad, Mock())
+            stage = root / 'stage'
+            stage.mkdir()
+            with self.assertRaisesRegex(tarfile.FilterError, 'hard links'):
+                publisher.extract_app(bad, stage)
+
+            clean = root / 'clean.tar.gz'
+            publisher.write_updater_archive(app, clean)
+            with tarfile.open(clean) as bundle:
+                self.assertEqual({Path(m.name).parts[0] for m in bundle}, {app.name})
+                self.assertFalse(any(m.islnk() or Path(m.name).name.startswith('._') for m in bundle))
+                self.assertEqual(bundle.getmember('vectorAIz.app/Contents/MacOS/vectoraiz').mode, 0o751)
+                self.assertEqual(bundle.getmember('vectorAIz.app/Contents/link').linkname, '../Contents/MacOS/vectoraiz')
+                self.assertEqual(bundle.extractfile('vectorAIz.app/Contents/MacOS/copy').read(), binary.read_bytes())
+            def check_extracted(argv, label):
+                extracted = argv[-1] / 'Contents'
+                self.assertEqual((extracted / 'link').resolve(), extracted / 'MacOS/vectoraiz')
+                self.assertEqual((extracted / 'MacOS/copy').stat().st_mode & 0o777, 0o751)
+
+            signer = Mock()
+            signer.run.side_effect = check_extracted
+            publisher.verify_updater_archive(clean, signer)
+            self.assertEqual(signer.run.call_count, 2)
+
 
 class DeveloperIdPublisher(unittest.TestCase):
     stem = 'vectorAIz_0.0.1_aarch64'
@@ -50,7 +128,7 @@ class DeveloperIdPublisher(unittest.TestCase):
         self.ci = build_tests.PublisherGate()
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
-        self.root = Path(work.name)
+        self.root = Path(work.name).resolve()
         self.output = self.root / 'out'
         self.archive = self.output / (self.stem + '.app.tar.gz')
         self.dmg = self.output / (self.stem + '.dmg')
@@ -87,6 +165,7 @@ class DeveloperIdPublisher(unittest.TestCase):
                     with tarfile.open(file, 'w:gz') as bundle:
                         bundle.add(app, arcname=app.name)
                 build['files'][name] = publisher.sha256(file)
+            self.ci_hashes = {name: build['files'][name] for name in (self.archive.name, self.dmg.name)}
             manifest.write_text(json.dumps(build))
         elif args[:2] == ('gh', 'api'):
             self.responses[f'{self.ci.source}/git/ref/tags/{self.ci.tag}'] = {
@@ -107,10 +186,6 @@ class DeveloperIdPublisher(unittest.TestCase):
             self.assertIs(kwargs['stdout'], subprocess.PIPE)
             self.events.append(('cloud', args[-3]))
             return subprocess.CompletedProcess(args, 0, self.credentials[args[-3]].encode())
-        elif args[:2] == ('tar', '-czf'):
-            self.events.append(('tar',))
-            with tarfile.open(args[2], 'w:gz') as bundle:
-                bundle.add(args[4] / args[5], arcname=args[5])
         else:
             self.fail(f'Unexpected command {args[:3]}')
 
@@ -134,6 +209,12 @@ class DeveloperIdPublisher(unittest.TestCase):
     def minisign(self, file, *args):
         self.assertEqual(file, self.archive)
         self.assertEqual(self.dmg.read_bytes(), b'rebuilt-stapled')
+        checks = [argv for argv, _ in self.apple.calls if argv[:4] == ['codesign', '--verify', '--deep', '--strict']]
+        self.assertEqual(len(checks), 2)
+        self.assertNotEqual(checks[0][-1], checks[1][-1])
+        self.assertIn(['xcrun', 'stapler', 'validate', checks[1][-1]], [argv for argv, _ in self.apple.calls])
+        self.assertIn([checks[0][-1] + '/Contents/MacOS/vectoraiz', '--build-info'],
+                      [argv for argv, _ in self.apple.calls])
         with tarfile.open(file) as bundle:
             self.assertIn('vectorAIz.app/stapled', bundle.getnames())
             self.assertEqual(bundle.getmember('vectorAIz.app/Contents/MacOS/vectoraiz').mode & 0o111, 0o111)
@@ -147,17 +228,19 @@ class DeveloperIdPublisher(unittest.TestCase):
                        '--commit', self.ci.commit, '--run-id', '42', '--output', str(self.output))
 
     def test_developer_id_dry_run(self):
-        self.invoke('--dry-run')
+        with patch.object(publisher, 'check_release_target') as target:
+            self.invoke('--dry-run')
+            target.assert_not_called()
         self.assertEqual([event[1] for event in self.events if event[0] == 'cloud'],
                          list(apple_signing.REQUIRED_ENV))
         self.assertTrue(self.updater.call_args.args[0])
         self.sign.assert_called_once()
-        self.assertEqual([event[0] for event in self.events if event[0] in ('spctl', 'tar', 'dmg')],
-                         ['spctl', 'tar', 'dmg', 'spctl'])
-        self.assertTrue(any(argv[:5] == ['codesign', '--verify', '--deep', '--strict', '--verbose=2']
-                            for argv, _ in self.apple.calls))
+        self.assertEqual([event[0] for event in self.events if event[0] in ('spctl', 'dmg')],
+                         ['spctl', 'dmg', 'spctl'])
+        publisher.verify_updater_archive(self.archive, Mock())
         evidence = json.loads((self.output / 'publish-evidence.json').read_text())
         self.assertEqual(evidence['macos_signing'], 'developer-id')
+        self.assertEqual(evidence['replaced_ci_hashes'], self.ci_hashes)
         latest = json.loads((self.output / 'latest.json').read_text())['platforms']['darwin-aarch64']
         self.assertEqual(latest['signature'], 'verified-final')
         self.assertTrue(latest['url'].endswith(self.archive.name))
@@ -166,6 +249,38 @@ class DeveloperIdPublisher(unittest.TestCase):
         self.assertIn(f"{hashlib.sha256(b'rebuilt-stapled').hexdigest()}  {self.dmg.name}", checksums)
         self.assertIsNone(self.responses[f'{self.ci.source}/git/ref/tags/{self.ci.tag}'])
         self.assertNotIn(f'{self.ci.source}/releases/latest', self.responses)
+
+    def test_untrusted_dry_runs_stop_before_credentials_or_signing(self):
+        for fields, status, error in [
+            ({'event': 'pull_request'}, 'identical', 'native push'),
+            ({'head_branch': 'feature'}, 'identical', 'native push'),
+            ({}, 'diverged', 'Source is not on native'),
+        ]:
+            with self.subTest(fields=fields, status=status), \
+                    patch.object(publisher, 'apple_credentials') as credentials, \
+                    patch.object(publisher, 'sign_macos_release') as sign:
+                self.responses[self.ci.run_path] = self.ci.ci_responses(**fields)[self.ci.run_path]
+                self.responses[f'{self.ci.source}/compare/{self.ci.commit}...native'] = {'status': status}
+                with self.assertRaisesRegex(SystemExit, error):
+                    self.invoke('--dry-run')
+                credentials.assert_not_called()
+                sign.assert_not_called()
+                self.updater.assert_not_called()
+                self.assertFalse(self.output.exists())
+
+    def test_failed_updater_signature_verification_blocks_minisign(self):
+        self.apple.fail = lambda argv, words: argv[:2] == ['codesign', '--verify'] and 'vz-updater-' in argv[-1]
+        with self.assertRaises(apple_signing.SigningError):
+            self.invoke('--dry-run')
+        self.updater.assert_not_called()
+        self.sign.assert_not_called()
+
+    def test_failed_updater_staple_validation_blocks_minisign(self):
+        self.apple.fail = lambda argv, words: argv[:3] == ['xcrun', 'stapler', 'validate'] and 'vz-updater-' in argv[-1]
+        with self.assertRaises(apple_signing.SigningError):
+            self.invoke('--dry-run')
+        self.updater.assert_not_called()
+        self.sign.assert_not_called()
 
     def test_publish_uploads_only_final_mac_assets(self):
         self.invoke('--publish')

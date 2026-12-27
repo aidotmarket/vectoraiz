@@ -15,13 +15,14 @@ import tarfile
 import tempfile
 
 import apple_signing
-from native_release_bundle import expected_build_info
+from native_release_bundle import desktop_build_info, expected_build_info
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = 'aidotmarket/vectoraiz'
 DEST = 'aidotmarket/vectoraiz'
 RELEASE_ARTIFACT = 'native-release-installers-*'
 RELEASE_CHECK = 'Verify and execute release installer'
+APP_NAME = 'vectorAIz.app'
 
 
 def command(*args, **kwargs):
@@ -57,6 +58,12 @@ def tag_commit(repo, tag):
         target = api(f'repos/{repo}/git/tags/{target["sha"]}')['object']
     require(target['type'] == 'commit', f'Tag {tag} does not point to a commit')
     return target['sha']
+
+
+def require_trusted_native_run(run, commit):
+    require(run['event'] == 'push' and run['head_branch'] == 'native', 'Publish only a native push build')
+    comparison = api(f'repos/{SOURCE}/compare/{commit}...native')
+    require(comparison['status'] in ('ahead', 'identical'), 'Source is not on native')
 
 
 def check_release_target(repo, tag, commit):
@@ -117,21 +124,45 @@ def apple_credentials():
         apple_signing.scrub_environment(values)
 
 
+def app_path(member):
+    path = Path(member.name)
+    if not path.parts or path.parts[0] != APP_NAME or '..' in path.parts:
+        raise tarfile.FilterError('Expected paths inside vectorAIz.app')
+    if path == Path(APP_NAME) and not member.isdir():
+        raise tarfile.FilterError('Expected a real app directory')
+    if any(part.startswith('._') for part in path.parts):
+        raise tarfile.FilterError('Unexpected AppleDouble member')
+    if member.type not in (tarfile.DIRTYPE, tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.SYMTYPE):
+        raise tarfile.FilterError('Unsupported app member, including hard links')
+    if member.issym() and (not member.linkname or Path(member.linkname).is_absolute()):
+        raise tarfile.FilterError('Expected a relative app symlink')
+    return path
+
+
+def check_app_links(app):
+    # Forward references can resolve differently once all the links exist.
+    for path in app.rglob('*'):
+        if path.is_symlink() and (not path.exists() or not path.resolve(strict=True).is_relative_to(app)):
+            raise tarfile.FilterError('Dangling or escaping app symlink')
+
+
+def check_link_target(app, target, member):
+    if not (target.parent / member.linkname).resolve().is_relative_to(app):
+        raise tarfile.FilterError('Link escapes vectorAIz.app')
+
+
 def extract_app(archive, staging):
     staging = staging.resolve()
-    app = staging / 'vectorAIz.app'
+    app = staging / APP_NAME
 
     def app_member(member, destination):
         path = Path(member.name)
         # macOS tar can include AppleDouble sidecars for the bundle and its contents.
         if member.isfile() and path == Path('._vectorAIz.app'):
             return None
-        if not path.parts or path.parts[0] != app.name or '..' in path.parts:
-            raise tarfile.FilterError('Expected paths inside vectorAIz.app')
-        if path == Path(app.name) and not member.isdir():
-            raise tarfile.FilterError('Expected a real app directory')
-        if member.isfile() and path.name.startswith('._'):
+        if member.isfile() and path.is_relative_to(APP_NAME) and path.name.startswith('._'):
             return None
+        path = app_path(member)
         # Never write through a link or let a later entry replace a validated link.
         target = staging / path
         if target.parent.resolve() != target.parent or target.is_symlink():
@@ -140,15 +171,9 @@ def extract_app(archive, staging):
             raise tarfile.FilterError('Unsafe or duplicate app member')
         filtered = tarfile.data_filter(member, destination)
         if member.issym():
-            if not (target.parent / member.linkname).resolve().is_relative_to(app):
-                raise tarfile.FilterError('Link escapes vectorAIz.app')
+            check_link_target(app, target, member)
             return filtered.replace(linkname=member.linkname)
-        if member.islnk():
-            source = staging / member.linkname
-            if '..' in source.parts or not source.is_relative_to(app) or source.resolve() != source \
-                    or not source.is_file():
-                raise tarfile.FilterError('Unsafe app hard link')
-        # The data filter normally clears group/other execute bits.
+        # The data filter clears all execute bits when owner execute is absent.
         if member.isfile():
             filtered = filtered.replace(mode=filtered.mode | (member.mode & 0o111))
         return filtered
@@ -156,14 +181,64 @@ def extract_app(archive, staging):
     with tarfile.open(archive, 'r:gz') as bundle:
         bundle.extractall(staging, filter=app_member)
     require(app.is_dir() and not app.is_symlink(), 'Missing vectorAIz.app directory')
-    # A forward reference can resolve differently once all the links exist.
-    for path in app.rglob('*'):
-        if path.is_symlink() and not path.resolve(strict=True).is_relative_to(app):
-            raise tarfile.FilterError('Link escapes vectorAIz.app')
+    check_app_links(app)
     return app
 
 
-def sign_macos_release(archive, dmg, output):
+def write_updater_archive(app, archive):
+    if app.name != APP_NAME or app.is_symlink() or not app.is_dir():
+        raise tarfile.FilterError('Expected a real vectorAIz.app directory')
+    check_app_links(app)
+
+    def updater_member(member):
+        if Path(member.name).name.startswith('._'):
+            return None
+        if member.islnk():
+            # The updater strips the root from member names but not hard-link targets.
+            member.type = tarfile.REGTYPE
+            member.linkname = ''
+            member.size = (app.parent / member.name).stat().st_size
+        app_path(member)
+        member.mode &= 0o777
+        return member
+
+    with tarfile.open(archive, 'w:gz') as bundle:
+        bundle.add(app, arcname=APP_NAME, filter=updater_member)
+
+
+def verify_updater_archive(archive, signer):
+    """Unpack the updater payload into an empty app directory, stripping its root."""
+    with tempfile.TemporaryDirectory(prefix='vz-updater-') as work:
+        app = Path(work).resolve() / APP_NAME
+        app.mkdir()
+        with tarfile.open(archive, 'r:gz') as bundle:
+            members = iter(bundle)
+            root = next(members, None)
+            if root is None or root.name != APP_NAME or not root.isdir():
+                raise tarfile.FilterError('Expected a single vectorAIz.app root directory')
+            for member in members:
+                relative = app_path(member).relative_to(APP_NAME)
+                if not relative.parts:
+                    raise tarfile.FilterError('Empty updater path after stripping the bundle name')
+                target = app / relative
+                if target.parent.resolve() != target.parent:
+                    raise tarfile.FilterError('Unsafe updater path through a symlink')
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if member.isdir():
+                    target.mkdir()
+                elif member.issym():
+                    check_link_target(app, target, member)
+                    target.symlink_to(member.linkname)
+                else:
+                    with bundle.extractfile(member) as source, target.open('xb') as output:
+                        shutil.copyfileobj(source, output)
+                    target.chmod(member.mode & 0o777)
+        check_app_links(app)
+        signer.run(['codesign', '--verify', '--deep', '--strict', app], 'Updater app signature verification')
+        signer.run(['xcrun', 'stapler', 'validate', app], 'Updater app staple validation')
+
+
+def sign_macos_release(archive, dmg, output, version):
     # Load the hyphenated packaging script by path without running its CLI.
     spec = importlib.util.spec_from_file_location('native_package', Path(__file__).with_name('native-package.py'))
     package = importlib.util.module_from_spec(spec)
@@ -178,8 +253,10 @@ def sign_macos_release(archive, dmg, output):
             signer.sign_app(app, list(package.macho_files(app)), ROOT / 'app/src-tauri/entitlements.plist')
             signer.run(['codesign', '--verify', '--deep', '--strict', '--verbose=2', app],
                        'App signature verification')
+            desktop_build_info(app, version)
             signer.notarize_app(app)
-            command('tar', '-czf', final_archive, '-C', app.parent, app.name)
+            write_updater_archive(app, final_archive)
+            verify_updater_archive(final_archive, signer)
             (staging / 'Applications').symlink_to('/Applications', target_is_directory=True)
             package.create_dmg(staging, final_dmg)
             signer.notarize_dmg(final_dmg)
@@ -263,10 +340,9 @@ def main():
     require(run['head_sha'] == args.commit, 'CI run does not match requested commit')
     require(run['path'] == '.github/workflows/native-ci.yml', 'Wrong CI workflow')
     require(run['conclusion'] == 'success', 'CI must be complete and green')
+    if args.publish or args.apple_signing == 'developer-id':
+        require_trusted_native_run(run, args.commit)
     if args.publish:
-        require(run['event'] == 'push' and run['head_branch'] == 'native', 'Publish only a native push build')
-        comparison = api(f'repos/{SOURCE}/compare/{args.commit}...native')
-        require(comparison['status'] in ('ahead', 'identical'), 'Source is not on native')
         check_release_target(args.dest, tag, args.commit)
         if args.dest.lower() != SOURCE:
             target = api(f'repos/{args.dest}/git/commits/{args.commit}', missing_ok=True)
@@ -309,11 +385,13 @@ def main():
         require(len(archives) == 1, 'Expected one release updater archive')
         require(len(dmgs) == 1, 'Expected one release DMG')
         mac = output / archives[0]
+        replaced_ci_hashes = {}
         if args.apple_signing == 'developer-id':
             stem = f'vectorAIz_{args.version}_aarch64'
             require(mac.name == stem + '.app.tar.gz' and dmgs[0] == stem + '.dmg',
                     'Unexpected Mac release filenames')
-            sign_macos_release(verified.pop(mac.name), verified.pop(dmgs[0]), output)
+            replaced_ci_hashes = {name: build['files'][name] for name in (mac.name, dmgs[0])}
+            sign_macos_release(verified.pop(mac.name), verified.pop(dmgs[0]), output, args.version)
         for name, file in verified.items():
             require(not (output / name).exists(), f'Duplicate asset: {name}')
             shutil.copy2(file, output / name)
@@ -329,7 +407,7 @@ def main():
     (output / 'publish-evidence.json').write_text(json.dumps({
         'run_url': run['html_url'], 'source_sha': args.commit, 'docker_checks': checks,
         'dry_run': args.dry_run, 'signatures_verified': True, 'macos_signing': args.apple_signing,
-        'verification_public_key': verification_public,
+        'verification_public_key': verification_public, 'replaced_ci_hashes': replaced_ci_hashes,
         'signature_status': 'verified with throwaway key' if args.dry_run else 'verified with embedded key'}, indent=2) + '\n')
     assets = sorted(p for p in output.iterdir() if p.is_file())
     (output / 'SHA256SUMS').write_text(''.join(
