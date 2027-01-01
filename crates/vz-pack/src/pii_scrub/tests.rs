@@ -10,6 +10,13 @@ fn fixture() -> (TempDir, PathBuf, PathBuf) {
     (dir, input, base.join("output"))
 }
 
+fn anonymous() -> PiiScrubPolicy {
+    PiiScrubPolicy {
+        neutralize_filenames: true,
+        ..Default::default()
+    }
+}
+
 fn run(plan: Prepared) -> ScrubProvenanceReceipt {
     let receipt = plan.run("test".into(), &AtomicBool::new(false), &mut |_| {});
     assert_eq!(receipt.status, "done", "{receipt:?}");
@@ -90,6 +97,7 @@ fn pii_scrub_relational_csv_text_and_receipt() {
     fs::write(input.join("customer.csv"), raw).unwrap();
     fs::write(input.join("memo.txt"), "Jane: jane@sample.org maria_wh2").unwrap();
     let policy = PiiScrubPolicy {
+        neutralize_filenames: true,
         column_actions: BTreeMap::from([
             ("drop".into(), Action::Drop),
             ("keep".into(), Action::Keep),
@@ -215,7 +223,7 @@ fn pii_scrub_preview_cap_and_bad_office() {
     let (_dir, input, output) = fixture();
     fs::write(input.join("a.txt"), "name@example.com\n".repeat(501)).unwrap();
     fs::write(input.join("bad.docx"), "raw private bytes").unwrap();
-    let plan = preview(&[input], &output, Default::default(), &[]).unwrap();
+    let plan = preview(&[input], &output, anonymous(), &[]).unwrap();
     assert_eq!(plan.preview.sample_diffs.len(), 500);
     assert_eq!(plan.preview.files_skipped, 1);
     assert!(plan.preview.warnings.iter().any(|w| w.contains("Office")));
@@ -233,7 +241,7 @@ fn pii_scrub_html_and_mail_strip_non_text_carriers() {
     )
     .unwrap();
     fs::write(input.join("mail.eml"),"From: a@example.org\r\nSubject: contact a@example.org\r\nContent-Type: multipart/mixed; boundary=z\r\n\r\n--z\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\na=40example.org\r\n--z\r\nContent-Disposition: attachment; filename=\"notes.txt\"\r\n\r\nprivate\r\n--z--\r\n").unwrap();
-    let plan = preview(&[input], &output, Default::default(), &[]).unwrap();
+    let plan = preview(&[input], &output, anonymous(), &[]).unwrap();
     assert_eq!(run(plan).files_processed, 2);
     let html = fs::read_to_string(output.join("dataset-000001.html")).unwrap();
     assert!(html.contains("[EMAIL_001] &amp; &lt;x&gt;"));
@@ -277,6 +285,7 @@ fn pii_scrub_parquet_removes_metadata_and_retains_nulls() {
     writer.write(&batch).unwrap();
     writer.close().unwrap();
     let policy = PiiScrubPolicy {
+        neutralize_filenames: true,
         column_actions: BTreeMap::from([
             ("remove".into(), Action::Drop),
             ("keep".into(), Action::Keep),
@@ -433,6 +442,7 @@ const PHONE_CASES: &[(&str, &str)] = &[
 #[test]
 fn pii_scrub_phone_detection_and_readback() {
     let policy = PiiScrubPolicy {
+        neutralize_filenames: true,
         mode: Mode::CategoryTags,
         ..Default::default()
     };
@@ -594,7 +604,7 @@ fn pii_scrub_markdown_and_mail_display_names() {
     )
     .unwrap();
     fs::write(input.join("b.eml"),"From: Jane Doe <jane@example.org>\r\nTo: \"Doe, Jane\" <one@example.org>, =?UTF-8?Q?Marie_Dupont?= <two@example.org>\r\nCc: John Smith <three@example.org>\r\nBcc: other@example.org\r\nReply-To: Jane Doe <jane@example.org>\r\n\r\nHello").unwrap();
-    let receipt = run(preview(&[input], &output, Default::default(), &[]).unwrap());
+    let receipt = run(preview(&[input], &output, anonymous(), &[]).unwrap());
     assert!(!receipt.office_metadata_stripped);
     assert_eq!(receipt.tokens_replaced_by_kind["PERSON"], 5);
     assert_eq!(receipt.tokens_replaced_by_kind["EMAIL"], 9);
@@ -673,7 +683,7 @@ fn pii_scrub_rollback_preserves_replacements() {
         fs::write(output.join(".DS_Store"), "metadata").unwrap();
         fs::write(input.join("a.txt"), "first").unwrap();
         fs::write(input.join("b.txt"), "second").unwrap();
-        let plan = preview(&[input], &output, Default::default(), &[]).unwrap();
+        let plan = preview(&[input], &output, anonymous(), &[]).unwrap();
         let cancel = AtomicBool::new(false);
         let target = output.join("dataset-000001.txt");
         let mut foreign = target.clone();
@@ -813,6 +823,7 @@ fn pii_scrub_numeric_parquet_keeps_measurements_and_nulls() {
     assert_eq!(table["total_rows"], 2);
     assert_eq!(table["rows"][0][0], "");
     let policy = PiiScrubPolicy {
+        neutralize_filenames: true,
         column_actions: BTreeMap::from([
             ("keep".into(), Action::Keep),
             ("drop".into(), Action::Drop),
@@ -933,7 +944,7 @@ fn pii_scrub_xlsx_column_actions_are_sheet_local() {
     }
     writer.finish().unwrap();
     let prepare = |policy| preview(std::slice::from_ref(&input), &output, policy, &[]).unwrap();
-    let plan = prepare(Default::default());
+    let plan = prepare(anonymous());
     assert_eq!(plan.preview.files_scanned, 1, "{:?}", plan.preview.warnings);
     let mut keys = Vec::new();
     for name in ["Name", "Address"] {
@@ -970,7 +981,7 @@ fn pii_scrub_xlsx_column_actions_are_sheet_local() {
     assert_eq!(table["rows"], serde_json::json!([["9 West Road"]]));
     let policy = |action| PiiScrubPolicy {
         column_actions: BTreeMap::from([(keys[0].clone(), action)]),
-        ..Default::default()
+        ..anonymous()
     };
     let rejected = prepare(policy(Action::Drop));
     assert_eq!(rejected.preview.files_skipped, 1);
@@ -1087,7 +1098,7 @@ fn pii_scrub_readback_ignores_placeholder_and_numeric_collisions() {
     fs::write(input.join("values.csv"),
         "email,notes,phone,status,id,zip,street number,qty,name,month\nN/A,N/A,unknown,unknown,10115,10115,12,12,May,May\n"
     ).unwrap();
-    let receipt = run(preview(&[input], &output, Default::default(), &[]).unwrap());
+    let receipt = run(preview(&[input], &output, anonymous(), &[]).unwrap());
     assert_eq!(receipt.files_processed, 1);
     let csv = fs::read_to_string(output.join("dataset-000001.csv")).unwrap();
     assert!(csv.contains(
@@ -1100,7 +1111,7 @@ fn pii_scrub_readback_checks_raw_values_even_without_a_hint() {
     let (_dir, input, output) = fixture();
     fs::write(input.join("names.csv"), "Name,Details\nJane Doe,Jane Doe\n").unwrap();
     let prepare = |policy| preview(std::slice::from_ref(&input), &output, policy, &[]).unwrap();
-    let plan = prepare(Default::default());
+    let plan = prepare(anonymous());
     assert_eq!(plan.preview.sample_diffs[1].after, "[PERSON_001]");
     run(plan);
     assert_eq!(
@@ -1110,7 +1121,7 @@ fn pii_scrub_readback_checks_raw_values_even_without_a_hint() {
     fs::remove_file(output.join("dataset-000001.csv")).unwrap();
     run(prepare(PiiScrubPolicy {
         column_actions: BTreeMap::from([("Details".into(), Action::Keep)]),
-        ..Default::default()
+        ..anonymous()
     }));
 }
 
@@ -1119,14 +1130,17 @@ fn pii_scrub_injected_staged_leak_fails_readback() {
     use std::io::{Seek, Write};
     let (_dir, input, output) = fixture();
     fs::write(input.join("names.csv"), "Name,Details\nJane Doe,Jane Doe\n").unwrap();
-    let plan = preview(&[input], &output, Default::default(), &[]).unwrap();
+    let mut plan = preview(&[input], &output, anonymous(), &[]).unwrap();
     let cancel = AtomicBool::new(false);
     let mut detector = Detector::new(&plan.policy).unwrap();
-    assert!(
-        discover_entities(&mut detector, &plan.scope.sources, &plan.policy, &cancel)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(discover_entities(
+        &mut detector,
+        &mut plan.scope.sources,
+        &plan.policy,
+        &cancel
+    )
+    .unwrap()
+    .is_empty());
     let source = &plan.scope.sources[0];
     let mut staged = tempfile::tempfile().unwrap();
     let mut scrub = Pass::new(&mut detector, &plan.policy, source, &cancel, 0);
@@ -1159,6 +1173,7 @@ fn pii_scrub_batch_excludes_kept_dropped_and_protected_values() {
     fs::write(input.join("a.md"), "Hannah Abbott, [PERSON_001], Anna, Jo, Monday, June, May, None, unknown, N/A, Jane Doe, ÉAnna, Annabelle, Anna_2, Keep Person, Drop Person").unwrap();
     fs::write(input.join("b.csv"), "Name,Keep,Drop,Details\nHannah Abbott,Hannah Abbott,Hannah Abbott,Hannah Abbott\nAnna,Keep Person,Drop Person,Anna\nJo,,,Jo\nMonday,,,Monday\nJune,,,June\nMay,,,May\nNone,,,None\nunknown,,,unknown\nN/A,,,N/A\nJane Doe,,,Jane Doe\n").unwrap();
     let policy = PiiScrubPolicy {
+        neutralize_filenames: true,
         column_actions: BTreeMap::from([
             ("Keep".into(), Action::Keep),
             ("Drop".into(), Action::Drop),
@@ -1198,7 +1213,7 @@ fn pii_scrub_email_discovery_reaches_earlier_prose() {
         ),
     )
     .unwrap();
-    let plan = preview(&[input], &output, Default::default(), &[]).unwrap();
+    let plan = preview(&[input], &output, anonymous(), &[]).unwrap();
     assert_eq!(plan.preview.datasets[0].entity_counts["PERSON"], 3);
     run(plan);
     let memo = fs::read_to_string(output.join("dataset-000001.md")).unwrap();
@@ -1256,13 +1271,158 @@ fn pii_scrub_prose_names_and_addresses() {
 }
 
 #[test]
+fn pii_scrub_preserves_cleaned_suffix_and_extensionless_names() {
+    let (_dir, input, output) = fixture();
+    for name in ["report-cleaned.md", "notes-CLEANED.TXT", "README", ".notes"] {
+        fs::write(input.join(name), "Public").unwrap();
+    }
+    let receipt = run(preview(&[input], &output, Default::default(), &[]).unwrap());
+    assert_eq!(receipt.files_processed, 4);
+    for name in [
+        "report-cleaned.md",
+        "notes-CLEANED.TXT",
+        "README-cleaned",
+        ".notes-cleaned",
+    ] {
+        assert_eq!(fs::read_to_string(output.join(name)).unwrap(), "Public");
+    }
+}
+
+#[test]
+fn pii_scrub_filename_and_subfolder_tokens_match_content() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, input, output) = fixture();
+    let nested = input.join("Hannah-Abbott").join("maria_wh2");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(input.join("Hannah_Abbott_memo.md"), "Name: Hannah Abbott").unwrap();
+    fs::write(
+        nested.join("maria_wh2_report.csv"),
+        "Name,Code\nHannah Abbott,maria_wh2\n",
+    )
+    .unwrap();
+    let policy = PiiScrubPolicy {
+        blocklist_terms: vec!["maria".into(), "wh2".into()],
+        ..Default::default()
+    };
+    let plan = preview(&[input], &output, policy, &[]).unwrap();
+    run(plan);
+    let memo = fs::read_to_string(output.join("[PERSON_001]_memo-cleaned.md")).unwrap();
+    assert_eq!(memo, "Name: [PERSON_001]");
+    let person = output.join("[PERSON_001]");
+    let folder = person.join("[TERM_001]_[TERM_002]");
+    for dir in [&person, &folder] {
+        assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    }
+    let csv = fs::read_to_string(folder.join("[TERM_001]_[TERM_002]_report-cleaned.csv")).unwrap();
+    assert_eq!(csv, "Name,Code\n[PERSON_001],[TERM_001]_[TERM_002]\n");
+}
+
+#[test]
+fn pii_scrub_disambiguates_collisions_across_selected_roots() {
+    let (_dir, input, output) = fixture();
+    let mut roots = vec![];
+    for (i, name) in ["report.csv", "report.csv", "REPORT.CSV"]
+        .iter()
+        .enumerate()
+    {
+        let root = input.join(i.to_string());
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join(name), format!("Value\n{i}\n")).unwrap();
+        roots.push(root);
+    }
+    run(preview(&roots, &output, Default::default(), &[]).unwrap());
+    for (i, name) in [
+        "report-cleaned.csv",
+        "report-2-cleaned.csv",
+        "REPORT-3-cleaned.CSV",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(
+            fs::read_to_string(output.join(name)).unwrap(),
+            format!("Value\n{i}\n")
+        );
+    }
+}
+
+#[test]
+fn pii_scrub_rejects_symlink_in_nested_output() {
+    let (_dir, input, output) = fixture();
+    fs::create_dir(input.join("nested")).unwrap();
+    fs::write(input.join("nested/report.md"), "Public").unwrap();
+    let plan = preview(
+        std::slice::from_ref(&input),
+        &output,
+        Default::default(),
+        &[],
+    )
+    .unwrap();
+    let receipt = plan.run("test".into(), &AtomicBool::new(false), &mut |event| {
+        if event.phase == "publishing" && event.files_done == 0 {
+            std::os::unix::fs::symlink(&input, output.join("nested")).unwrap();
+        }
+    });
+    assert_eq!(receipt.status, "failed");
+    assert!(!input.join("report-cleaned.md").exists());
+    assert!(output.join("nested").is_symlink());
+    assert_eq!(fs::read_dir(output).unwrap().count(), 1);
+}
+
+#[test]
+fn pii_scrub_path_readback_rejects_leaks_and_rolls_back() {
+    let (_dir, input, output) = fixture();
+    fs::create_dir(input.join("nested")).unwrap();
+    fs::write(input.join("nested/report.md"), "Public").unwrap();
+    let policy = PiiScrubPolicy {
+        blocklist_terms: vec!["cleaned".into()],
+        ..Default::default()
+    };
+    let plan = preview(&[input], &output, policy, &[]).unwrap();
+    let receipt = plan.run("test".into(), &AtomicBool::new(false), &mut |_| {});
+    assert_eq!(receipt.status, "failed");
+    assert!(!receipt.zero_leak_readback_passed);
+    assert_eq!(receipt.remaining_leaks_count, 1);
+    assert!(!output.exists());
+}
+
+#[test]
+fn pii_scrub_path_readback_checks_all_segments() {
+    let mut detector = Detector::new(&PiiScrubPolicy {
+        blocklist_terms: vec!["maria".into()],
+        ..Default::default()
+    })
+    .unwrap();
+    detector.begin_discovery();
+    detector.replace("Hannah Abbott", Some(detect::PERSON), false, |_, _, _| {});
+    detector.finish_source(true);
+    detector.prepare_matcher().unwrap();
+    for path in [
+        "Hannah_Abbott/report-cleaned.md",
+        "folder/maria_report-cleaned.md",
+        "../report.md",
+        "./report.md",
+        "folder\\path/report.md",
+        "a\0b.md",
+        "a\nb.md",
+        "/report.md",
+    ] {
+        assert!(names::leaks(&mut detector, path), "{path:?}");
+    }
+    assert!(!names::leaks(
+        &mut detector,
+        "[PERSON_001]/[TERM_001]_report-cleaned.md"
+    ));
+}
+
+#[test]
 fn pii_scrub_five_file_batch() {
     use std::io::{Cursor, Read, Write};
     let (_dir, input, output) = fixture();
     let sensor = "# Sensor spec\n100-meter highway segments at 20 Hz. Celsius and Doppler.";
-    fs::write(input.join("a-sensor.md"), sensor).unwrap();
+    fs::write(input.join("clean_sensor_specification.md"), sensor).unwrap();
     fs::write(
-        input.join("b-vendor.md"),
+        input.join("vendor_onboarding_memo.md"),
         concat!(
             "**Coordinator:** Sofia Navarro\n",
             "Thomas Lindqvist and Hendrik Van Der Berg report to Jonathan Mercer.\n",
@@ -1274,7 +1434,7 @@ fn pii_scrub_five_file_batch() {
         ),
     )
     .unwrap();
-    fs::write(input.join("c-customers.csv"), concat!(
+    fs::write(input.join("customer_contacts_q4.csv"), concat!(
         "Name,Email,Phone,IBAN,SSN,Details\n",
         "Hannah Abbott,sofia.navarro@example.org,415-555-0182,GB82 WEST 1234 5698 7654 32,123-45-6789,Samuel Okafor\n",
     )).unwrap();
@@ -1323,12 +1483,12 @@ fn pii_scrub_five_file_batch() {
         zip.write_all(xml.as_bytes()).unwrap();
     }
     fs::write(
-        input.join("d-partner.docx"),
+        input.join("partner_agreement_draft.docx"),
         zip.finish().unwrap().into_inner(),
     )
     .unwrap();
     fs::write(
-        input.join("e-support.eml"),
+        input.join("support_escalation.eml"),
         concat!(
             "From: \"Hannah Abbott\" <hannah.abbott@oxford-clinical.example>\r\n",
             "To: s.okafor@example.org\r\nSubject: Escalation\r\n\r\n",
@@ -1352,18 +1512,20 @@ fn pii_scrub_five_file_batch() {
     assert_eq!(receipt.files_processed, 5);
     assert!(receipt.office_metadata_stripped);
     assert_eq!(
-        fs::read_to_string(output.join("dataset-000001.md")).unwrap(),
+        fs::read_to_string(output.join("clean_sensor_specification-cleaned.md")).unwrap(),
         sensor
     );
-    let memo = fs::read_to_string(output.join("dataset-000002.md")).unwrap();
+    let memo = fs::read_to_string(output.join("vendor_onboarding_memo-cleaned.md")).unwrap();
     assert!(memo.contains("Doppler Calibration"));
     assert_eq!(memo.matches("[ADDRESS_").count(), 3);
-    let csv = fs::read_to_string(output.join("dataset-000003.csv")).unwrap();
-    let mail = fs::read_to_string(output.join("dataset-000005.eml")).unwrap();
+    let csv = fs::read_to_string(output.join("customer_contacts_q4-cleaned.csv")).unwrap();
+    let mail = fs::read_to_string(output.join("support_escalation-cleaned.eml")).unwrap();
     assert!(mail.contains(&format!("From: {token} <[EMAIL_")));
     assert!(mail.contains(&format!("Best,\r\n{token}")));
-    let mut doc =
-        zip::ZipArchive::new(fs::File::open(output.join("dataset-000004.docx")).unwrap()).unwrap();
+    let mut doc = zip::ZipArchive::new(
+        fs::File::open(output.join("partner_agreement_draft-cleaned.docx")).unwrap(),
+    )
+    .unwrap();
     assert!(doc.by_name("docProps/core.xml").is_err());
     assert!(doc.by_name("word/comments.xml").is_err());
     let mut xml = String::new();
@@ -1554,7 +1716,7 @@ fn pii_scrub_escaped_markdown_and_malformed_csv() {
     for (name, sep) in [("b.csv", ';'), ("c.csv", '\t')] {
         fs::write(input.join(name), format!("Name{sep}Amount\nJane Doe\n")).unwrap();
     }
-    let plan = preview(&[input], &output, Default::default(), &[]).unwrap();
+    let plan = preview(&[input], &output, anonymous(), &[]).unwrap();
     assert_eq!(plan.preview.files_skipped, 2);
     assert!(plan
         .preview
@@ -1624,19 +1786,10 @@ fn pii_scrub_preview_cancellation_and_error_codes() {
         fs::create_dir(input.join(folder)).unwrap();
         fs::write(input.join(folder).join("file.txt"), "test").unwrap();
     }
-    let duplicates = preview(
-        &[input],
-        &output,
-        PiiScrubPolicy {
-            neutralize_filenames: false,
-            ..Default::default()
-        },
-        &[],
-    );
-    assert_eq!(
-        access_error(&duplicates.err().unwrap()),
-        "duplicate_output_names"
-    );
+    run(preview(&[input], &output, Default::default(), &[]).unwrap());
+    for folder in ["a", "b"] {
+        assert!(output.join(folder).join("file-cleaned.txt").is_file());
+    }
     assert_eq!(
         access_error(
             &vz_core::private_fs::require_space(output.parent().unwrap(), u64::MAX).unwrap_err()

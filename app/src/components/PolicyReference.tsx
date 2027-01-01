@@ -33,10 +33,10 @@ const rules = {
     examples: [["Last saved by Alice Smith", "Author field removed"], ["Reviewer comment", "Comment removed"]],
   },
   filenames: {
-    title: "Neutralize identifying filenames",
-    summary: "Replace identifying filenames with numbered names and keep the extension.",
-    detail: "Even a clean document can expose a name in its filename. Numbered filenames also help distinguish files with identical names from different folders.",
-    examples: [["Maria_Contract.docx", "dataset-000001.docx"]],
+    title: "Replace all filenames with anonymous IDs",
+    summary: "By default, files keep their original names with -cleaned added before the extension. Personal names and blocklist terms are scrubbed. Check this box to replace every filename with dataset-000001, dataset-000002, and so on.",
+    detail: "By default, the export adds -cleaned to each filename and scrubs personal names and blocklist terms in filenames and subfolders. If names collide, it adds a number before -cleaned. Check this box for filenames like dataset-000001 and dataset-000002. Anonymous IDs keep the file extension and put all files in the output folder.",
+    examples: [["Hannah_Abbott_memo.md", "[PERSON_001]_memo-cleaned.md"], ["report.csv", "dataset-000001.csv"]],
   },
   locale: {
     title: "Locale",

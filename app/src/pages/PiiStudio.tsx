@@ -21,7 +21,7 @@ const defaults: PiiScrubPolicy = {
   blocklist_terms: [],
   allowlist_terms: [],
   strip_office_metadata: true,
-  neutralize_filenames: true,
+  neutralize_filenames: false,
   locale: null,
 };
 
@@ -44,7 +44,6 @@ function message(error: unknown) {
     case "invalid_output": return "Choose a writable output folder.";
     case "private_storage": return "Choose a location outside vectorAIz’s private storage.";
     case "invalid_policy": return "Check your blocklist, allowlist and column settings.";
-    case "duplicate_output_names": return "Enable filename neutralization or choose sources with distinct filenames.";
     case "insufficient_disk_space": return "Free up space on the output drive and try again.";
     case "policy_changed_refresh_preview": return "Refresh preview before exporting.";
     case "cancelled": return "Scan cancelled.";
@@ -620,7 +619,7 @@ export function PiiStudio({ state, control, onStart }: {
               </div>
               <div className="actions">
                 <label className="toggle"><input type="checkbox" checked={policy.neutralize_filenames}
-                  onChange={(event) => update({ neutralize_filenames: event.target.checked })} />Neutralize identifying filenames</label>
+                  onChange={(event) => update({ neutralize_filenames: event.target.checked })} />Replace all filenames with anonymous IDs</label>
                 {info("filenames")}
               </div>
               <div className="actions">

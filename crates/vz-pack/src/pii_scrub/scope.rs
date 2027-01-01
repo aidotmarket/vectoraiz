@@ -64,7 +64,6 @@ pub fn access_error(error: &anyhow::Error) -> String {
     let message = error.to_string();
     for code in [
         "insufficient_disk_space",
-        "duplicate_output_names",
         "invalid_source_selection",
         "invalid_output",
         "invalid_policy",
@@ -384,11 +383,8 @@ impl Scope {
                 if self.excluded_files.contains(path) || !seen.insert(path.to_owned()) {
                     continue;
                 }
-                let kind = path
-                    .extension()
-                    .and_then(|x| x.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
+                let extension = path.extension().and_then(|x| x.to_str());
+                let kind = extension.unwrap_or("txt").to_ascii_lowercase();
                 if !formats::supported(&kind) {
                     self.skipped += 1;
                     self.warnings
@@ -411,9 +407,14 @@ impl Scope {
                     path_string(path.strip_prefix(root)?)?
                 };
                 let label = if policy.neutralize_filenames {
-                    format!("dataset-{:06}.{kind}", self.sources.len() + 1)
+                    let id = format!("dataset-{:06}", self.sources.len() + 1);
+                    if extension.is_some() {
+                        format!("{id}.{kind}")
+                    } else {
+                        id
+                    }
                 } else {
-                    name
+                    relative.clone()
                 };
                 let relative = if self.roots.len() == 1 {
                     relative

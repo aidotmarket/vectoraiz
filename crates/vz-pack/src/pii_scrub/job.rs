@@ -48,6 +48,7 @@ struct Directory {
     id: (u64, u64),
     created_parent: Option<File>,
     committed: bool,
+    subdirs: BTreeMap<PathBuf, File>,
     files: Vec<Staged>,
 }
 
@@ -100,6 +101,7 @@ impl Directory {
             file,
             created_parent: created.then_some(parent),
             committed: false,
+            subdirs: BTreeMap::new(),
             files: vec![],
         };
         dir.check()?;
@@ -167,16 +169,55 @@ impl Directory {
         Ok(Some(pass))
     }
 
+    fn directory(&self, path: &Path) -> &File {
+        if path.as_os_str().is_empty() {
+            &self.file
+        } else {
+            &self.subdirs[path]
+        }
+    }
+
+    fn create_parents(&mut self, relative: &Path) -> Result<()> {
+        let mut path = PathBuf::new();
+        for component in relative.components() {
+            let std::path::Component::Normal(name) = component else {
+                anyhow::bail!("invalid_output");
+            };
+            let parent = self.directory(&path);
+            path.push(name);
+            if let Some(dir) = self.subdirs.get(&path) {
+                ensure!(
+                    owns(parent, name, identity(dir)?),
+                    "Output directory changed"
+                );
+                continue;
+            }
+            at::mkdirat(parent, name, Permissions::from_raw_mode(0o700))?;
+            let dir = File::from(at::openat(
+                parent,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Permissions::empty(),
+            )?);
+            self.subdirs.insert(path.clone(), dir);
+        }
+        Ok(())
+    }
+
     fn publish(&mut self, index: usize, target: &str, cancel: &AtomicBool) -> Result<()> {
         self.check()?;
-        let item = &mut self.files[index];
+        let path = Path::new(target);
+        let parent = path.parent().unwrap();
+        let name = path.file_name().unwrap();
+        self.create_parents(parent)?;
+        let dir = self.directory(parent);
+        let item = &self.files[index];
         let _file = item.reopen(&self.file, &item.temp, &|| check(cancel))?;
-        at::linkat(&self.file, &item.temp, &self.file, target, AtFlags::empty())?;
+        at::linkat(&self.file, &item.temp, dir, name, AtFlags::empty())?;
+        let linked = owns(dir, name, item.id) && owns(&self.file, &item.temp, item.id);
+        let item = &mut self.files[index];
         item.published = Some(target.to_owned());
-        ensure!(
-            owns(&self.file, target, item.id) && owns(&self.file, &item.temp, item.id),
-            "Published file changed"
-        );
+        ensure!(linked, "Published file changed");
         at::unlinkat(&self.file, &item.temp, AtFlags::empty())?;
         Ok(())
     }
@@ -196,9 +237,19 @@ impl Drop for Directory {
         }
         for item in &self.files {
             for name in std::iter::once(&item.temp).chain(item.published.iter()) {
-                if item.reopen(&self.file, name, &|| Ok(())).is_ok() {
-                    let _ = at::unlinkat(&self.file, name, AtFlags::empty());
+                let path = Path::new(name);
+                let dir = self.directory(path.parent().unwrap());
+                let leaf = path.file_name().unwrap().to_str().unwrap();
+                if item.reopen(dir, leaf, &|| Ok(())).is_ok() {
+                    let _ = at::unlinkat(dir, leaf, AtFlags::empty());
                 }
+            }
+        }
+        for (path, dir) in self.subdirs.iter().rev() {
+            let parent = self.directory(path.parent().unwrap());
+            let name = path.file_name().unwrap();
+            if identity(dir).is_ok_and(|id| owns(parent, name, id)) {
+                let _ = at::unlinkat(parent, name, AtFlags::REMOVEDIR);
             }
         }
         if let Some(parent) = &self.created_parent {
@@ -333,7 +384,8 @@ impl Job<'_> {
         };
         vz_core::private_fs::require_space(volume, self.plan.required_bytes)?;
         let mut detector = Detector::new(policy)?;
-        let mut failures = discover_entities(&mut detector, &scope.sources, policy, self.cancel)?;
+        let mut failures =
+            discover_entities(&mut detector, &mut scope.sources, policy, self.cancel)?;
         let mut dir = Directory::open(&scope.output)?;
         self.progress.phase = "scrubbing";
         for (index, source) in scope.sources.iter().enumerate() {
@@ -402,9 +454,23 @@ impl Job<'_> {
         check(self.cancel)?;
         dir.check()?;
         for item in &dir.files {
-            item.reopen(&dir.file, item.published.as_ref().unwrap(), &|| {
-                check(self.cancel)
-            })?;
+            let target = item.published.as_ref().unwrap();
+            let path = Path::new(target);
+            let parent = dir.directory(path.parent().unwrap());
+            let name = path.file_name().unwrap().to_str().unwrap();
+            item.reopen(parent, name, &|| check(self.cancel))?;
+            ensure!(
+                identity(&open_inventory_source(&dir.path.join(path), false, None)?)? == item.id,
+                "Published file changed"
+            );
+            if !policy.neutralize_filenames && names::leaks(&mut detector, target) {
+                self.receipt.remaining_leaks_count += 1;
+                self.receipt.error = Some(format!(
+                    "readback_failed: dataset-{:06}, filename",
+                    item.index + 1
+                ));
+                anyhow::bail!("Readback detected remaining PII");
+            }
         }
         dir.check()?;
         self.receipt.output_manifest_sha256 = output_hash;

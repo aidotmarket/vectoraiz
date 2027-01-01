@@ -1194,7 +1194,7 @@ mod tests {
             changed.changed().await.unwrap();
             let status = f.state.0.lock().unwrap().status();
             assert_eq!(status["explanation"], "Use categories");
-            assert_eq!(status["action"]["policy"]["neutralize_filenames"], true);
+            assert_eq!(status["action"]["policy"]["neutralize_filenames"], false);
             assert!(f
                 .state
                 .finish("unrelated", Snapshot::default(), None, None)

@@ -4,6 +4,7 @@ mod formats;
 pub mod handoff;
 mod job;
 mod library;
+mod names;
 pub use library::{file_preview, library_files};
 mod scope;
 #[cfg(test)]
@@ -60,7 +61,7 @@ impl Default for PiiScrubPolicy {
             blocklist_terms: vec![],
             allowlist_terms: vec![],
             strip_office_metadata: true,
-            neutralize_filenames: true,
+            neutralize_filenames: false,
             locale: None,
         }
     }
@@ -150,7 +151,7 @@ fn check(cancel: &AtomicBool) -> Result<()> {
 
 fn discover_entities(
     detector: &mut Detector,
-    sources: &[Source],
+    sources: &mut [Source],
     policy: &PiiScrubPolicy,
     cancel: &AtomicBool,
 ) -> Result<BTreeMap<usize, anyhow::Error>> {
@@ -165,8 +166,19 @@ fn discover_entities(
             skipped.insert(index, error);
         }
     }
+    if !policy.neutralize_filenames {
+        detector.begin_discovery();
+        for source in sources.iter() {
+            check(cancel)?;
+            names::discover(detector, &source.label)?;
+        }
+        detector.finish_source(true);
+    }
     check(cancel)?;
     detector.prepare_matcher()?;
+    if !policy.neutralize_filenames {
+        names::resolve(detector, sources, cancel)?;
+    }
     Ok(skipped)
 }
 
@@ -409,15 +421,10 @@ pub fn preview_filtered(
         ..Default::default()
     };
     let mut detector = Detector::new(&policy).map_err(|_| anyhow::anyhow!("invalid_policy"))?;
-    let failures = discover_entities(&mut detector, &scope.sources, &policy, cancel)?;
-    let mut labels = BTreeSet::new();
+    let failures = discover_entities(&mut detector, &mut scope.sources, &policy, cancel)?;
     let mut required_bytes = 0u64;
     for (index, source) in scope.sources.iter().enumerate() {
         check(cancel)?;
-        ensure!(
-            labels.insert(source.label.to_lowercase()),
-            "duplicate_output_names"
-        );
         if let Some(error) = failures.get(&index) {
             preview.files_skipped += 1;
             preview.warnings.push(skipped(&source.kind, Some(error)));

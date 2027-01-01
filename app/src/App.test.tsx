@@ -626,6 +626,17 @@ it.each(["", "   "])("keeps Index disabled for Folder %j", async folder => {
   expect(invoke.mock.calls.some(([command]) => command === "pipeline_index")).toBe(false);
 });
 
+it("indexes a manually entered library folder without file filters", async () => {
+  render(<App />);
+  const folder = await pathField();
+  expect(folder).toHaveAttribute("id", "library-folder");
+  await userEvent.type(folder, "/documents");
+  await userEvent.click(at("Library").getByRole("button", { name: "Index folder" }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("pipeline_index", {
+    folder: "/documents", progress: expect.anything(), includeFiles: undefined, excludeFiles: undefined,
+  }));
+});
+
 it("shows the final skipped-folder report when no files could be processed", async () => {
   const pending = deferred();
   invoke.mockImplementation(async command => command === "pipeline_index" ? pending.promise : { available: false });
@@ -2778,6 +2789,22 @@ it("carries chosen files into Clean data from the inline action", async () => {
   expect(screen.getByText("/reports/two.csv")).toBeVisible();
 });
 
+it("preserves scrubbed filenames by default and explains anonymous IDs", () => {
+  render(<App />);
+  fireEvent.click(screen.getByRole("link", { name: "Clean data" }));
+  const name = "Replace all filenames with anonymous IDs";
+  expect(screen.getByRole("checkbox", { name })).not.toBeChecked();
+  fireEvent.mouseEnter(screen.getByRole("button", { name: "Info about " + name }));
+  const bubble = screen.getByRole("group", { name });
+  expect(bubble).toHaveTextContent("original names with -cleaned");
+  expect(bubble).toHaveTextContent("Personal names and blocklist terms are scrubbed");
+  expect(bubble).toHaveTextContent("dataset-000001, dataset-000002");
+  fireEvent.click(within(bubble).getByRole("button", { name: /Learn more/ }));
+  const rule = screen.getByRole("heading", { name }).closest("article");
+  expect(rule).toHaveTextContent("[PERSON_001]_memo-cleaned.md");
+  expect(rule).toHaveTextContent("dataset-000001.csv");
+});
+
 it("shows policy help on hover and focus and opens the matching rule from Learn more", async () => {
   render(<App />);
   fireEvent.click(screen.getByRole("link", { name: "Clean data" }));
@@ -3045,7 +3072,7 @@ it("filters samples, requires a fresh policy and copies only the receipt even fo
     policy_mode: "relational_tokens", scrub_receipt_sha256: "a", source_manifest_sha256: "b", output_manifest_sha256: "c",
   };
   const policy = {
-    mode: "relational_tokens", strip_office_metadata: true, neutralize_filenames: true,
+    mode: "relational_tokens", strip_office_metadata: true, neutralize_filenames: false,
     locale: null, blocklist_terms: ["maria", "wh2", "supplier.example"], allowlist_terms: ["Melissa"],
     column_actions: { "file:1": "drop" },
   };

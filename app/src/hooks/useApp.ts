@@ -245,8 +245,11 @@ export function useApp() {
       }
     };
     try {
+      const useSelection = selectedSources.length > 0 && folder === sources.indexFolder;
       const result = await invoke<Progress>("pipeline_index", {
-        folder, progress: channel, includeFiles: sources.includeFiles, excludeFiles: sources.excludeFiles,
+        folder, progress: channel,
+        includeFiles: useSelection ? sources.includeFiles : undefined,
+        excludeFiles: useSelection ? sources.excludeFiles : undefined,
       });
       active = false;
       if (typeof result?.path === "string") setIndexProgress(formatIndexProgress(result));

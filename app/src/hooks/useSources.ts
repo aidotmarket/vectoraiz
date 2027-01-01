@@ -46,7 +46,8 @@ export function useSources() {
     (sum, file) => sum + (unchecked.includes(file.path) ? file.size_bytes : 0), 0,
   );
   const indexFolder = list?.truncated && selectedSources.length > 1 ? "" : indexRoot(selectedSources, list);
-  const subset = selectedSources.length > 1 || selectedSources[0] !== indexFolder || unchecked.length > 0;
+  const subset = selectedSources.length > 0 &&
+    (selectedSources.length > 1 || selectedSources[0] !== indexFolder || unchecked.length > 0);
   const includeFiles = subset && !list?.truncated ? checked.map((file) => file.path) : undefined;
   const excludeFiles = list?.truncated && unchecked.length ? unchecked : undefined;
   const checkedSources = unchecked.length && !list?.truncated ? checked.map((file) => file.path) : selectedSources;

@@ -495,10 +495,28 @@ impl Detector {
         text: &str,
         hint: Option<Kind>,
         readback: bool,
-        mut found: impl FnMut(Kind, &str, &str),
+        found: impl FnMut(Kind, &str, &str),
     ) -> String {
         let normalized = text.nfc().collect::<String>();
-        let text = normalized.as_str();
+        self.replace_text(&normalized, &normalized, hint, readback, found)
+    }
+
+    pub fn path_segment(&mut self, segment: &str, readback: bool) -> String {
+        // Match literal terms and identifiers (including email addresses) first.
+        // A second view gives multi-word names the same spelling as in content.
+        let original = self.replace(segment, None, readback, |_, _, _| {});
+        let words = original.replace(['_', '-'], " ");
+        self.replace_text(&words, &original, None, readback, |_, _, _| {})
+    }
+
+    fn replace_text(
+        &mut self,
+        text: &str,
+        spelling: &str,
+        hint: Option<Kind>,
+        readback: bool,
+        mut found: impl FnMut(Kind, &str, &str),
+    ) -> String {
         // Protected spans act as placeholders without introducing sentinel text
         // that could collide with input or seller terms.
         let mut protected = BTreeMap::new();
@@ -524,7 +542,7 @@ impl Detector {
                 reserve(&mut protected, m.range(), None);
             }
         }
-        for m in TOKEN.find_iter(text) {
+        for m in TOKEN.find_iter(spelling) {
             reserve(&mut protected, m.range(), None);
         }
         let groups = GROUP.find_iter(text).collect::<Vec<_>>();
@@ -630,7 +648,7 @@ impl Detector {
         }
         if let Some(discovery) = &mut self.pending {
             discovery.collect(text, &protected);
-            return text.to_owned();
+            return spelling.to_owned();
         }
         if readback {
             // A term token glued to an otherwise ambiguous number can leave a
@@ -657,11 +675,11 @@ impl Detector {
                 self.replacement(kind, original)
             };
             found(kind, original, &after);
-            result.push_str(&text[cursor..start]);
+            result.push_str(&spelling[cursor..start]);
             result.push_str(&after);
             cursor = end;
         }
-        result.push_str(&text[cursor..]);
+        result.push_str(&spelling[cursor..]);
         result
     }
 }

@@ -21,7 +21,7 @@
         "blocklist_terms": {"$ref": "#/$defs/terms"},
         "allowlist_terms": {"$ref": "#/$defs/terms"},
         "strip_office_metadata": {"type": "boolean"},
-        "neutralize_filenames": {"type": "boolean"},
+        "neutralize_filenames": {"type": "boolean", "default": false},
         "locale": {"enum": [null, "en-US", "en-GB", "de-DE", "fr-FR", "nl-NL"]}
       }
     }
