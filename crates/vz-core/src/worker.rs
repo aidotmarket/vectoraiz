@@ -155,7 +155,7 @@ pub fn run_estate(
     if let Some(message) = &message {
         anyhow::ensure!(
             message.len() <= crate::estate_mail::MAX_MESSAGE_BYTES,
-            "Message exceeds 16 MiB"
+            "Message exceeds the inventory message limit"
         );
     }
     run_supervised(

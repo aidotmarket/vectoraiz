@@ -150,7 +150,6 @@ pub(super) struct Source {
     pub kind: String,
     pub label: String,
     hash: String,
-    pub size: u64,
 }
 
 impl Source {
@@ -316,7 +315,7 @@ impl Scope {
                         continue;
                     }
                 };
-                let (size, hash) = crate::hash_reader(file, &|| check(cancel))?;
+                let (_, hash) = crate::hash_reader(file, &|| check(cancel))?;
                 let name = path_string(Path::new(entry.file_name()))?;
                 let relative = if path == root {
                     name.clone()
@@ -339,7 +338,6 @@ impl Scope {
                     kind,
                     label,
                     hash,
-                    size,
                 });
             }
         }

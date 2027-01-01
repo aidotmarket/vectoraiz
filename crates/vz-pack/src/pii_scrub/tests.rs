@@ -374,6 +374,14 @@ fn pii_scrub_adjacent_numbers_and_boundaries() {
         ("4111-1111-1111-1111 123", "[CARD] 123"),
         ("Invoice 88231 4111 1111 1111 1111", "Invoice 88231 [CARD]"),
         ("415 555 0182 415 555 0199", "[PHONE] [PHONE]"),
+        ("020 7946 0958 020 7946 0959", "[PHONE] [PHONE]"),
+        ("Tel: 415 555 0182 415 555 0199", "Tel: [PHONE] [PHONE]"),
+        (
+            "phone 06 12 34 56 78 06 98 76 54 32",
+            "phone [PHONE] [PHONE]",
+        ),
+        ("0031 6 12345678", "[PHONE]"),
+        ("0031 6 12345678 0031 6 87654321", "[PHONE] [PHONE]"),
         ("Tel 415-555-0182 2024-05-01", "Tel [PHONE] 2024-05-01"),
         ("06 12 34 56 78 06 98 76 54 32", "[PHONE] [PHONE]"),
         ("Ref QR45 NL91ABNA0417164300", "Ref QR45 [IBAN]"),
@@ -388,6 +396,17 @@ fn pii_scrub_adjacent_numbers_and_boundaries() {
     for input in [
         "2024-05-01",
         "2024-05-01 10:30:00",
+        "05/01/2024 10:30",
+        "15-01-2024 09:05",
+        "31/12/2024 23:59:59",
+        "2024.05.01 10:30",
+        "2024/5/1",
+        "2023 2024 2025",
+        "100 200 300",
+        "GPS 52.3702 4.8952",
+        "GPS 52.3702 4.89521",
+        "Sales 120 450 980 units",
+        "ISBN 978-3-16-148410-0",
         "1700000000",
         "3.1415926535",
         "-122.4194155",
@@ -398,7 +417,7 @@ fn pii_scrub_adjacent_numbers_and_boundaries() {
         "4111 1111 1111 1112",
         "123456783",
     ] {
-        assert_eq!(replace(input), input);
+        assert_eq!(replace(input), input, "{input}");
     }
     for (header, raw) in [
         ("card number", "4111111111111112"),
@@ -517,7 +536,7 @@ fn pii_scrub_failed_readback_allows_retry() {
 
 #[test]
 fn pii_scrub_rollback_preserves_replacements() {
-    for case in ["temp", "directory", "cancel"] {
+    for case in ["temp", "modified", "directory", "cancel"] {
         let (_dir, input, output) = fixture();
         fs::create_dir(&output).unwrap();
         fs::write(output.join(".DS_Store"), "metadata").unwrap();
@@ -532,7 +551,7 @@ fn pii_scrub_rollback_preserves_replacements() {
                 return;
             }
             match (case, event.files_done) {
-                ("temp", 0) => {
+                ("temp" | "modified", 0) => {
                     foreign = fs::read_dir(&output)
                         .unwrap()
                         .map(|e| e.unwrap().path())
@@ -543,7 +562,9 @@ fn pii_scrub_rollback_preserves_replacements() {
                                 .starts_with(".scrub-")
                         })
                         .unwrap();
-                    fs::remove_file(&foreign).unwrap();
+                    if case == "temp" {
+                        fs::remove_file(&foreign).unwrap();
+                    }
                     fs::write(&foreign, "unrelated").unwrap();
                 }
                 ("directory", 1) => {
@@ -576,6 +597,17 @@ fn pii_scrub_rollback_preserves_replacements() {
             );
         }
     }
+}
+
+#[test]
+fn pii_scrub_exports_many_staged_files() {
+    let (_dir, input, output) = fixture();
+    for i in 0..80 {
+        fs::write(input.join(format!("{i}.txt")), "Name: Jane Doe").unwrap();
+    }
+    let receipt = run(preview(&[input], &output, Default::default(), &[]).unwrap());
+    assert_eq!(receipt.files_processed, 80);
+    assert_eq!(fs::read_dir(output).unwrap().count(), 80);
 }
 
 #[test]
@@ -697,6 +729,33 @@ fn pii_scrub_numeric_parquet_keeps_measurements_and_nulls() {
             .value(0),
         4111111111111111
     );
+}
+
+#[test]
+fn pii_scrub_xlsx_first_column_drop_skips_single_sheet() {
+    let (_dir, input, output) = fixture();
+    fs::write(
+        input.join("single.xlsx"),
+        include_bytes!("../../tests/fixtures/office-public/57362.xlsx"),
+    )
+    .unwrap();
+    let prepare = |policy| preview(std::slice::from_ref(&input), &output, policy, &[]).unwrap();
+    let initial = prepare(Default::default());
+    assert_eq!(initial.preview.detected_columns[0].name, "Column1");
+    let key = initial.preview.detected_columns[0].column_key.clone();
+    let plan = prepare(PiiScrubPolicy {
+        column_actions: BTreeMap::from([(key, Action::Drop)]),
+        ..Default::default()
+    });
+    assert_eq!(plan.preview.files_skipped, 1);
+    assert!(plan
+        .preview
+        .warnings
+        .iter()
+        .any(|w| w.contains("column deletion is unsupported")));
+    let result = plan.run("test".into(), &AtomicBool::new(false), &mut |_| {});
+    assert_eq!(result.files_skipped, 1);
+    assert!(!output.exists());
 }
 
 #[test]
@@ -892,6 +951,20 @@ fn pii_scrub_library_and_preview_bounds() {
 }
 
 #[test]
+fn pii_scrub_readback_ignores_placeholder_and_numeric_collisions() {
+    let (_dir, input, output) = fixture();
+    fs::write(input.join("values.csv"),
+        "email,notes,phone,status,id,zip,street number,qty,name,month\nN/A,N/A,unknown,unknown,10115,10115,12,12,May,May\n"
+    ).unwrap();
+    let receipt = run(preview(&[input], &output, Default::default(), &[]).unwrap());
+    assert_eq!(receipt.files_processed, 1);
+    let csv = fs::read_to_string(output.join("dataset-000001.csv")).unwrap();
+    assert!(csv.contains(
+        "[EMAIL_001],N/A,[PHONE_001],unknown,10115,[ADDRESS_001],[ADDRESS_002],12,[PERSON_001],May"
+    ));
+}
+
+#[test]
 fn pii_scrub_readback_checks_raw_values_even_without_a_hint() {
     let (_dir, input, output) = fixture();
     fs::write(input.join("names.csv"), "Name,Details\nJane Doe,Jane Doe\n").unwrap();
@@ -1014,7 +1087,8 @@ fn pii_scrub_council_numeric_cases() {
 fn pii_scrub_readback_word_boundaries() {
     let mut detector = Detector::new(&Default::default()).unwrap();
     for raw in [
-        "Mark", "May", "1011", "Li", "none", "-", "/", "Jane Doe", "Robert",
+        "Mark", "May", "1011", "Li", "none", "-", "/", "Jane Doe", "Robert", "N/A", "NA",
+        "Unknown", "null", "A",
     ] {
         detector.replace(raw, Some(detect::PERSON), false, |_, _, _| {});
     }
@@ -1022,6 +1096,14 @@ fn pii_scrub_readback_word_boundaries() {
     for value in [
         "Marketing",
         "report for May",
+        "May",
+        "1011",
+        "none",
+        "N/A",
+        "NA",
+        "Unknown",
+        "null",
+        "A",
         "9101142",
         "Library",
         "none of the above",

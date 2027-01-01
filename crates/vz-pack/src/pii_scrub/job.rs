@@ -53,12 +53,31 @@ struct Directory {
 
 struct Staged {
     index: usize,
-    file: File,
+    id: (u64, u64),
     temp: String,
     published: Option<String>,
     kept: BTreeSet<usize>,
     hints: BTreeMap<usize, Kind>,
     hash: String,
+}
+
+impl Staged {
+    fn reopen(&self, dir: &File, name: &str, check: &dyn Fn() -> Result<()>) -> Result<File> {
+        let mut file = File::from(at::openat(
+            dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Permissions::empty(),
+        )?);
+        ensure!(identity(&file)? == self.id, "Staged file changed");
+        let (_, hash) = crate::hash_reader(&mut file, check)?;
+        ensure!(
+            hash == self.hash && owns(dir, name, self.id),
+            "Staged file changed"
+        );
+        file.rewind()?;
+        Ok(file)
+    }
 }
 
 impl Directory {
@@ -110,15 +129,15 @@ impl Directory {
     ) -> Result<Option<Pass<'a>>> {
         self.check()?;
         let temp = format!(".scrub-{}", uuid::Uuid::new_v4());
-        let file = at::openat(
+        let mut file = File::from(at::openat(
             &self.file,
             &temp,
-            OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::RDWR | OFlags::CLOEXEC,
+            OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::WRONLY | OFlags::CLOEXEC,
             Permissions::from_raw_mode(0o600),
-        )?;
+        )?);
         self.files.push(Staged {
             index,
-            file: file.into(),
+            id: identity(&file)?,
             temp,
             published: None,
             kept: BTreeSet::new(),
@@ -126,39 +145,36 @@ impl Directory {
             hash: String::new(),
         });
         let item = self.files.last_mut().unwrap();
-        let mut output = Output::new(&mut item.file);
-        if let Err(error) = pass.process_source(source, &mut output) {
+        let mut output = Output::new(&mut file);
+        let result = pass
+            .process_source(source, &mut output)
+            .and_then(|_| output.flush().map_err(Into::into));
+        item.hash = format!("{:x}", output.hash.finalize());
+        drop(file);
+        if let Err(error) = result {
             if error.downcast_ref::<std::io::Error>().is_some()
                 || access_error(&error) == "insufficient_disk_space"
             {
                 return Err(error);
             }
-            ensure!(
-                owns(&self.file, &item.temp, &item.file),
-                "Staged file changed"
-            );
+            item.reopen(&self.file, &item.temp, &|| Ok(()))?;
             at::unlinkat(&self.file, &item.temp, AtFlags::empty())?;
             self.files.pop();
             return Ok(None);
         }
-        output.flush()?;
-        item.hash = format!("{:x}", output.hash.finalize());
         item.kept = std::mem::take(&mut pass.kept);
         item.hints = std::mem::take(&mut pass.hints);
         Ok(Some(pass))
     }
 
-    fn publish(&mut self, index: usize, target: &str) -> Result<()> {
+    fn publish(&mut self, index: usize, target: &str, cancel: &AtomicBool) -> Result<()> {
         self.check()?;
         let item = &mut self.files[index];
-        ensure!(
-            owns(&self.file, &item.temp, &item.file),
-            "Staged file changed"
-        );
+        let _file = item.reopen(&self.file, &item.temp, &|| check(cancel))?;
         at::linkat(&self.file, &item.temp, &self.file, target, AtFlags::empty())?;
         item.published = Some(target.to_owned());
         ensure!(
-            owns(&self.file, target, &item.file) && owns(&self.file, &item.temp, &item.file),
+            owns(&self.file, target, item.id) && owns(&self.file, &item.temp, item.id),
             "Published file changed"
         );
         at::unlinkat(&self.file, &item.temp, AtFlags::empty())?;
@@ -166,11 +182,11 @@ impl Directory {
     }
 }
 
-fn owns(dir: &File, name: impl rustix::path::Arg, file: &File) -> bool {
+fn owns(dir: &File, name: impl rustix::path::Arg, id: (u64, u64)) -> bool {
     let Ok(stat) = at::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) else {
         return false;
     };
-    identity(file).is_ok_and(|id| id == (stat.st_dev as u64, stat.st_ino))
+    id == (stat.st_dev as u64, stat.st_ino)
 }
 
 impl Drop for Directory {
@@ -180,14 +196,14 @@ impl Drop for Directory {
         }
         for item in &self.files {
             for name in std::iter::once(&item.temp).chain(item.published.iter()) {
-                if owns(&self.file, name, &item.file) {
+                if item.reopen(&self.file, name, &|| Ok(())).is_ok() {
                     let _ = at::unlinkat(&self.file, name, AtFlags::empty());
                 }
             }
         }
         if let Some(parent) = &self.created_parent {
             let name = self.path.file_name().unwrap();
-            if owns(parent, name, &self.file) {
+            if owns(parent, name, self.id) {
                 let _ = at::unlinkat(parent, name, AtFlags::REMOVEDIR);
             }
         }
@@ -203,16 +219,10 @@ struct Job<'a> {
 }
 
 impl Prepared {
-    pub fn update_policy(&mut self, policy: PiiScrubPolicy) -> Result<(), String> {
-        if self.policy.neutralize_filenames != policy.neutralize_filenames {
-            return Err("Refresh the preview after changing filename settings".into());
+    pub fn check_policy(&self, policy: &PiiScrubPolicy) -> Result<(), String> {
+        if &self.policy != policy {
+            return Err("policy_changed_refresh_preview".into());
         }
-        self.required_bytes = self
-            .scope
-            .sources
-            .iter()
-            .fold(0u64, |total, source| total.saturating_add(source.size));
-        self.policy = policy;
         Ok(())
     }
 
@@ -355,23 +365,20 @@ impl Job<'_> {
         let mut pairs = BTreeMap::new();
         detector.prepare_readback()?;
         dir.check()?;
-        for item in &mut dir.files {
+        for item in &dir.files {
             check(self.cancel)?;
             let source = &scope.sources[item.index];
-            item.file.rewind()?;
-            let (_, hash) = crate::hash_reader(&mut item.file, &|| check(self.cancel))?;
-            ensure!(hash == item.hash, "Staged output changed");
-            item.file.rewind()?;
+            let mut file = item.reopen(&dir.file, &item.temp, &|| check(self.cancel))?;
             let mut pass = Pass::new(&mut detector, policy, source, self.cancel, 0);
             pass.verify = true;
             pass.kept.clone_from(&item.kept);
             pass.hints.clone_from(&item.hints);
             if source.kind == "csv" {
-                let separator = formats::delimiter(&mut item.file)?;
-                pass.csv(&mut item.file, separator, std::io::sink())?;
+                let separator = formats::delimiter(&mut file)?;
+                pass.csv(&mut file, separator, std::io::sink())?;
             } else {
                 let mut data = Vec::new();
-                item.file.read_to_end(&mut data)?;
+                file.read_to_end(&mut data)?;
                 pass.process(data)?;
             }
             self.receipt.remaining_leaks_count += pass.leaks;
@@ -385,7 +392,7 @@ impl Job<'_> {
                 ));
                 anyhow::bail!("Readback detected remaining PII");
             }
-            pairs.insert(&source.label, hash);
+            pairs.insert(&source.label, &item.hash);
             self.progress.files_done += 1;
             (self.emit)(&self.progress);
         }
@@ -395,20 +402,20 @@ impl Job<'_> {
         (self.emit)(&self.progress);
         for index in 0..dir.files.len() {
             check(self.cancel)?;
-            dir.publish(index, &scope.sources[dir.files[index].index].label)?;
+            dir.publish(
+                index,
+                &scope.sources[dir.files[index].index].label,
+                self.cancel,
+            )?;
             self.progress.files_done += 1;
             (self.emit)(&self.progress);
         }
         check(self.cancel)?;
         dir.check()?;
-        for item in &mut dir.files {
-            ensure!(
-                owns(&dir.file, item.published.as_ref().unwrap(), &item.file),
-                "Published file changed"
-            );
-            item.file.rewind()?;
-            let (_, hash) = crate::hash_reader(&mut item.file, &|| check(self.cancel))?;
-            ensure!(hash == item.hash, "Published file changed");
+        for item in &dir.files {
+            item.reopen(&dir.file, item.published.as_ref().unwrap(), &|| {
+                check(self.cancel)
+            })?;
         }
         dir.check()?;
         self.receipt.output_manifest_sha256 = output_hash;

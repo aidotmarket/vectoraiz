@@ -453,11 +453,15 @@ impl Pass<'_> {
         let header = &reference[letters.len()..] == "1";
         let index = headers.len();
         let identity = format!("{sheet}/{letters}");
-        let (index, action, hint) = *headers.entry(identity.clone()).or_insert_with(|| {
+        if let std::collections::btree_map::Entry::Vacant(entry) = headers.entry(identity.clone()) {
             let name = if header { value } else { letters };
-            (index, self.column(name, index, &identity), self.hint(index))
-        });
-        ensure!(action != Action::Drop, XLSX_DROP);
+            ensure!(
+                self.column_action(name, &identity) != Action::Drop,
+                XLSX_DROP
+            );
+            entry.insert((index, self.column(name, index, &identity), self.hint(index)));
+        }
+        let (index, action, hint) = headers[&identity];
         if action == Action::Keep {
             return Ok(value.into());
         }

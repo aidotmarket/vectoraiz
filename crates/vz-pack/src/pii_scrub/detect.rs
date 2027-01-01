@@ -348,7 +348,8 @@ impl Detector {
             }
         }
         let groups = GROUP.find_iter(text).collect::<Vec<_>>();
-        cards(text, &groups, &mut protected);
+        let excluded = nonphones(text);
+        cards(text, &groups, &excluded, &mut protected);
         for captures in SSN.captures_iter(text) {
             let m = captures.get(1).unwrap();
             if national(m.as_str(), true) {
@@ -386,7 +387,7 @@ impl Detector {
                 }
             }
         }
-        numbers(text, hint, &groups, &mut protected);
+        numbers(text, hint, &groups, &excluded, &mut protected);
         let mut blocks = Vec::new();
         for pattern in &self.block {
             blocks.extend(pattern.find_iter(text).map(|m| m.range()));
@@ -425,9 +426,30 @@ impl Detector {
                 reserve(&mut protected, start..start + trimmed.len(), Some(kind));
             }
         }
+        // Only detector and blocklist matches, plus names supplied by a
+        // person column, can establish a raw value for cross-cell readback.
+        if !readback {
+            for (&start, &(end, kind)) in &protected {
+                if kind.is_some() {
+                    self.originals.insert(text[start..end].to_owned());
+                }
+            }
+        }
         if let Some(kind) = hint {
             let kind = if kind == SSN_COLUMN { ID } else { kind };
             label_spans(text, &mut protected, 0..text.len(), kind);
+            if !readback && kind == PERSON {
+                let name = text.trim();
+                if name.chars().count() >= 2
+                    && name.chars().any(char::is_alphabetic)
+                    && !matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "n/a" | "na" | "unknown" | "none" | "null" | "may"
+                    )
+                {
+                    self.originals.insert(name.to_owned());
+                }
+            }
         }
         if readback {
             // A term token glued to an otherwise ambiguous number can leave a
@@ -471,9 +493,6 @@ impl Detector {
             let after = if readback {
                 String::new()
             } else {
-                if original.chars().any(char::is_alphanumeric) {
-                    self.originals.insert(original.to_owned());
-                }
                 self.replacement(kind, original)
             };
             found(kind, original, &after);
@@ -488,9 +507,36 @@ impl Detector {
 
 static GROUP: LazyLock<Regex> = LazyLock::new(|| regex(r"\+?\(?[0-9]+\)?"));
 
+fn nonphones(text: &str) -> BTreeMap<usize, usize> {
+    static DATE: LazyLock<Regex> = LazyLock::new(|| {
+        regex(
+            r"\b(?:[0-9]{1,2}[/-][0-9]{1,2}[/-][0-9]{4}|[0-9]{4}[./-][0-9]{1,2}[./-][0-9]{1,2})(?:[ T][0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?)?\b",
+        )
+    });
+    static ISBN: LazyLock<Regex> =
+        LazyLock::new(|| regex(r"(?i)\bISBN(?:-1[03])?\s*[:=]?\s*(?:[0-9][ -]?){9,12}[0-9X]\b"));
+    static COORDINATES: LazyLock<Regex> =
+        LazyLock::new(|| regex(r"\b[0-9]+\.[0-9]+ [+-]?[0-9]+\.[0-9]+\b"));
+    let mut excluded = BTreeMap::new();
+    for pattern in [&*DATE, &*ISBN, &*COORDINATES] {
+        for m in pattern.find_iter(text) {
+            excluded.insert(m.start(), m.end());
+        }
+    }
+    excluded
+}
+
+fn overlaps(excluded: &BTreeMap<usize, usize>, start: usize, end: usize) -> bool {
+    excluded
+        .range(..end)
+        .next_back()
+        .is_some_and(|(_, &to)| to > start)
+}
+
 fn cards(
     text: &str,
     groups: &[regex::Match<'_>],
+    excluded: &BTreeMap<usize, usize>,
     spans: &mut BTreeMap<usize, (usize, Option<Kind>)>,
 ) {
     // Prefer a complete four-group card over a coincidental Luhn match
@@ -516,7 +562,7 @@ fn cards(
             }
             fours &= size == 4;
             end = group.end();
-            if digits >= 13 && card(&text[start..end]) {
+            if digits >= 13 && !overlaps(excluded, start, end) && card(&text[start..end]) {
                 let priority = if digits == 16 && (fours || end == first.end()) {
                     0
                 } else {
@@ -536,6 +582,7 @@ fn numbers(
     text: &str,
     hint: Option<Kind>,
     groups: &[regex::Match<'_>],
+    excluded: &BTreeMap<usize, usize>,
     spans: &mut BTreeMap<usize, (usize, Option<Kind>)>,
 ) {
     static IBAN_START: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)\b[A-Z]{2}[0-9]{2}"));
@@ -545,9 +592,6 @@ fn numbers(
         regex(
             r"(?i)(?:tel(?:ephone)?|phone(?:[ _-]+number)?|mobile|telefoon|mobiel|tél|fax)\s*[:=]?\s*$",
         )
-    });
-    static DATE: LazyLock<Regex> = LazyLock::new(|| {
-        regex(r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[ T][0-9]{2}:[0-9]{2}(?::[0-9]{2})?)?\b")
     });
     for start in IBAN_START.find_iter(text) {
         let tail = &text[start.start()..];
@@ -563,10 +607,6 @@ fn numbers(
                 reserve(spans, start.start()..start.start() + end, Some(IBAN));
             }
         }
-    }
-    let mut excluded = BTreeMap::new();
-    for m in DATE.find_iter(text) {
-        excluded.insert(m.start(), m.end());
     }
     let mut invalid_card_end = 0;
     for (i, first) in groups.iter().enumerate() {
@@ -600,34 +640,44 @@ fn numbers(
         let prefix = &text[..start];
         let offset = prefix.char_indices().rev().nth(63).map_or(0, |(i, _)| i);
         let labelled = hint == Some(PHONE) || LABEL.is_match(&prefix[offset..]);
-        let prefixed = first.as_str().starts_with(['+', '(']);
+        let prefixed = first.as_str().starts_with(['+', '(']) || first.as_str().starts_with("00");
+        // Resolve a repeated grouping before choosing the longest span, even
+        // when a label would otherwise permit a longer international number.
+        if let Some(&(boundary, _, count)) = candidates.iter().find(|&&(end, n, count)| {
+            (9..=15).contains(&n)
+                && groups
+                    .get(i + count)
+                    .is_some_and(|next| &text[end..next.start()] == " ")
+                && groups.get(i + count..i + 2 * count).is_some_and(|next| {
+                    next.iter().zip(&sizes).all(|(group, &size)| {
+                        group.as_str().bytes().filter(u8::is_ascii_digit).count() == size
+                    })
+                })
+        }) {
+            candidates.retain(|&(end, _, _)| end <= boundary);
+            sizes.truncate(count);
+        }
         if !labelled && !prefixed {
             if start < invalid_card_end {
                 continue;
             }
-            if sizes.starts_with(&[4, 4, 4, 4]) {
-                invalid_card_end = groups[i + 3].end();
+            let list = sizes.len() >= 3
+                && matches!(sizes[0], 3 | 4)
+                && sizes.iter().all(|&size| size == sizes[0])
+                && !text[start..end].contains(['-', '.', '/']);
+            if list || sizes.starts_with(&[4, 4, 4, 4]) {
+                invalid_card_end = end;
                 continue;
-            }
-            // Adjacent domestic numbers can be separated by the same space
-            // used within each number. Preserve a repeated grouping.
-            if sizes.starts_with(&[2, 2, 2, 2, 2]) {
-                candidates.retain(|&(_, _, count)| count <= 5);
             }
         }
         for &(end, n, count) in candidates.iter().rev() {
-            if n > 15
-                || excluded
-                    .range(..end)
-                    .next_back()
-                    .is_some_and(|(_, &to)| to > start)
-            {
+            if n > 15 || overlaps(excluded, start, end) {
                 continue;
             }
             let parts = &sizes[..count];
-            let single_decimal = count == 2 && text[start..end].contains('.');
+            let decimal = count == 2 && text[start..end].contains('.');
             let grouped = count >= 2
-                && !single_decimal
+                && !decimal
                 && ((9..=12).contains(&n)
                     || (n >= 13
                         && count >= 3

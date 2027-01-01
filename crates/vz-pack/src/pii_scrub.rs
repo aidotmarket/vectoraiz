@@ -38,7 +38,7 @@ pub enum Action {
     Keep,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PiiScrubPolicy {
     pub mode: Mode,
@@ -233,7 +233,18 @@ impl<'a> Pass<'a> {
     }
 
     fn hint(&self, index: usize) -> Option<Kind> {
-        self.hints.get(&(index - self.dropped as usize)).copied()
+        let index = index.checked_sub(self.dropped as usize)?;
+        self.hints.get(&index).copied()
+    }
+
+    fn column_action(&self, name: &str, identity: &str) -> Action {
+        let key = format!("{}:{identity}", self.label);
+        self.policy
+            .column_actions
+            .get(&key)
+            .or_else(|| self.policy.column_actions.get(name))
+            .copied()
+            .unwrap_or_default()
     }
 
     fn column(&mut self, name: &str, index: usize, identity: &str) -> Action {
@@ -245,13 +256,7 @@ impl<'a> Pass<'a> {
             };
         }
         let key = format!("{}:{identity}", self.label);
-        let action = self
-            .policy
-            .column_actions
-            .get(&key)
-            .or_else(|| self.policy.column_actions.get(name))
-            .copied()
-            .unwrap_or_default();
+        let action = self.column_action(name, identity);
         self.preview.detected_columns.push(DetectedColumn {
             column_key: key,
             file_kind: self.kind.into(),

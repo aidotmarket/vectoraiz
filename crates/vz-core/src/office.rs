@@ -2051,7 +2051,11 @@ fn filter_media(input: &[u8], name: &str) -> Result<(Vec<u8>, Vec<Removal>)> {
     };
     let mut reader = image::ImageReader::with_format(Cursor::new(&output), format);
     let mut limits = image::Limits::default();
-    limits.max_alloc = None;
+    limits.max_alloc = Some(
+        (output.len() as u64)
+            .saturating_mul(100)
+            .clamp(64 * 1024 * 1024, 256 * 1024 * 1024),
+    );
     reader.limits(limits);
     reader
         .decode()
@@ -3014,6 +3018,23 @@ fn validate_references(root: &Node, part: &str, ids: Option<&BTreeSet<String>>) 
 #[cfg(test)]
 mod media_tests {
     use super::*;
+    #[test]
+    fn png_declaring_huge_dimensions_exceeds_decode_limit() {
+        let mut encoded = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(1, 1)
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .unwrap();
+        let mut png = encoded.into_inner();
+        // Valid RGB8 IHDR and CRC for 65536 x 65536 pixels.
+        png[16..24].copy_from_slice(&[0, 1, 0, 0, 0, 1, 0, 0]);
+        png[29..33].copy_from_slice(&0xe3e6a7b4u32.to_be_bytes());
+        let error = filter_media(&png, "image.png").unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<image::ImageError>(),
+            Some(image::ImageError::Limits(_))
+        ));
+    }
+
     #[test]
     fn png_icc_profile_is_removed_and_pixels_survive() {
         let image = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(

@@ -240,7 +240,7 @@ pub(super) fn pii_scrub_run<R: Runtime>(
         return Err("Refresh the preview".into());
     }
     if let Some(policy) = policy {
-        jobs.preview.as_mut().unwrap().update_policy(policy)?;
+        jobs.preview.as_ref().unwrap().check_policy(&policy)?;
     }
     let prepared = jobs.preview.take().unwrap();
     let job_id = uuid::Uuid::new_v4().to_string();
@@ -378,6 +378,41 @@ pub(super) async fn file_preview<R: Runtime>(
 mod tests {
     use super::*;
     use tauri::Listener;
+
+    #[test]
+    fn pii_scrub_worker_refuses_changed_preview_policy() {
+        let app = tauri::test::mock_builder()
+            .manage(PiiJobs::default())
+            .build(crate::test_context())
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("test.txt");
+        std::fs::write(&file, "fixture").unwrap();
+        let output = root.join("output");
+        let plan = pii_scrub::preview(&[file], &output, Default::default(), &[]).unwrap();
+        let id = plan.preview.preview_id.clone();
+        let state = app.state::<PiiJobs>();
+        state.0.lock().unwrap().preview = Some(plan);
+        let changed = PiiScrubPolicy {
+            blocklist_terms: vec!["fixture".into()],
+            ..Default::default()
+        };
+        let result = pii_scrub_run(app.handle().clone(), id, Some(changed));
+        assert_eq!(
+            result.err().as_deref(),
+            Some("policy_changed_refresh_preview")
+        );
+        let jobs = state.0.lock().unwrap();
+        assert!(jobs.active.is_none());
+        assert!(jobs
+            .preview
+            .as_ref()
+            .unwrap()
+            .check_policy(&Default::default())
+            .is_ok());
+        assert!(!output.exists());
+    }
 
     #[test]
     fn pii_scrub_worker_resolution_does_not_authorize_preview() {

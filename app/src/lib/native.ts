@@ -87,9 +87,11 @@ export async function resolvePaths(paths: string[]): Promise<Resolution> {
   };
 }
 
-export async function pickPaths(kind: "folder" | "files") {
-  if (kind === "folder") {
-    const result = await tauriInvoke<{ path: string | null } | string | null>("pii_pick_folder");
+export async function pickPaths(kind: "folder" | "output" | "files") {
+  if (kind !== "files") {
+    const command = kind === "output" ? "pii_pick_output_folder" : "pii_pick_folder";
+    const result = await tauriInvoke<{ path: string | null } | string | null>(command);
+    if (result === null) return [];
     const path = typeof result === "string" ? result : result?.path;
     if (path === undefined) throw new Error("Folder choice is not available in this version");
     return path ? [path] : [];

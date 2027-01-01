@@ -278,7 +278,6 @@ fn metadata_document(
             _ => (),
         }
     }
-    out.expanded_bytes = input.len() as u64 + STRUCTURAL_GUARD.with(|state| state.borrow().0);
     out.parts = doc.objects.len();
     walk(
         &Object::Dictionary(doc.trailer.clone()),
@@ -289,28 +288,41 @@ fn metadata_document(
     )?;
     let (decoded_ids, content_ids) = decoded_stream_ids(&doc)?;
     let mut expanded = STRUCTURAL_GUARD.with(|state| state.borrow().0);
-    let mut encoded = STRUCTURAL_GUARD.with(|state| state.borrow().3);
+    let structural_encoded = STRUCTURAL_GUARD.with(|state| state.borrow().3);
+    let mut amplification = stream_expansion(expanded, structural_encoded);
+    // Only streams eligible for decoding contribute to the document ratio.
+    // Unused images and unrelated input bytes cannot subsidize expansion.
+    let encoded =
+        decoded_ids
+            .iter()
+            .fold(structural_encoded, |total, id| match doc.objects.get(id) {
+                Some(Object::Stream(stream)) if !stream.dict.has_type(b"ObjStm") => {
+                    total.saturating_add(stream.content.len() as u64)
+                }
+                _ => total,
+            });
+    let ratio_limit = encoded.saturating_mul(crate::parsers::MAX_RATIO);
     let mut receipts = BTreeMap::new();
     for (id, object) in &doc.objects {
         let at = format!("pdf/object[{}:{}]", id.0, id.1);
         walk(object, &at, 0, &doc, out)?;
         if let Object::Stream(stream) = object {
-            let decoded = if decoded_ids.contains(id) {
-                let size = decoded_size(stream, &at)?;
+            if decoded_ids.contains(id) {
+                let raw = stream.content.len() as u64;
+                let max = ratio_limit
+                    .saturating_sub(expanded)
+                    .min(raw.saturating_add(DOCUMENT_BYTES.saturating_sub(amplification)));
+                let size = decoded_size(stream, &at, max)?;
                 receipts.insert(*id, size);
                 if !stream.dict.has_type(b"ObjStm") {
                     expanded += size;
-                    encoded += stream.content.len() as u64;
+                    amplification += stream_expansion(size, raw);
                 }
-                size
-            } else {
-                stream.content.len() as u64
-            };
-            out.expanded_bytes += decoded;
+            }
         }
     }
     ensure!(
-        expanded <= encoded.saturating_mul(100),
+        expanded <= ratio_limit,
         "PROJECTION_EXPANSION_RATIO_EXCEEDED: decoded PDF document (100:1)"
     );
     let pages = doc
@@ -324,7 +336,7 @@ fn metadata_document(
     let mut actual_pages = BTreeSet::new();
     let mut validation = FormValidation {
         receipts: &receipts,
-        expanded_bytes: out.expanded_bytes,
+        expanded_bytes: amplification,
         consumed: BTreeSet::new(),
         active: BTreeSet::new(),
         memo: BTreeMap::new(),
@@ -384,8 +396,14 @@ fn metadata_document(
         count: 0,
         bytes: validation.expanded_bytes,
     })?;
-    out.expanded_bytes = invocations.bytes;
+    out.expanded_bytes = (input.len() as u64).saturating_add(invocations.bytes);
     Ok((doc, count, actual_pages))
+}
+
+// The input already contains the encoded streams. Only their net growth
+// and subsequent decodes consume the amplification budget.
+fn stream_expansion(decoded: u64, encoded: u64) -> u64 {
+    decoded.saturating_sub(encoded)
 }
 
 // PDFium uses U+0002 for a removed line-end hyphen: join the word.
@@ -433,7 +451,12 @@ fn referenced_objects(object: &Object, referenced: &mut BTreeSet<u32>, depth: us
     Ok(())
 }
 
-fn decoded_size(stream: &lopdf::Stream, at: &str) -> Result<u64> {
+fn structural_size(stream: &lopdf::Stream, at: &str) -> Result<u64> {
+    let max = (stream.content.len() as u64).saturating_mul(crate::parsers::MAX_RATIO);
+    decoded_size(stream, at, max)
+}
+
+fn decoded_size(stream: &lopdf::Stream, at: &str, max: u64) -> Result<u64> {
     let filters = match stream.dict.get(b"Filter") {
         Err(_) | Ok(Object::Null) => Vec::new(),
         Ok(Object::Name(name)) => vec![name.as_slice()],
@@ -490,7 +513,6 @@ fn decoded_size(stream: &lopdf::Stream, at: &str) -> Result<u64> {
                         );
                     }
                 }
-                let max = (stream.content.len() as u64).saturating_mul(crate::parsers::MAX_RATIO);
                 let mut decoder =
                     flate2::read::ZlibDecoder::new(encoded).take(max.saturating_add(1));
                 let decoded = std::io::copy(&mut decoder, &mut std::io::sink())
@@ -948,14 +970,21 @@ fn form_content(
     guarded_content(doc, id, validation)
 }
 
-fn charge_first_invocation(id: lopdf::ObjectId, validation: &mut FormValidation<'_>) -> Result<()> {
+fn charge_first_invocation(
+    id: lopdf::ObjectId,
+    encoded: u64,
+    validation: &mut FormValidation<'_>,
+) -> Result<()> {
     if validation.invoked.insert(id) {
-        validation.expanded_bytes = validation.expanded_bytes.saturating_sub(
-            *validation
-                .receipts
-                .get(&id)
-                .context("PROJECTION_PDF_STREAM_UNACCOUNTED")?,
-        );
+        let decoded = *validation
+            .receipts
+            .get(&id)
+            .context("PROJECTION_PDF_STREAM_UNACCOUNTED")?;
+        // The invocation accounts for this stream in full. Remove just its
+        // contribution to initial growth, preserving other streams' charges.
+        validation.expanded_bytes = validation
+            .expanded_bytes
+            .saturating_sub(stream_expansion(decoded, encoded));
     }
     Ok(())
 }
@@ -1693,7 +1722,7 @@ fn validate_form_operations<'a>(
                 depth + 1,
                 validation,
             )?;
-            charge_first_invocation(form_id, validation)?;
+            charge_first_invocation(form_id, stream.content.len() as u64, validation)?;
             result.actual_text |= child.actual_text;
             result.cost.add(FormCost {
                 count: 1,
@@ -1779,7 +1808,7 @@ fn guard_object_stream(
 ) -> Option<(lopdf::ObjectId, Object)> {
     if let Object::Stream(stream) = object {
         if stream.dict.has_type(b"ObjStm") {
-            let result = decoded_size(stream, "pdf/object-stream").and_then(|size| {
+            let result = structural_size(stream, "pdf/object-stream").and_then(|size| {
                 STRUCTURAL_GUARD.with(|state| {
                     let mut state = state.borrow_mut();
                     state.0 += size;
@@ -1913,7 +1942,7 @@ fn preflight_structural_streams(input: &[u8]) -> Result<(u64, u64)> {
                 .context("PROJECTION_PDF_MALFORMED: xref stream length")?;
             let stream = lopdf::Stream::new(dict.clone(), input[pos..end].to_vec());
             encoded += stream.content.len() as u64;
-            expanded += decoded_size(&stream, "pdf/xref-preflight")?;
+            expanded += structural_size(&stream, "pdf/xref-preflight")?;
             ensure!(
                 expanded <= (input.len() as u64).saturating_mul(100),
                 "PROJECTION_EXPANSION_RATIO_EXCEEDED: xref streams (100:1)"
@@ -2021,10 +2050,7 @@ mod character_tests {
             assert!(validation
                 .invoked
                 .contains(&if font_resources { form } else { page_form }));
-            assert_eq!(
-                validation.expanded_bytes,
-                if font_resources { 97 } else { 96 }
-            );
+            assert_eq!(validation.expanded_bytes, 100);
         }
     }
 
@@ -2280,16 +2306,27 @@ mod character_tests {
     }
 
     #[test]
+    fn initial_pdf_bytes_do_not_consume_repeat_decode_budget() {
+        let input = super::DOCUMENT_BYTES + 1;
+        assert_eq!(super::stream_expansion(input, input), 0);
+        assert_eq!(super::stream_expansion(input + 42, input), 42);
+        assert_eq!(super::stream_expansion(1, input), 0);
+    }
+
+    #[test]
     fn repeat_decode_budget_is_checked_before_allocating() {
         let mut doc = lopdf::Document::new();
         let stream = lopdf::Stream::new(lopdf::dictionary! {}, b"q Q".to_vec());
-        let size = super::decoded_size(&stream, "test").unwrap();
+        let size = super::decoded_size(&stream, "test", super::DOCUMENT_BYTES).unwrap();
         let id = doc.add_object(stream);
         let alias = doc.add_object(lopdf::Object::Reference(id));
         let receipts = [(id, size)].into_iter().collect();
         let mut validation = super::FormValidation {
             receipts: &receipts,
-            expanded_bytes: super::DOCUMENT_BYTES,
+            expanded_bytes: super::stream_expansion(
+                super::DOCUMENT_BYTES + size,
+                super::DOCUMENT_BYTES + size,
+            ),
             consumed: Default::default(),
             active: Default::default(),
             memo: Default::default(),
@@ -2302,6 +2339,8 @@ mod character_tests {
             super::guarded_content(&doc, alias, &mut validation).unwrap(),
             b"q Q"
         );
+        assert_eq!(validation.expanded_bytes, 0);
+        validation.expanded_bytes = super::DOCUMENT_BYTES;
         let error = super::guarded_content(&doc, id, &mut validation).unwrap_err();
         assert!(error
             .to_string()

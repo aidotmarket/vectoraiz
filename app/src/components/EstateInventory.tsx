@@ -205,7 +205,7 @@ export function EstateInventory() {
           onClick={() => setRoots(values => values.filter((_, i) => i !== index))}>Remove folder {index + 1}</button>}
       </div>)}
       <div className="actions">
-      <button type="button" disabled={roots.length >= 32 || busy}
+      <button type="button" disabled={busy}
         onClick={() => setRoots(values => [...values, ""])}>Add a folder</button>
       <button type="submit" className="primary" disabled={!roots.some(root => root.trim()) || busy}>{starting ? "Starting…" : "Start inventory"}</button>
       </div>

@@ -27,7 +27,9 @@ export function usePicker(onChoose: (path: string) => void, acceptDrops: boolean
         const { resolved, rejected } = await resolvePaths(selection);
         if (rejected.length || !resolved.length) {
           setMessage([...rejected.map((item) => `${item.path} — ${item.reason}`), accessHelp].join("\n"));
-        } else if (kind === "files" || selection.length !== 1 || resolved.length !== 1) {
+        } else if (kind === "files") {
+          setMessage("Choose the folder containing your files. Individual files cannot be indexed separately.");
+        } else if (selection.length !== 1 || resolved.length !== 1) {
           setMessage(folderOnly);
         } else {
           setFallback(false);

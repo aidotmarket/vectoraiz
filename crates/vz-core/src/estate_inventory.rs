@@ -670,10 +670,7 @@ pub fn open_inventory_source(
 }
 
 fn check_inventory_roots(roots: &[PathBuf], excluded: Option<DirectoryId>) -> Result<()> {
-    ensure!(
-        !roots.is_empty() && roots.len() <= 32,
-        "Select between 1 and 32 folders"
-    );
+    ensure!(!roots.is_empty(), "Select at least one folder");
     let mut lineages: Vec<(Vec<DirectoryId>, Option<DirectoryId>)> = Vec::new();
     for (index, root) in roots.iter().enumerate() {
         validate_root_path(root)?;
@@ -1255,7 +1252,7 @@ impl Scan<'_> {
             let status = if attest(path, &source, &source_revision, self.excluded).is_err() {
                 Status::SourceChanged
             } else {
-                outcome.map_or(Status::Unreadable, |value| value.status)
+                outcome.map_or_else(document_error_status, |value| value.status)
             };
             row.set_status(status);
             self.emit(Event::Row(row))?;
@@ -1469,6 +1466,18 @@ fn completeness(reason: Option<Status>) -> Completeness {
     }
 }
 
+fn document_error_status(error: anyhow::Error) -> Status {
+    if error.to_string() == "insufficient_disk_space"
+        || error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.raw_os_error() == Some(libc::ENOSPC))
+    {
+        Status::Limit
+    } else {
+        Status::Unreadable
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -1476,6 +1485,27 @@ mod tests {
         ffi::CString,
         os::unix::{ffi::OsStrExt, fs::symlink},
     };
+
+    #[test]
+    fn estate_inventory_accepts_33_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let roots: Vec<_> = (0..33).map(|i| base.join(i.to_string())).collect();
+        for root in &roots {
+            fs::create_dir(root).unwrap();
+        }
+        validate_inventory_roots(&roots, None).unwrap();
+    }
+
+    #[test]
+    fn estate_inventory_disk_space_is_a_limit() {
+        for error in [
+            anyhow::anyhow!("insufficient_disk_space"),
+            std::io::Error::from_raw_os_error(libc::ENOSPC).into(),
+        ] {
+            assert_eq!(document_error_status(error), Status::Limit);
+        }
+    }
 
     #[test]
     fn estate_inventory_resolves_selected_link_only() {
