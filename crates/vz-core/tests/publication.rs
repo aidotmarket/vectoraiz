@@ -1138,8 +1138,16 @@ async fn selected_files_replace_only_the_requested_scope() {
     let (engines, assets) = fixture();
     let data = tempfile::tempdir().unwrap();
     let source = tempfile::tempdir().unwrap();
-    let a = source.path().join("a.txt");
-    let b = source.path().join("b.txt");
+    #[cfg(unix)]
+    let raw = {
+        let alias = data.path().join("source");
+        std::os::unix::fs::symlink(source.path(), &alias).unwrap();
+        alias
+    };
+    #[cfg(not(unix))]
+    let raw = source.path().to_owned();
+    let a = raw.join("a.txt");
+    let b = raw.join("b.txt");
     fs::write(&a, "Selected document.").unwrap();
     fs::write(&b, "Other document.").unwrap();
     for (include, exclude, expected) in [
@@ -1165,5 +1173,23 @@ async fn selected_files_replace_only_the_requested_scope() {
         if expected == 1 {
             assert!(docs[0].path.ends_with("a.txt"));
         }
+    }
+    #[cfg(unix)]
+    {
+        let link = raw.join("link.txt");
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        active_index::reindex_controlled(
+            data.path(),
+            source.path(),
+            &engines,
+            &assets,
+            |_| {},
+            &ScanControl::default(),
+            Some(vec![link]),
+            vec![],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(documents(data.path()).len(), 1);
     }
 }

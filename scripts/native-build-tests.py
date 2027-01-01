@@ -156,7 +156,7 @@ class ListingPreviewBuildGate(unittest.TestCase):
                     continue
                 self.assertEqual(path, root / '.github/workflows/native-ci.yml', str(path))
                 estate_invoke_test = (
-                    f'cargo test --locked -p vectoraiz-native --features {self.feature} '
+                    f'cargo test --locked -p vectoraiz --features {self.feature} '
                     'estate_ipc_uses_real_handlers_and_restricted_capability'
                 )
                 estate_pack_test = (
@@ -398,14 +398,14 @@ class UiTestShippingGate(unittest.TestCase):
         for command, expected in [
             ('cargo test --locked -p vz-pack --features crate-only office_', []),
             ('cargo test --package=vz-pack --features crate-only', []),
-            ('cargo test -p vectoraiz-native --features app-feature', ['app-feature']),
+            ('cargo test -p vectoraiz --features app-feature', ['app-feature']),
             ('cargo test --features app-feature', ['app-feature']),
             ('cargo test --workspace -p vz-pack --features app-feature', ['app-feature']),
-            ('cargo test -p vz-pack -p vectoraiz-native --features app-feature', ['app-feature']),
+            ('cargo test -p vz-pack -p vectoraiz --features app-feature', ['app-feature']),
             ('cargo test -p vz-pack; cargo build --features app-feature', ['app-feature']),
             ('cargo test -p vz-pack --features app-feature \\', ['app-feature']),
             ('cargo test -p vz-pack $(cargo build --features app-feature)', ['app-feature']),
-            ('cargo build -p vectoraiz-native --features app-feature', ['app-feature']),
+            ('cargo build -p vectoraiz --features app-feature', ['app-feature']),
             ('npm run tauri -- build --features app-feature', ['app-feature']),
         ]:
             with self.subTest(command=command):
@@ -456,7 +456,7 @@ class UiTestShippingGate(unittest.TestCase):
         for features in resolved:
             self.assertTrue({'base-feature', 'stage1-feature', 'generated-feature'} <= features)
         self.assertTrue(any({'smoke-test', 'custom-protocol'} <= features for features in resolved))
-        self.assertFalse(any('vectoraiz-native/smoke-test' in features for features in resolved))
+        self.assertFalse(any('vectoraiz/smoke-test' in features for features in resolved))
 
 
 class ProtocInstaller(unittest.TestCase):
@@ -836,7 +836,7 @@ class PackageGate(unittest.TestCase):
     def test_public_ci_package_uses_only_production_features(self):
         workflow = (version.ROOT / '.github/workflows/native-ci.yml').read_text()
         for line in [
-            'cargo build --locked --release --workspace --features vectoraiz-native/custom-protocol --bin vz-parser-worker --bin vectoraiz-cli --bin vectoraiz-mcp',
+            'cargo build --locked --release --workspace --features vectoraiz/custom-protocol --bin vz-parser-worker --bin vectoraiz-cli --bin vectoraiz-mcp',
             'python scripts/native-package.py prepare --profile release',
             'npm run tauri -- build --ci --features custom-protocol --bundles app --config src-tauri/gen/stage1.conf.json -- --locked',
             'python scripts/native-package.py collect --profile release',

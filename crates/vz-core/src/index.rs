@@ -343,12 +343,25 @@ pub(crate) async fn scan(
             ..Default::default()
         });
     }
-    let mut included = include_files.map(|paths| paths.into_iter().collect::<HashSet<_>>());
-    let excluded: HashSet<_> = exclude_files.into_iter().collect();
+    let selected_paths = |paths: Vec<PathBuf>| -> Result<HashSet<PathBuf>> {
+        paths
+            .into_iter()
+            .map(|path| {
+                crate::estate_inventory::validate_root_path(&path)?;
+                // Leave the leaf intact for the no-follow open and walk comparisons.
+                let name = path.file_name().context("Expected a file name")?;
+                let parent = path.parent().context("Expected a parent folder")?;
+                let path = parent.canonicalize()?.join(name);
+                anyhow::ensure!(path.starts_with(&folder), "File outside selected folder");
+                Ok(path)
+            })
+            .collect()
+    };
+    let mut included = include_files.map(selected_paths).transpose()?;
+    let excluded = selected_paths(exclude_files)?;
     if let Some(paths) = &included {
         anyhow::ensure!(!paths.is_empty(), "No files selected");
         for path in paths {
-            anyhow::ensure!(path.starts_with(&folder), "File outside selected folder");
             crate::estate_inventory::open_inventory_source(path, false, None)?;
         }
     }
