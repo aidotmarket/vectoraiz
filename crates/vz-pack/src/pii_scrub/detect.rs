@@ -349,7 +349,8 @@ impl Detector {
         }
         let groups = GROUP.find_iter(text).collect::<Vec<_>>();
         let excluded = nonphones(text, &groups);
-        cards(text, &groups, &excluded, &mut protected);
+        let phones = phone_candidates(text, hint, &groups, &excluded, &protected);
+        cards(text, &groups, &excluded, &phones, &mut protected);
         for captures in SSN.captures_iter(text) {
             let m = captures.get(1).unwrap();
             if national(m.as_str(), true) {
@@ -387,7 +388,7 @@ impl Detector {
                 }
             }
         }
-        numbers(text, hint, &groups, &excluded, &mut protected);
+        numbers(text, &groups, &phones, &mut protected);
         let mut blocks = Vec::new();
         for pattern in &self.block {
             blocks.extend(pattern.find_iter(text).map(|m| m.range()));
@@ -516,7 +517,7 @@ struct Exclusions {
 fn nonphones(text: &str, groups: &[regex::Match<'_>]) -> Exclusions {
     static DATE: LazyLock<Regex> = LazyLock::new(|| {
         regex(
-            r"\b(?:[0-9]{1,2}[./-][0-9]{1,2}[./-][0-9]{4}|[0-9]{4}[./-][0-9]{1,2}[./-][0-9]{1,2})(?:[ T][0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?)?\b",
+            r"\b(?:[0-9]{1,2}[./-][0-9]{1,2}[./-][0-9]{4}|[0-9]{4}[./-](?:0?[1-9]|1[0-2])[./-](?:0?[1-9]|[12][0-9]|3[01]))(?:[ T][0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?)?\b",
         )
     });
     static ISBN: LazyLock<Regex> =
@@ -552,6 +553,7 @@ fn cards(
     text: &str,
     groups: &[regex::Match<'_>],
     excluded: &Exclusions,
+    phones: &[Vec<usize>],
     spans: &mut BTreeMap<usize, (usize, Option<Kind>)>,
 ) {
     // Prefer a complete four-group card over a coincidental Luhn match
@@ -588,6 +590,18 @@ fn cards(
                 } else {
                     1
                 };
+                // An incidental Luhn prefix can straddle two complete phones.
+                if priority != 0
+                    && phones[i].iter().any(|&next| {
+                        next < groups.len()
+                            && groups[next].start() < end
+                            && phones[next]
+                                .iter()
+                                .any(|&after| groups[after - 1].end() >= end)
+                    })
+                {
+                    continue;
+                }
                 candidates.push((priority, start, end));
             }
         }
@@ -600,19 +614,13 @@ fn cards(
 
 fn numbers(
     text: &str,
-    hint: Option<Kind>,
     groups: &[regex::Match<'_>],
-    excluded: &Exclusions,
+    phones: &[Vec<usize>],
     spans: &mut BTreeMap<usize, (usize, Option<Kind>)>,
 ) {
     static IBAN_START: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)\b[A-Z]{2}[0-9]{2}"));
     static IBAN_BODY: LazyLock<Regex> =
         LazyLock::new(|| regex(r"(?i)^[A-Z]{2}[0-9]{2}(?:[ -]?[A-Z0-9]){11,30}"));
-    static LABEL: LazyLock<Regex> = LazyLock::new(|| {
-        regex(
-            r"(?i)(?:tel(?:ephone)?|phone(?:[ _-]+number)?|mobile|telefoon|mobiel|tél|fax)\s*[:=]?\s*$",
-        )
-    });
     for start in IBAN_START.find_iter(text) {
         let tail = &text[start.start()..];
         if let Some(m) = IBAN_BODY.find(tail) {
@@ -628,19 +636,52 @@ fn numbers(
             }
         }
     }
-    if matches!(hint, Some(CARD | ID | SSN_COLUMN | IBAN)) {
-        return;
+    let mut i = 0;
+    while i < groups.len() {
+        let start = groups[i].start();
+        let mut selected = None;
+        for &next in &phones[i] {
+            let end = groups[next - 1].end();
+            if spans
+                .range(..end)
+                .next_back()
+                .is_some_and(|(_, (to, _))| *to > start)
+            {
+                break;
+            }
+            selected = Some(next);
+            if phones.get(next).is_some_and(|ends| !ends.is_empty()) {
+                break;
+            }
+        }
+        if let Some(next) = selected {
+            reserve(spans, start..groups[next - 1].end(), Some(PHONE));
+            i = next;
+        } else {
+            i += 1;
+        }
     }
-    // For each group boundary retain the best non-overlapping selection
-    // ending there or earlier. Trace back only after considering every start.
-    let mut best = vec![(0, 0, std::cmp::Reverse(usize::MAX)); groups.len() + 1];
-    let mut chosen = vec![None; groups.len() + 1];
+}
+
+fn phone_candidates(
+    text: &str,
+    hint: Option<Kind>,
+    groups: &[regex::Match<'_>],
+    excluded: &Exclusions,
+    spans: &BTreeMap<usize, (usize, Option<Kind>)>,
+) -> Vec<Vec<usize>> {
+    static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+        regex(
+            r"(?i)(?:tel(?:ephone)?|phone(?:[ _-]+number)?|mobile|telefoon|mobiel|tél|fax)\s*[:=]?\s*$",
+        )
+    });
+    let mut phones = vec![Vec::new(); groups.len()];
+    if matches!(hint, Some(CARD | ID | SSN_COLUMN | IBAN)) {
+        return phones;
+    }
+    let mut follows_phone = vec![false; groups.len() + 1];
     let mut invalid_card_end = 0;
     for (i, first) in groups.iter().enumerate() {
-        if i > 0 && best[i - 1] > best[i] {
-            best[i] = best[i - 1];
-            chosen[i] = None;
-        }
         let start = first.start();
         let prefix = &text[..start];
         let offset = prefix.char_indices().rev().nth(63).map_or(0, |(i, _)| i);
@@ -650,7 +691,11 @@ fn numbers(
         // A trailing group inside a joined number cannot independently
         // start a phone, even if it would make a longer span with a date.
         let inside_number = matches!(prefix.as_bytes(), [.., b'0'..=b'9', b'.' | b'-' | b'/']);
-        if !labelled && !prefixed && (start < invalid_card_end || inside_number) {
+        if !labelled
+            && !prefixed
+            && (start < invalid_card_end
+                || (inside_number && !follows_phone[i] && !prefix.ends_with('/')))
+        {
             continue;
         }
         let mut digits = 0;
@@ -663,9 +708,8 @@ fn numbers(
                 && (!matches!(separator, " " | "-" | "/" | "." | "")
                     || group.as_str().starts_with('+')
                     || excluded.boundaries.contains(&group.start())
-                    || (digits >= 7
-                        && separator == " "
-                        && excluded.dates.contains_key(&group.start())))
+                    || excluded.dates.contains_key(&group.start())
+                    || (separator == "/" && digits < 7 && group.as_str().len() >= 5))
             {
                 break;
             }
@@ -715,11 +759,7 @@ fn numbers(
             }
             let value = &text[start..end];
             if !labelled && !prefixed {
-                let date = excluded
-                    .dates
-                    .range(..=start)
-                    .next_back()
-                    .is_some_and(|(_, &to)| end <= to);
+                let date = overlaps(&excluded.dates, start, end);
                 let coordinates = value.split_once(' ').is_some_and(|(a, b)| {
                     !b.contains(' ') && a.matches('.').count() == 1 && b.matches('.').count() == 1
                 });
@@ -737,33 +777,24 @@ fn numbers(
                         && !parts.iter().all(|&size| size == 4)
                         && !parts.starts_with(&[3, 3, 4])
                         && !parts.starts_with(&[2, 2, 2, 2, 2])));
+            // Stop at a complete local number before adjacent quantities.
+            // Keep the last group of a local number even with a phone label
+            // that permits a shorter prefix.
+            if (parts == [3, 4] && sizes.get(2) == Some(&4))
+                || (parts == [2, 2, 2, 2] && sizes.get(4) == Some(&2))
+            {
+                continue;
+            }
             if labelled || prefixed || grouped {
-                let (phones, covered, earliest) = best[i];
-                let score = (
-                    phones + 1,
-                    covered + n,
-                    earliest.max(std::cmp::Reverse(start)),
-                );
-                if score > best[i + count] {
-                    best[i + count] = score;
-                    chosen[i + count] = Some(i);
+                phones[i].push(i + count);
+                follows_phone[i + count] = true;
+                if matches!(parts, [3, 3, 4] | [3, 4, 4] | [5, 6] | [2, 2, 2, 2, 2]) {
+                    break;
                 }
             }
         }
     }
-    let mut end = groups.len();
-    while end > 0 {
-        if let Some(start) = chosen[end] {
-            reserve(
-                spans,
-                groups[start].start()..groups[end - 1].end(),
-                Some(PHONE),
-            );
-            end = start;
-        } else {
-            end -= 1;
-        }
-    }
+    phones
 }
 
 fn label_spans(

@@ -1925,7 +1925,53 @@ fn read_package_bounded(
         );
         parts.insert(name, bytes);
     }
+    // Check the whole workbook before expanding even the first cell. Both
+    // rebuild and readback use this path, including across multiple sheets.
+    if let Some(bytes) = parts.get("xl/sharedStrings.xml") {
+        let strings = parse(bytes, "xl/sharedStrings.xml")?;
+        let costs: Vec<_> = strings.children.iter().map(shared_string_bytes).collect();
+        let mut budget = remaining.unwrap_or(512 * 1024 * 1024).saturating_sub(total);
+        for (part, bytes) in &parts {
+            if part.starts_with("xl/worksheets/") && part.ends_with(".xml") {
+                charge_shared_cells(&parse(bytes, part)?, &costs, &mut budget)?;
+            }
+        }
+    }
     Ok((parts, total))
+}
+
+fn shared_string_bytes(node: &Node) -> u64 {
+    let mut bytes =
+        std::mem::size_of::<Node>() + node.ns.len() + node.local.len() + node.text.len();
+    for ((ns, key), value) in &node.attrs {
+        bytes +=
+            ns.len() + key.len() + value.len() + std::mem::size_of::<(String, String, String)>();
+    }
+    bytes as u64 + node.children.iter().map(shared_string_bytes).sum::<u64>()
+}
+
+fn charge_shared_cells(node: &Node, costs: &[u64], budget: &mut u64) -> Result<()> {
+    if node.ns == S && node.local == "c" && node.attr("t") == Some("s") {
+        let index = shared_index(node)?;
+        let cost = costs
+            .get(index)
+            .context("dangling shared-string reference")?;
+        *budget = budget.checked_sub(*cost).context(OFFICE_MEMORY_LIMIT)?;
+    }
+    for child in &node.children {
+        charge_shared_cells(child, costs, budget)?;
+    }
+    Ok(())
+}
+
+fn shared_index(cell: &Node) -> Result<usize> {
+    cell.children
+        .iter()
+        .find(|c| c.ns == S && c.local == "v")
+        .context("shared-string cell lacks value")?
+        .text
+        .parse()
+        .context("invalid shared-string index")
 }
 fn media(input: &[u8], name: &str) -> Result<Vec<u8>> {
     Ok(filter_media(input, name)?.0)
@@ -2183,18 +2229,14 @@ fn expected_type(path: &str, root: &Node, ext: &str) -> Result<&'static str> {
     })
 }
 fn shared_strings(trees: &mut BTreeMap<String, Node>, report: &mut Report) -> Result<()> {
-    let strings = trees
-        .get("xl/sharedStrings.xml")
-        .map(|n| n.children.clone())
+    let table = trees.remove("xl/sharedStrings.xml");
+    let strings = table
+        .as_ref()
+        .map(|n| n.children.as_slice())
         .unwrap_or_default();
     fn cells(n: &mut Node, strings: &[Node]) -> Result<()> {
         if n.ns == S && n.local == "c" && n.attr("t") == Some("s") {
-            let v = n
-                .children
-                .iter()
-                .find(|c| c.ns == S && c.local == "v")
-                .context("shared-string cell lacks value")?;
-            let index: usize = v.text.parse().context("invalid shared-string index")?;
+            let index = shared_index(n)?;
             let si = strings
                 .get(index)
                 .context("dangling shared-string reference")?;
@@ -2212,10 +2254,10 @@ fn shared_strings(trees: &mut BTreeMap<String, Node>, report: &mut Report) -> Re
     }
     for (part, n) in trees.iter_mut() {
         if part.starts_with("xl/worksheets/") {
-            cells(n, &strings)?;
+            cells(n, strings)?;
         }
     }
-    if trees.remove("xl/sharedStrings.xml").is_some() {
+    if let Some(table) = table {
         report.remove(
             "xl/sharedStrings.xml",
             "copied referenced shared strings into cells; removed orphan strings",
@@ -2223,7 +2265,7 @@ fn shared_strings(trees: &mut BTreeMap<String, Node>, report: &mut Report) -> Re
                 ns: S.into(),
                 local: "sst".into(),
                 attrs: BTreeMap::new(),
-                children: strings,
+                children: table.children,
                 text: String::new(),
                 source_cell: None,
                 ignorable: Default::default(),
@@ -3077,6 +3119,43 @@ mod media_tests {
             OFFICE_MEMORY_LIMIT
         );
         assert_eq!(read_package(&input).unwrap().1, 2048);
+    }
+
+    #[test]
+    fn bounded_package_refuses_repeated_shared_strings_across_sheets() {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let text = "x".repeat(32_768);
+        zip.start_file("xl/sharedStrings.xml", options).unwrap();
+        write!(
+            zip,
+            r#"<sst xmlns="{S}"><si><r><t>{text}</t></r></si></sst>"#
+        )
+        .unwrap();
+        for sheet in 1..=2 {
+            zip.start_file(format!("xl/worksheets/sheet{sheet}.xml"), options)
+                .unwrap();
+            write!(zip, r#"<worksheet xmlns="{S}"><sheetData>"#).unwrap();
+            for row in 1..=8192 {
+                write!(
+                    zip,
+                    r#"<row r="{row}"><c r="A{row}" t="s"><v>0</v></c></row>"#
+                )
+                .unwrap();
+            }
+            write!(zip, "</sheetData></worksheet>").unwrap();
+        }
+        let input = zip.finish().unwrap().into_inner();
+        let limit = Some(512 * 1024 * 1024);
+        for error in [
+            rebuild_bounded("test.xlsx", &input, &BTreeMap::new(), limit)
+                .err()
+                .unwrap(),
+            inspect_bounded("test.xlsx", &input, limit).err().unwrap(),
+        ] {
+            assert_eq!(error.to_string(), OFFICE_MEMORY_LIMIT);
+        }
     }
 
     #[test]

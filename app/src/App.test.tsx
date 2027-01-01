@@ -228,16 +228,40 @@ it("hides purchaser review when the exposure flag is off or managed policy denie
 });
 
 const { invoke, modelsInvoke, cloudInvoke, appInvoke, modelEvents, appEvents } = vi.hoisted(() => ({ invoke: vi.fn(), appInvoke: vi.fn(), modelsInvoke: vi.fn(), cloudInvoke: vi.fn(), appEvents: { callback: undefined as undefined | (() => void) }, modelEvents: { callback: undefined as undefined | (() => void) } }));
-vi.mock("@tauri-apps/api/event", () => ({listen: async (event: string, callback: () => void) => { const target = event === "mcp-activity" ? appEvents : modelEvents; target.callback = callback; return () => { if (target.callback === callback) target.callback = undefined; }; }}));
+const { piiInvoke, scrubEvents, dragEvents } = vi.hoisted(() => ({
+  dragEvents: new Set<(event: { payload: { type: string; paths: string[] } }) => void>(),
+  piiInvoke: vi.fn(),
+  scrubEvents: new Map<string, (event: { payload: unknown }) => void>(),
+}));
+vi.mock("@tauri-apps/api/webview", () => ({
+  getCurrentWebview: () => ({
+    onDragDropEvent: async (callback: (event: { payload: { type: string; paths: string[] } }) => void) => {
+      dragEvents.add(callback);
+      return () => dragEvents.delete(callback);
+    },
+  }),
+}));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async (event: string, callback: () => void) => {
+    if (event.startsWith("pii-")) {
+      scrubEvents.set(event, callback);
+      return () => scrubEvents.delete(event);
+    }
+    const target = event === "mcp-activity" ? appEvents : modelEvents;
+    target.callback = callback;
+    return () => { if (target.callback === callback) target.callback = undefined; };
+  },
+}));
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: (command: string, args: unknown) => command.startsWith("pii_") ? Promise.reject("Command not found") : command.startsWith("app_") ? appInvoke(command, args) : command === "cloud_status" || command.startsWith("api_key_") || command === "answer_path_set" ? cloudInvoke(command, args) : command.startsWith("models_") ? modelsInvoke(command, args) : invoke(command, args),
+  invoke: (command: string, args: unknown) => command.startsWith("pii_") ? piiInvoke(command, args) : command.startsWith("app_") ? appInvoke(command, args) : command === "cloud_status" || command.startsWith("api_key_") || command === "answer_path_set" ? cloudInvoke(command, args) : command.startsWith("models_") ? modelsInvoke(command, args) : invoke(command, args),
   Channel: class { onmessage = (_: unknown) => {}; },
 }));
 const readyModels = { ready: true, files: [] };
 const missingModels = { ready: false, files: [{ name: "Embedding model", file: "test.gguf", size: 100, license: "MIT", source: "https://example.com/model", verified: false }] };
-afterEach(() => { cleanup(); vi.resetAllMocks(); });
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.resetAllMocks(); });
 beforeEach(() => {
   localStorage.clear();
+  piiInvoke.mockRejectedValue("Command not found");
   appInvoke.mockResolvedValue({enabled:false,off:false,clients:[],recent:[]});
   cloudInvoke.mockResolvedValue({default:"local",api_key:{enabled:false,provider:null,key_present:false,key_last4:null},consent_current:false,cleanup_pending:false});
   invoke.mockResolvedValue({ available: false });
@@ -1869,11 +1893,11 @@ it.each(["revoked Claude", "other app"])("A6.2 shows chooser Connect with only a
   expect(within(chooser).getByRole("button", {name:"Connect Claude Desktop"})).toBeInTheDocument();
 });
 
-it("A7 opens on Home and reaches all five views by Tab and Enter with aria-current", async () => {
+it("A7 opens on Home and reaches all six views by Tab and Enter with aria-current", async () => {
   render(<App />);
   expect(screen.getByRole("heading", {name:"Home"})).toBeVisible();
   const user = userEvent.setup();
-  for (const name of ["Home", "Library", "Ask", "AI apps", "Settings"]) {
+  for (const name of ["Home", "Library", "Ask", "Clean data", "AI apps", "Settings"]) {
     await user.tab();
     const link = screen.getByRole("link", {name});
     expect(link).toHaveFocus();
@@ -2231,7 +2255,7 @@ it.each([
   render(<App />); at("Ask");
   expect(await screen.findByTitle(path)).toHaveTextContent(name);
   expect(screen.getByTitle(path).textContent).toBe(name);
-  expect(within(at("Library").getByRole("table")).getByText(path)).toBeInTheDocument();
+  expect(within(at("Library").getByRole("table", { name: "Indexed folder" })).getByText(path)).toBeInTheDocument();
   expect(await pathField()).toHaveValue(path);
   expect(screen.queryByText(/\\\\\?\\/)).not.toBeInTheDocument();
   invoke.mockImplementation(async command => command === "pipeline_index" ? {completed:2,skipped:1,failed:0,total:3} : {available:false});
@@ -2673,4 +2697,207 @@ it("keeps failed file names and OCR reasons after later successful files and cou
   const result = formatIndexProgress({completed: 6, failed: 4, infrastructure_failed: 0, infrastructure_examples: [], skipped: 0, total: 10, path: "/source/z-good.txt", failure_examples: ["/source/scanned-image-only.pdf: needs text recognition (OCR)", "bad.docx: corrupt ZIP", "empty.txt: document has no text"]});
   expect(result).toContain("scanned-image-only.pdf: needs text recognition (OCR)");
   expect(result).toContain("and 1 more");
+});
+
+it("opens Auto-Scrub PII from the six-link sidebar and exposes the available estate inventory", async () => {
+  piiInvoke.mockResolvedValue({ resolved: [], rejected: [], rejection_reasons: [] });
+  render(<App />);
+  const nav = within(screen.getByRole("navigation", { name: "Main navigation" }));
+  expect(nav.getAllByRole("link")).toHaveLength(6);
+  fireEvent.click(nav.getByRole("link", { name: "Clean data" }));
+  expect(screen.getByRole("heading", { name: "Auto-Scrub PII" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Scan & Preview" })).toBeDisabled();
+  fireEvent.click(await screen.findByRole("tab", { name: "Estate inventory" }));
+  expect(screen.getByRole("button", { name: "Start inventory" })).toBeVisible();
+});
+
+async function selectScrubSources() {
+  render(<App />);
+  fireEvent.click(screen.getByRole("link", { name: "Clean data" }));
+  fireEvent.click(screen.getByRole("button", { name: "Choose Files…" }));
+  await screen.findByText("/canonical/input.csv");
+  fireEvent.click(screen.getByRole("button", { name: "Choose Clean Output Folder…" }));
+  await screen.findByText("/output");
+  fireEvent.click(screen.getByRole("button", { name: "Scan & Preview" }));
+}
+
+function mockScrubPicker() {
+  piiInvoke.mockImplementation(async (command, args) => {
+    if (command === "pii_pick_files") return ["/input.csv"];
+    if (command === "pii_resolve_paths") return {
+      resolved: args.paths.length ? ["/canonical/input.csv"] : [], rejected: [], rejection_reasons: [],
+    };
+    if (command === "pii_pick_output_folder") return "/output";
+    return null;
+  });
+  return piiInvoke.getMockImplementation()!;
+}
+
+it("resolves dropped sources locally and reports rejected paths with access guidance", async () => {
+  vi.stubGlobal("__TAURI_INTERNALS__", {});
+  piiInvoke.mockImplementation(async (command, args) => {
+    if (command === "pii_resolve_paths" && args.paths.length) return {
+      resolved: ["/canonical/data.csv"], rejected: ["/blocked"],
+      rejection_reasons: ["permission_denied. Check macOS System Settings > Privacy & Security > Files and Folders"],
+    };
+    return { resolved: [], rejected: [], rejection_reasons: [] };
+  });
+  render(<App />);
+  fireEvent.click(screen.getByRole("link", { name: "Clean data" }));
+  await waitFor(() => expect(dragEvents.size).toBe(1));
+  act(() => dragEvents.forEach(callback => callback({ payload: { type: "drop", paths: ["/data.csv", "/blocked"] } })));
+  expect(await screen.findByText("/canonical/data.csv")).toBeVisible();
+  expect(screen.getByRole("alert")).toHaveTextContent("/blocked — permission_denied");
+  expect(screen.getByRole("alert")).toHaveTextContent("Files and Folders");
+  expect(piiInvoke).toHaveBeenCalledWith("pii_resolve_paths", { paths: ["/data.csv", "/blocked"] });
+});
+
+it("reports live export progress and failed readback for the selected job only", async () => {
+  const picker = mockScrubPicker();
+  piiInvoke.mockImplementation(async (command, args) => {
+    if (command === "pii_scrub_preview") return {
+      preview_id: "preview", files_scanned: 2, files_skipped: 0, warnings: [],
+      entity_counts: {}, detected_columns: [], sample_diffs: [],
+    };
+    if (command === "pii_scrub_run") return { job_id: "active" };
+    if (command === "pii_scrub_receipt") return {
+      status: "failed", zero_leak_readback_passed: false, remaining_leaks_count: 2,
+      files_processed: 0, files_skipped: 0, columns_dropped_count: 0, office_metadata_stripped: false,
+      tokens_replaced_by_kind: { PERSON: 3 }, error: "readback_failed",
+    };
+    return picker(command, args);
+  });
+  await selectScrubSources();
+  const run = screen.getByRole("button", { name: "Run Clean Export" });
+  await waitFor(() => expect(run).toBeEnabled());
+  fireEvent.click(run);
+  const cancel = await screen.findByRole("button", { name: "Cancel" });
+  await waitFor(() => expect(cancel).toBeEnabled());
+  const emit = (job_id: string, phase: string) => act(() => scrubEvents.get("pii-scrub-progress")?.({
+    payload: { job_id, phase, files_done: 1, files_total: 2, replacements_done: 3 },
+  }));
+  emit("unrelated", "done");
+  expect(piiInvoke).not.toHaveBeenCalledWith("pii_scrub_receipt", expect.anything());
+  emit("active", "verifying");
+  expect(screen.getByRole("progressbar")).toHaveAttribute("value", "1");
+  expect(screen.getByText("verifying · 1 / 2 files · 3 replacements")).toBeVisible();
+  emit("active", "failed");
+  expect(await screen.findByText("Failed — 2 leaks remaining")).toBeVisible();
+  expect(screen.queryByText("Zero-Leak Verified")).toBeNull();
+  expect(scrubEvents.size).toBe(0);
+});
+
+it("cancels the active native preview using its start event", async () => {
+  const picker = mockScrubPicker();
+  const scan = deferred();
+  piiInvoke.mockImplementation((command, args) => {
+    if (command === "pii_scrub_preview") {
+      scrubEvents.get("pii-scrub-preview-started")?.({ payload: { job_id: "scan" } });
+      return scan.promise;
+    }
+    if (command === "pii_scrub_cancel") {
+      scan.reject("cancelled");
+      return Promise.resolve(true);
+    }
+    return picker(command, args);
+  });
+  await selectScrubSources();
+  const cancel = await screen.findByRole("button", { name: "Cancel" });
+  await waitFor(() => expect(cancel).toBeEnabled());
+  fireEvent.click(cancel);
+  expect(await screen.findByText("Scan cancelled.")).toBeVisible();
+  expect(piiInvoke).toHaveBeenCalledWith("pii_scrub_cancel", { jobId: "scan" });
+  expect(scrubEvents.size).toBe(0);
+});
+
+it("filters samples, requires a fresh policy and copies only the receipt even for an instant export", async () => {
+  const user = userEvent.setup();
+  const picker = mockScrubPicker();
+  const receipt = {
+    status: "done", zero_leak_readback_passed: true, remaining_leaks_count: 0,
+    files_processed: 1, files_skipped: 0, columns_dropped_count: 1, office_metadata_stripped: false,
+    tokens_replaced_by_kind: { EMAIL: 1 }, error: null, engine_version: "1", completed_at: "2026-01-01",
+    policy_mode: "relational_tokens", scrub_receipt_sha256: "a", source_manifest_sha256: "b", output_manifest_sha256: "c",
+  };
+  const policy = {
+    mode: "relational_tokens", strip_office_metadata: true, neutralize_filenames: true,
+    locale: null, blocklist_terms: ["maria", "wh2", "supplier.example"], allowlist_terms: ["Melissa"],
+    column_actions: { "file:1": "drop" },
+  };
+  piiInvoke.mockImplementation(async (command, args) => {
+    if (command === "pii_scrub_preview") return {
+      preview_id: args.policy.column_actions["file:1"] ? "fresh" : "old",
+      files_scanned: 1, files_skipped: 0, warnings: [], entity_counts: { EMAIL: 1, TERM: 1 },
+      detected_columns: [{ name: "Contact", column_key: "file:1", file_kind: "csv", entity_counts: { EMAIL: 1 }, default_action: "replace" }],
+      sample_diffs: [
+        { column_key: "file:1", file_label: "file", location: "A1", entity_kind: "EMAIL", before: "a@example.org", after: "[EMAIL_001]" },
+        { column_key: null, file_label: "file", location: "B1", entity_kind: "TERM", before: "maria", after: "[TERM_001]" },
+      ],
+    };
+    if (command === "pii_scrub_run") {
+      scrubEvents.get("pii-scrub-progress")?.({ payload: {
+        job_id: "export", phase: "done", files_done: 1, files_total: 1, replacements_done: 1,
+      } });
+      return { job_id: "export" };
+    }
+    if (command === "pii_scrub_receipt") return { ...receipt, blocklist_terms: ["maria"], before: "a@example.org" };
+    return picker(command, args);
+  });
+  await selectScrubSources();
+  const run = await screen.findByRole("button", { name: "Run Clean Export" });
+  fireEvent.click(await screen.findByRole("button", { name: "Contact" }));
+  expect(screen.queryByText("maria")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Show all" }));
+  expect(screen.getByText("maria")).toBeVisible();
+  fireEvent.change(screen.getByRole("combobox", { name: /Action for Contact/ }), { target: { value: "drop" } });
+  fireEvent.change(screen.getByRole("textbox", { name: /Corporate Blocklist/ }), { target: { value: "maria, wh2\nsupplier.example" } });
+  fireEvent.change(screen.getByRole("textbox", { name: /Protected Allowlist/ }), { target: { value: "Melissa" } });
+  expect(run).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Refresh preview" }));
+  await waitFor(() => expect(run).toBeEnabled());
+  expect(piiInvoke).toHaveBeenCalledWith("pii_scrub_preview", {
+    sourceRoots: ["/canonical/input.csv"], outputDir: "/output", policy,
+  });
+  fireEvent.click(run);
+  expect(await screen.findByText("Zero-Leak Verified")).toBeVisible();
+  expect(piiInvoke).toHaveBeenCalledWith("pii_scrub_run", { previewId: "fresh", policy });
+  expect(piiInvoke).toHaveBeenCalledWith("pii_scrub_receipt", { jobId: "export" });
+  await user.click(screen.getByRole("button", { name: "Copy Receipt JSON" }));
+  expect(JSON.parse(await navigator.clipboard.readText())).toEqual(receipt);
+  expect(run).toBeDisabled();
+});
+
+it("pages through indexed files and previews sheets, rows, truncated text and unavailable files", async () => {
+  modelsInvoke.mockResolvedValue({ ...readyModels, last_indexed_folder: "/docs" });
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "library_files") return {
+      total: 51, files: (args.offset ? ["notes.txt"] : ["book.xlsx", "missing.pdf"]).map(name => ({
+        name, file_id: name, folder: "/docs", kind: name.split(".")[1], size_bytes: 123,
+        passages: 2, indexed_at: null, status: "indexed",
+      })),
+    };
+    if (command === "file_preview") {
+      if (args.fileId === "missing.pdf") return { kind: "none", reason: "indexed_file_changed" };
+      if (args.fileId === "notes.txt") return { kind: "text", text: "<b>literal</b>", truncated: true };
+      return { kind: "table", sheets: ["First", "Second"], columns: ["Entry"], rows: [[args.sheet ?? "First", args.offset]], total_rows: 201 };
+    }
+    return { available: false };
+  });
+  render(<App />);
+  at("Library");
+  fireEvent.click(await screen.findByRole("button", { name: "book.xlsx" }));
+  const dialog = within(screen.getByRole("dialog", { name: "File Preview" }));
+  fireEvent.click(await dialog.findByRole("tab", { name: "Second" }));
+  fireEvent.click(await dialog.findByRole("button", { name: "Next rows" }));
+  expect(await dialog.findByText("200")).toBeVisible();
+  expect(invoke).toHaveBeenCalledWith("file_preview", { fileId: "book.xlsx", sheet: "Second", offset: 200, limit: 50000 });
+  fireEvent.click(dialog.getByRole("button", { name: "Close" }));
+  fireEvent.click(screen.getByRole("button", { name: "missing.pdf" }));
+  expect(await screen.findByText("indexed file changed")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Close" }));
+  fireEvent.click(screen.getByRole("button", { name: "Next files" }));
+  fireEvent.click(await screen.findByRole("button", { name: "notes.txt" }));
+  expect(await screen.findByText("Preview truncated")).toBeVisible();
+  expect(screen.getByText("<b>literal</b>")).toBeVisible();
+  expect(invoke).toHaveBeenCalledWith("library_files", { offset: 50, limit: 50 });
 });

@@ -1,3 +1,6 @@
+import { useEffect, useState } from "react";
+import { Dialog } from "../components/ui/Dialog";
+import { filePreview, libraryFiles, type FilePreview, type LibraryFile, type LibraryPage } from "../lib/native";
 import { Folder, CheckCircle2, RefreshCw, Database } from "lucide-react";
 import { ImportZone } from "../components/ImportZone";
 import type { AppState } from "../hooks/useApp";
@@ -24,7 +27,7 @@ export function Library({ state }: { state: AppState }) {
             Indexed folder
           </h2>
           <div className="table-scroll">
-            <table>
+            <table aria-label="Indexed folder">
               <thead>
                 <tr>
                   <th scope="col">Folder</th>
@@ -65,7 +68,131 @@ export function Library({ state }: { state: AppState }) {
           </div>
         </section>
       )}
+      {folder && !indexing && <Files key={folder} />}
       <ImportZone state={state} />
     </section>
+  );
+}
+
+function Pagination({ offset, size, total, label, change }: {
+  offset: number;
+  size: number;
+  total: number;
+  label: string;
+  change: (offset: number) => void;
+}) {
+  if (total <= size) return null;
+  return (
+    <div className="actions">
+      <button className="button" disabled={!offset} onClick={() => change(offset - size)}>Previous {label}</button>
+      <span className="muted">{offset + 1}–{Math.min(offset + size, total)} of {total}</span>
+      <button className="button" disabled={offset + size >= total} onClick={() => change(offset + size)}>Next {label}</button>
+    </div>
+  );
+}
+
+const fileLimit = 50;
+
+function Files() {
+  const [offset, setOffset] = useState(0);
+  const [page, setPage] = useState<LibraryPage>();
+  const [error, setError] = useState(false);
+  const [selected, setSelected] = useState<LibraryFile>();
+  useEffect(() => {
+    let current = true;
+    setPage(undefined);
+    setError(false);
+    void libraryFiles({ offset, limit: fileLimit }).then((result) => {
+      if (!current) return;
+      if (!Array.isArray(result?.files)) setError(true);
+      else if (offset && offset >= result.total) setOffset(0);
+      else setPage(result);
+    }).catch(() => { if (current) setError(true); });
+    return () => { current = false; };
+  }, [offset]);
+
+  return (
+    <section className="card stack" aria-label="Files">
+      <h2>Files</h2>
+      {error && <p className="muted">The file list is unavailable.</p>}
+      {!page && !error && <p role="status">Loading files…</p>}
+      {page?.total === 0 && <p className="muted">No indexed files.</p>}
+      {page && page.total > 0 && <>
+        <div className="table-scroll">
+          <table aria-label="Files">
+            <thead><tr>
+              {["Name", "Folder", "Type", "Size", "Passages", "Indexed", "Status"].map((label) =>
+                <th scope="col" key={label}>{label}</th>)}
+            </tr></thead>
+            <tbody>
+              {page.files.map((file) => (
+                <tr key={file.file_id} className="cursor-pointer" onClick={() => setSelected(file)}>
+                  <td><button className="text-primary text-left font-medium hover:underline">{file.name}</button></td>
+                  <td>{file.folder ?? "—"}</td>
+                  <td>{file.kind || "—"}</td>
+                  <td className="whitespace-nowrap">{file.size_bytes.toLocaleString()} B</td>
+                  <td>{file.passages.toLocaleString()}</td>
+                  <td>{file.indexed_at ? new Date(file.indexed_at).toLocaleString() : "—"}</td>
+                  <td><span className={file.status === "indexed" ? "chip success" : "chip warning"}>{file.status}</span></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <Pagination offset={offset} size={fileLimit} total={page.total} label="files" change={setOffset} />
+      </>}
+      {selected && <PreviewDialog file={selected} close={() => setSelected(undefined)} />}
+    </section>
+  );
+}
+
+// The native reader caps tables at 200 rows and text at 50,000 characters.
+const rowLimit = 200;
+
+function PreviewDialog({ file, close }: { file: LibraryFile; close: () => void }) {
+  const [sheet, setSheet] = useState<string>();
+  const [offset, setOffset] = useState(0);
+  const [preview, setPreview] = useState<FilePreview>();
+  useEffect(() => {
+    let current = true;
+    setPreview(undefined);
+    void filePreview({ fileId: file.file_id, sheet, offset, limit: 50_000 }).then((result) => {
+      if (current) setPreview(result);
+    }).catch(() => {
+      if (current) setPreview({ kind: "none", reason: "Preview unavailable" });
+    });
+    return () => { current = false; };
+  }, [file.file_id, sheet, offset]);
+
+  return (
+    <Dialog label="File Preview" onCancel={close}>
+      <div className="actions justify-between">
+        <h2>{file.name}</h2>
+        <button onClick={close}>Close</button>
+      </div>
+      {!preview && <p role="status">Loading preview…</p>}
+      {preview?.kind === "none" && <p className="muted">{preview.reason.replaceAll("_", " ")}</p>}
+      {preview?.kind === "text" && <>
+        {preview.truncated && <p className="chip warning">Preview truncated</p>}
+        <pre className="overflow-auto whitespace-pre-wrap">{preview.text}</pre>
+      </>}
+      {preview?.kind === "table" && <>
+        {preview.sheets.length > 1 && <div role="tablist" aria-label="Sheets" className="tabs max-w-full overflow-x-auto">
+          {preview.sheets.map((name) => (
+            <button key={name} role="tab" aria-selected={name === (sheet ?? preview.sheets[0])}
+              onClick={() => { setSheet(name); setOffset(0); }}>{name}</button>
+          ))}
+        </div>}
+        <div className="table-scroll max-h-[55vh]">
+          <table aria-label="File contents">
+            <thead><tr>{preview.columns.map((name, i) => <th scope="col" key={i}>{name}</th>)}</tr></thead>
+            <tbody>{preview.rows.map((row, i) => (
+              <tr key={i}>{row.map((cell, j) => <td key={j} className="whitespace-pre-wrap">{cell}</td>)}</tr>
+            ))}</tbody>
+          </table>
+        </div>
+        <Pagination offset={offset} size={rowLimit} total={preview.total_rows} label="rows" change={setOffset} />
+      </>}
+    </Dialog>
   );
 }

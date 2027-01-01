@@ -1,0 +1,394 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ShieldCheck, Upload } from "lucide-react";
+import { EstateInventory } from "../components/EstateInventory";
+import {
+  onDrop, onPreviewStarted, onScrubProgress, pickPaths, resolvePaths,
+  piiScrubCancel, piiScrubPreview, piiScrubReceipt, piiScrubRun,
+  type ColumnAction, type PiiScrubPolicy, type PiiScrubPreview,
+  type ScrubProgress, type ScrubProvenanceReceipt,
+} from "../lib/native";
+
+const defaults: PiiScrubPolicy = {
+  mode: "relational_tokens",
+  column_actions: {},
+  blocklist_terms: [],
+  allowlist_terms: [],
+  strip_office_metadata: true,
+  neutralize_filenames: true,
+  locale: null,
+};
+
+function terms(value: string) {
+  return value.split(/[,\n]/).map((term) => term.trim()).filter(Boolean);
+}
+
+function message(error: unknown) {
+  switch (String(error)) {
+    case "output_not_empty": return "Choose an empty output folder.";
+    case "output_overlap": return "Choose an output folder outside your sources.";
+    case "invalid_source_selection": return "Check your sources for overlapping folders or files.";
+    case "invalid_output": return "Choose a writable output folder.";
+    case "private_storage": return "Choose a location outside vectorAIz’s private storage.";
+    case "invalid_policy": return "Check your blocklist, allowlist and column settings.";
+    case "duplicate_output_names": return "Enable filename neutralization or choose sources with distinct filenames.";
+    case "insufficient_disk_space": return "Free up space on the output drive and try again.";
+    case "policy_changed_refresh_preview": return "Refresh preview before exporting.";
+    case "cancelled": return "Scan cancelled.";
+    case "symlink_skipped": return "Symbolic link skipped. Choose the original file or folder.";
+    case "not_found": return "File or folder missing. Check the location and try again.";
+    case "access_unavailable": return "Check file access in macOS System Settings → Privacy & Security → Files and Folders.";
+    default: return String(error);
+  }
+}
+
+function Counts({ counts }: { counts: Record<string, number> }) {
+  return <span>{Object.entries(counts).map(([kind, count]) => `${kind} ${count}`).join(" · ") || "None"}</span>;
+}
+
+function Preview({ preview, policy, change }: {
+  preview: PiiScrubPreview;
+  policy: PiiScrubPolicy;
+  change: (key: string, value: ColumnAction) => void;
+}) {
+  const [filter, setFilter] = useState<string>();
+  const samples = preview.sample_diffs.filter((diff) => !filter || diff.column_key === filter);
+  const detected = Object.values(preview.entity_counts).reduce((sum, n) => sum + n, 0);
+  return (
+    <section className="card stack">
+      <h2>Preview</h2>
+      <dl className="grid grid-cols-3 gap-3">
+        {Object.entries({ "Files scanned": preview.files_scanned, "Files skipped": preview.files_skipped, "Total detections": detected }).map(([label, count]) => (
+          <div className="rounded-lg border p-3" key={label}>
+            <dt className="muted">{label}</dt>
+            <dd className="text-xl font-semibold">{count}</dd>
+          </div>
+        ))}
+      </dl>
+      {preview.warnings.length > 0 && <ul className="list-disc pl-5">
+        {preview.warnings.map((warning, i) => <li key={i}>{message(warning)}</li>)}
+      </ul>}
+      {preview.detected_columns.length > 0 && <>
+        <h3>Detected columns</h3>
+        <div className="table-scroll max-h-80">
+          <table aria-label="Detected columns">
+            <thead><tr><th>Column</th><th>Source</th><th>Detections</th><th>Action</th></tr></thead>
+            <tbody>{preview.detected_columns.map((column) => (
+              <tr key={column.column_key}>
+                <td><button className="font-medium text-primary hover:underline" aria-pressed={filter === column.column_key}
+                  onClick={() => setFilter(column.column_key)}>{column.name || "Unnamed column"}</button></td>
+                <td>{column.column_key} · {column.file_kind}</td>
+                <td><Counts counts={column.entity_counts} /></td>
+                <td><select aria-label={`Action for ${column.name} (${column.column_key})`}
+                  value={policy.column_actions[column.column_key] ?? column.default_action}
+                  onChange={(event) => change(column.column_key, event.target.value as ColumnAction)}>
+                  <option value="replace">Replace</option>
+                  <option value="drop">Drop</option>
+                  <option value="keep">Keep</option>
+                </select></td>
+              </tr>
+            ))}</tbody>
+          </table>
+        </div>
+      </>}
+      <div className="actions justify-between">
+        <h3>Before → After</h3>
+        {filter && <button className="button" onClick={() => setFilter(undefined)}>Show all</button>}
+      </div>
+      {samples.length === 0 ? <p className="muted">No sample replacements to show.</p> :
+        <div className="table-scroll max-h-96">
+          <table aria-label="Before and after">
+            <thead><tr><th>File</th><th>Location</th><th>Entity</th><th>Before</th><th>After</th></tr></thead>
+            <tbody>{samples.map((diff, i) => (
+              <tr key={i}>
+                <td>{diff.file_label}</td><td>{diff.location}</td><td>{diff.entity_kind}</td>
+                <td className="min-w-40 whitespace-pre-wrap break-all">{diff.before}</td>
+                <td className="min-w-40 whitespace-pre-wrap break-all text-primary">{diff.after}</td>
+              </tr>
+            ))}</tbody>
+          </table>
+        </div>}
+    </section>
+  );
+}
+
+function Receipt({ receipt }: { receipt: ScrubProvenanceReceipt }) {
+  const [feedback, setFeedback] = useState("");
+  const verified = receipt.status === "done" && receipt.zero_leak_readback_passed && receipt.remaining_leaks_count === 0;
+  async function copy() {
+    try {
+      // Restrict clipboard output to the provenance schema even if IPC gains extra fields.
+      const fields: (keyof ScrubProvenanceReceipt)[] = [
+        "status", "scrub_receipt_sha256", "source_manifest_sha256", "output_manifest_sha256",
+        "policy_mode", "office_metadata_stripped", "files_processed", "files_skipped",
+        "columns_dropped_count", "tokens_replaced_by_kind", "zero_leak_readback_passed",
+        "remaining_leaks_count", "engine_version", "completed_at", "error",
+      ];
+      const provenance = Object.fromEntries(fields.map((field) => [field, receipt[field]]));
+      await navigator.clipboard.writeText(JSON.stringify(provenance, null, 2));
+      setFeedback("Receipt copied.");
+    } catch {
+      setFeedback("Could not copy the receipt.");
+    }
+  }
+  return (
+    <section className="card stack" aria-label="Scrub receipt">
+      <div className="actions justify-between">
+        <h2>Clean export receipt</h2>
+        <span className={verified ? "chip success" : "chip warning"}>
+          {verified ? "Zero-Leak Verified" : receipt.status === "cancelled" ? "Cancelled" :
+            receipt.remaining_leaks_count ? `Failed — ${receipt.remaining_leaks_count} leaks remaining` : "Failed — verification incomplete"}
+        </span>
+      </div>
+      {receipt.error && <p role="alert">{message(receipt.error)}</p>}
+      <p>{receipt.files_processed} files processed · {receipt.files_skipped} skipped · {receipt.columns_dropped_count} columns dropped</p>
+      <p>Office metadata stripped — {receipt.office_metadata_stripped ? "Yes" : "No"}</p>
+      <p>Tokens replaced — <Counts counts={receipt.tokens_replaced_by_kind} /></p>
+      <dl className="space-y-2">
+        {Object.entries({
+          "Source manifest SHA-256": receipt.source_manifest_sha256,
+          "Output manifest SHA-256": receipt.output_manifest_sha256,
+          "Scrub receipt SHA-256": receipt.scrub_receipt_sha256,
+        }).map(([label, hash]) => <div key={label}><dt className="muted">{label}</dt><dd className="break-all font-mono">{hash}</dd></div>)}
+      </dl>
+      <div className="actions">
+        <button className="button" onClick={copy}>Copy Receipt JSON</button>
+        <span role="status">{feedback}</span>
+      </div>
+    </section>
+  );
+}
+
+export function PiiStudio({ cleanAvailable }: { cleanAvailable: boolean }) {
+  const [estate, setEstate] = useState(false);
+  const [sources, setSources] = useState<string[]>([]);
+  const [output, setOutput] = useState("");
+  const [policy, setPolicy] = useState(defaults);
+  const [blocklist, setBlocklist] = useState("");
+  const [allowlist, setAllowlist] = useState("");
+  const [preview, setPreview] = useState<PiiScrubPreview>();
+  const [stale, setStale] = useState(false);
+  const [receipt, setReceipt] = useState<ScrubProvenanceReceipt>();
+  const [dragging, setDragging] = useState(false);
+  const [busy, setBusy] = useState<"picking" | "scanning" | "exporting">();
+  const [error, setError] = useState("");
+  const [jobId, setJobId] = useState<string>();
+  const [progress, setProgress] = useState<ScrubProgress>();
+  const active = useRef<string | undefined>(undefined);
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      if (active.current) void piiScrubCancel(active.current).catch(() => {});
+    };
+  }, []);
+
+  const choose = useCallback(async (kind: "folder" | "files" | "output", dropped?: string[]) => {
+    setDragging(false);
+    setBusy("picking");
+    setError("");
+    try {
+      const paths = dropped ?? await pickPaths(kind);
+      if (!paths.length) return;
+      if (kind === "output") {
+        setOutput(paths[0]);
+      } else {
+        const { resolved, rejected } = await resolvePaths(paths);
+        setError(rejected.map(({ path, reason }) => `${path} — ${message(reason)}`).join("\n"));
+        if (!resolved.length) return;
+        setSources((previous) => [...new Set([...previous, ...resolved])]);
+        setPolicy((current) => ({ ...current, column_actions: {} }));
+      }
+      setPreview(undefined);
+      setProgress(undefined);
+      setReceipt(undefined);
+    } catch (cause) {
+      setError(message(cause));
+    } finally {
+      setBusy(undefined);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (estate || busy || !("__TAURI_INTERNALS__" in window)) return;
+    let disposed = false;
+    const subscription = onDrop((event) => {
+      if (disposed) return;
+      setDragging(event.type === "enter" || event.type === "over");
+      if (event.type === "drop") void choose("files", event.paths);
+    });
+    void subscription.catch(() => { if (!disposed) setError("Drag and drop is unavailable. Use the Finder buttons."); });
+    return () => {
+      disposed = true;
+      void subscription.then((unlisten) => unlisten()).catch(() => {});
+    };
+  }, [busy, choose, estate]);
+
+  function update(changes: Partial<PiiScrubPolicy>) {
+    setPolicy({ ...policy, ...changes });
+    setProgress(undefined);
+    setStale(true);
+    setReceipt(undefined);
+  }
+
+  function started({ job_id }: { job_id: string }) {
+    active.current = job_id;
+    setJobId(job_id);
+    if (!mounted.current) void piiScrubCancel(job_id).catch(() => {});
+  }
+
+  async function process(exporting: boolean) {
+    setBusy(exporting ? "exporting" : "scanning");
+    setError("");
+    setProgress(undefined);
+    setReceipt(undefined);
+    let unlisten: (() => void) | undefined;
+    try {
+      if (!exporting) {
+        setPreview(undefined);
+        unlisten = await onPreviewStarted(started);
+        if (!mounted.current) return;
+        setPreview(await piiScrubPreview(sources, output, policy));
+        setStale(false);
+        return;
+      }
+      if (!preview || stale) return;
+      // The worker can finish before the run command returns its job ID.
+      const pending: ScrubProgress[] = [];
+      let finish!: () => void;
+      const completed = new Promise<void>((resolve) => { finish = resolve; });
+      function receive(event: ScrubProgress) {
+        if (!active.current) {
+          pending.push(event);
+          return;
+        }
+        if (event.job_id !== active.current) return;
+        setProgress(event);
+        if (["done", "cancelled", "failed"].includes(event.phase)) finish();
+      }
+      unlisten = await onScrubProgress(receive);
+      if (!mounted.current) return;
+      const job = await piiScrubRun(preview.preview_id, policy);
+      started(job);
+      setStale(true);
+      pending.forEach(receive);
+      await completed;
+      const result = await piiScrubReceipt(job.job_id);
+      if (!result) throw new Error("Export receipt unavailable.");
+      setReceipt(result);
+    } catch (cause) {
+      setError(message(cause));
+      if (exporting) setStale(true);
+    } finally {
+      unlisten?.();
+      active.current = undefined;
+      setJobId(undefined);
+      setBusy(undefined);
+    }
+  }
+
+  return (
+    <section className="view stack" aria-label="Clean data">
+      {cleanAvailable && <div role="tablist" aria-label="Clean data" className="tabs">
+        <button role="tab" disabled={!!busy} aria-selected={!estate} onClick={() => setEstate(false)}>Auto-Scrub PII</button>
+        <button role="tab" disabled={!!busy} aria-selected={estate} onClick={() => setEstate(true)}>Estate inventory</button>
+      </div>}
+      {estate ? <EstateInventory /> : <>
+        <header>
+          <h2 className="page-heading">Auto-Scrub PII</h2>
+          <p className="muted">Your original files are never modified. vectorAIz writes a clean copy to your chosen output folder.</p>
+        </header>
+        <fieldset className="card stack" disabled={!!busy}>
+          <h2>Sources</h2>
+          <div className={dragging ? "drop-zone dragging" : "drop-zone"}>
+            <Upload />
+            <h3>{dragging ? "Drop your sources here" : "Drag and drop files or folders here"}</h3>
+            <div className="actions">
+              <button className="button" onClick={() => choose("folder")}>Choose Folder…</button>
+              <button className="button" onClick={() => choose("files")}>Choose Files…</button>
+            </div>
+          </div>
+          {sources.map((path) => <div className="actions justify-between" key={path}>
+            <span className="break-all">{path}</span>
+            <button className="button" aria-label={`Remove ${path}`} onClick={() => {
+              setSources(sources.filter((source) => source !== path));
+              update({ column_actions: {} });
+              setPreview(undefined);
+            }}>Remove</button>
+          </div>)}
+          <h3>Clean output folder</h3>
+          <div className="actions">
+            <button className="button" onClick={() => choose("output")}>Choose Clean Output Folder…</button>
+            <span className="break-all muted">{output || "Choose an empty folder"}</span>
+          </div>
+        </fieldset>
+        <fieldset className="card stack" disabled={!!busy}>
+          <h2><ShieldCheck />Replacement policy</h2>
+          <div className="grid gap-3 lg:grid-cols-2">
+            <label className="choice">
+              <span className="actions"><input type="radio" name="mode" checked={policy.mode === "relational_tokens"}
+                onChange={() => update({ mode: "relational_tokens" })} />Consistent Relational Tokens</span>
+              <small>[PERSON_001], [EMAIL_001] keep cross-sheet joins intact.</small>
+            </label>
+            <label className="choice">
+              <span className="actions"><input type="radio" name="mode" checked={policy.mode === "category_tags"}
+                onChange={() => update({ mode: "category_tags" })} />Category Tags</span>
+              <small>[PERSON], [EMAIL] replace each value with its category.</small>
+            </label>
+            <label>Corporate Blocklist
+              <textarea rows={3} placeholder="maria, supplier.example, wh2"
+                value={blocklist} onChange={(event) => {
+                  setBlocklist(event.target.value);
+                  update({ blocklist_terms: terms(event.target.value) });
+                }} />
+              <small>Separate staff names, supplier domains and warehouse IDs with commas or new lines. Matches inside maria_wh2 too.</small>
+            </label>
+            <label>Protected Allowlist
+              <textarea rows={3} placeholder="Nina Ricci, Melissa"
+                value={allowlist} onChange={(event) => {
+                  setAllowlist(event.target.value);
+                  update({ allowlist_terms: terms(event.target.value) });
+                }} />
+              <small>List brands, products or ingredients to preserve, separated by commas or new lines.</small>
+            </label>
+          </div>
+          <div className="actions">
+            <label className="toggle"><input type="checkbox" checked={policy.strip_office_metadata}
+              onChange={(event) => update({ strip_office_metadata: event.target.checked })} />Strip Office metadata &amp; comments</label>
+            <label className="toggle"><input type="checkbox" checked={policy.neutralize_filenames}
+              onChange={(event) => update({ neutralize_filenames: event.target.checked })} />Neutralize identifying filenames</label>
+            <label>Locale
+              <select value={policy.locale ?? ""} onChange={(event) => update({ locale: (event.target.value || null) as PiiScrubPolicy["locale"] })}>
+                <option value="">Auto</option>
+                {["en-US", "en-GB", "de-DE", "fr-FR", "nl-NL"].map((locale) => <option key={locale}>{locale}</option>)}
+              </select>
+            </label>
+          </div>
+        </fieldset>
+        {error && <p role="alert" className="whitespace-pre-wrap">{error}</p>}
+        {busy === "scanning" && <p role="status">Scanning sources…</p>}
+        {progress && <div role="status" className="stack">
+          <p>{progress.phase} · {progress.files_done} / {progress.files_total} files · {progress.replacements_done} replacements</p>
+          <progress className="w-full" max={progress.files_total || 1} value={progress.files_done} />
+        </div>}
+        {preview && <fieldset className="min-w-0" disabled={!!busy}>
+          <Preview key={preview.preview_id} preview={preview} policy={policy}
+            change={(key, action) => update({ column_actions: { ...policy.column_actions, [key]: action } })} />
+        </fieldset>}
+        <div className="actions">
+          <button className="button primary" disabled={!!busy || !sources.length || !output} onClick={() => process(false)}>
+            {preview && stale ? "Refresh preview" : "Scan & Preview"}
+          </button>
+          <button className="button" disabled={!!busy || !preview?.files_scanned || stale} onClick={() => process(true)}>Run Clean Export</button>
+          {(busy === "scanning" || busy === "exporting") &&
+            <button className="button" disabled={!jobId} onClick={() => {
+              if (jobId) void piiScrubCancel(jobId).catch((cause) => setError(message(cause)));
+            }}>Cancel</button>}
+          {preview && stale && !busy && !receipt && <p role="status">Refresh preview before exporting.</p>}
+        </div>
+        {receipt && <Receipt receipt={receipt} />}
+      </>}
+    </section>
+  );
+}

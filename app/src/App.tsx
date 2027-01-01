@@ -19,6 +19,7 @@ import {
 import { version } from "../package.json";
 import { AiApps } from "./AiApps";
 import { ListingReview } from "./components/ListingReview";
+import { PiiStudio } from "./pages/PiiStudio";
 import { EstateInventory } from "./components/EstateInventory";
 import { Dialog } from "./components/ui/Dialog";
 import { Progress } from "./components/ui/Progress";
@@ -43,9 +44,9 @@ const icons = {
 };
 
 function Sidebar({ state, collapsed, toggle }: { state: AppState; collapsed: boolean; toggle: () => void }) {
-  const { view, navigate, cleanAvailable, listingPreview, installing } = state;
+  const { view, navigate, listingPreview, installing } = state;
   const items = (Object.keys(icons) as View[]).filter(
-    (item) => (item !== "Clean data" || cleanAvailable) && (item !== "Publish" || listingPreview),
+    (item) => item !== "Publish" || listingPreview,
   );
   return (
     <aside className="sidebar">
@@ -343,16 +344,7 @@ export default function App() {
         {view === "Home" && <Home state={state} />}
         {view === "Library" && <Library state={state} />}
         {view === "Ask" && <Ask state={state} />}
-        {view === "Clean data" && (
-          <section className="view card empty" aria-label="Clean data">
-            <ShieldCheck />
-            <h2>Clean data is coming soon</h2>
-            <p>
-              Find personal details in your files, review what to remove and save cleaned copies in a new
-              folder. Your originals stay untouched.
-            </p>
-          </section>
-        )}
+        {view === "Clean data" && <PiiStudio cleanAvailable={state.cleanAvailable} />}
         <section className="view" hidden={view !== "AI apps"} aria-label="AI apps">
           <AiApps
             chooserOpen={chooserVisible}

@@ -231,6 +231,8 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--color-se
 summary { font-weight: 500; color: var(--subtle); }
 details[open] > :not(summary) { margin-top: 16px; }
 .modal { width: min(540px, 92vw); margin: auto; max-height: 88dvh; overflow-y: auto; overflow-wrap: anywhere; box-shadow: 0 18px 64px #0f172a33; }
+.library .modal { width: min(1000px, 92vw); }
+.library .modal .tabs button { white-space: nowrap; border: 0; min-height: 32px; }
 dialog:not([open]) { display: none; }
 .modal::backdrop { background: #0f172a66; }
 .setup-fields { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }

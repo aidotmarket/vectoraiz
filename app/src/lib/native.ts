@@ -44,7 +44,14 @@ type Command =
   | "listing_rebuild"
   | "listing_invalidate"
   | "listing_review"
+  | "pii_pick_folder"
+  | "pii_pick_files"
   | "pii_pick_output_folder"
+  | "pii_resolve_paths"
+  | "pii_scrub_preview"
+  | "pii_scrub_run"
+  | "pii_scrub_cancel"
+  | "pii_scrub_receipt"
   | "library_files"
   | "file_preview"
   | "estate_inventory_start"
@@ -65,18 +72,21 @@ type Command =
   | "estate_stage_cancel";
 
 export function invoke<T>(command: Command, args?: Record<string, unknown>) {
-  return tauriInvoke<T>(command, args);
+  return args ? tauriInvoke<T>(command, args) : tauriInvoke<T>(command);
 }
+
+export type ResolvedPaths = { resolved: string[]; rejected: string[]; rejection_reasons: string[] };
+export const piiResolvePaths = (paths: string[]) => invoke<ResolvedPaths>("pii_resolve_paths", { paths });
+export const piiPickFolder = () => invoke<string | null>("pii_pick_folder");
+export const piiPickFiles = () => invoke<string[]>("pii_pick_files");
+export const piiPickOutputFolder = () => invoke<string | null>("pii_pick_output_folder");
 
 type Rejection = { path: string; reason: string };
 type Resolution = { resolved: string[]; rejected: Rejection[] };
 
 // Apollo's first picker build returns bare paths. Also accept the named fields.
 export async function resolvePaths(paths: string[]): Promise<Resolution> {
-  const result = await tauriInvoke<{ resolved: string[]; rejected: (string | Rejection)[]; rejection_reasons?: string[] }>(
-    "pii_resolve_paths",
-    { paths },
-  );
+  const result = await piiResolvePaths(paths);
   if (!Array.isArray(result?.resolved) || !Array.isArray(result.rejected))
     throw new Error("Folder choice is not available in this version");
   return {
@@ -89,15 +99,14 @@ export async function resolvePaths(paths: string[]): Promise<Resolution> {
 
 export async function pickPaths(kind: "folder" | "output" | "files") {
   if (kind !== "files") {
-    const command = kind === "output" ? "pii_pick_output_folder" : "pii_pick_folder";
-    const result = await tauriInvoke<{ path: string | null } | string | null>(command);
+    const result = await (kind === "output" ? piiPickOutputFolder() : piiPickFolder());
     if (result === null) return [];
-    const path = typeof result === "string" ? result : result?.path;
+    const path = typeof result === "string" ? result : (result as { path?: string })?.path;
     if (path === undefined) throw new Error("Folder choice is not available in this version");
     return path ? [path] : [];
   }
-  const result = await tauriInvoke<{ paths: string[] } | string[]>("pii_pick_files");
-  const paths = Array.isArray(result) ? result : result?.paths;
+  const result = await piiPickFiles();
+  const paths = Array.isArray(result) ? result : (result as { paths?: string[] })?.paths;
   if (!Array.isArray(paths)) throw new Error("Folder choice is not available in this version");
   return paths;
 }
@@ -105,3 +114,98 @@ export async function pickPaths(kind: "folder" | "output" | "files") {
 export function onDrop(handler: (event: DragDropEvent) => void) {
   return getCurrentWebview().onDragDropEvent((event) => handler(event.payload));
 }
+
+export type ColumnAction = "replace" | "drop" | "keep";
+export type PiiScrubPolicy = {
+  mode: "relational_tokens" | "category_tags";
+  column_actions: Record<string, ColumnAction>;
+  blocklist_terms: string[];
+  allowlist_terms: string[];
+  strip_office_metadata: boolean;
+  neutralize_filenames: boolean;
+  locale: "en-US" | "en-GB" | "de-DE" | "fr-FR" | "nl-NL" | null;
+};
+
+type Counts = Record<string, number>;
+export type PiiScrubPreview = {
+  preview_id: string;
+  resolved_source_roots: string[];
+  resolved_output_dir: string;
+  files_scanned: number;
+  files_skipped: number;
+  detected_columns: {
+    column_key: string;
+    file_kind: string;
+    name: string;
+    entity_counts: Counts;
+    default_action: ColumnAction;
+  }[];
+  entity_counts: Counts;
+  sample_diffs: {
+    column_key: string | null;
+    file_label: string;
+    location: string;
+    entity_kind: string;
+    before: string;
+    after: string;
+  }[];
+  warnings: string[];
+};
+
+type Started = { job_id: string };
+export type ScrubProgress = Started & {
+  phase: string;
+  files_done: number;
+  files_total: number;
+  replacements_done: number;
+};
+export type ScrubProvenanceReceipt = {
+  status: string;
+  scrub_receipt_sha256: string;
+  source_manifest_sha256: string;
+  output_manifest_sha256: string;
+  policy_mode: string;
+  office_metadata_stripped: boolean;
+  files_processed: number;
+  files_skipped: number;
+  columns_dropped_count: number;
+  tokens_replaced_by_kind: Counts;
+  zero_leak_readback_passed: boolean;
+  remaining_leaks_count: number;
+  engine_version: string;
+  completed_at: string;
+  error: string | null;
+};
+
+export const piiScrubPreview = (sourceRoots: string[], outputDir: string, policy: PiiScrubPolicy) =>
+  invoke<PiiScrubPreview>("pii_scrub_preview", { sourceRoots, outputDir, policy });
+export const piiScrubRun = (previewId: string, policy: PiiScrubPolicy | null) =>
+  invoke<Started>("pii_scrub_run", { previewId, policy });
+export const piiScrubCancel = (jobId: string) => invoke<boolean>("pii_scrub_cancel", { jobId });
+export const piiScrubReceipt = (jobId: string) =>
+  invoke<ScrubProvenanceReceipt | null>("pii_scrub_receipt", { jobId });
+export const onPreviewStarted = (handler: (job: Started) => void) =>
+  listen<Started>("pii-scrub-preview-started", ({ payload }) => handler(payload));
+export const onScrubProgress = (handler: (progress: ScrubProgress) => void) =>
+  listen<ScrubProgress>("pii-scrub-progress", ({ payload }) => handler(payload));
+
+export type LibraryFile = {
+  file_id: string;
+  name: string;
+  folder: string | null;
+  kind: string;
+  size_bytes: number;
+  passages: number;
+  indexed_at: string | null;
+  status: "indexed" | "unavailable";
+};
+export type LibraryPage = { total: number; files: LibraryFile[] };
+export type FilePreview =
+  | { kind: "table"; sheets: string[]; columns: string[]; rows: string[][]; total_rows: number }
+  | { kind: "text"; text: string; truncated: boolean }
+  | { kind: "none"; reason: string };
+
+type Pagination = { offset: number; limit: number };
+export const libraryFiles = (args: Pagination) => invoke<LibraryPage>("library_files", args);
+export const filePreview = (args: Pagination & { path?: string; fileId?: string; sheet?: string }) =>
+  invoke<FilePreview>("file_preview", args);

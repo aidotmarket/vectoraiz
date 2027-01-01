@@ -19,7 +19,6 @@ export function Home({ state }: { state: AppState }) {
   const {
     models,
     indexedCount,
-    cleanAvailable,
     listingPreview,
     navigate,
     downloadSearch,
@@ -87,16 +86,12 @@ export function Home({ state }: { state: AppState }) {
             ? "Re-index first"
             : "Search or ask",
     },
-    ...(cleanAvailable
-      ? [
-          {
-            label: "Clean data",
-            Icon: ShieldCheck,
-            action: () => navigate("Clean data"),
-            hint: "Coming soon",
-          },
-        ]
-      : []),
+    {
+      label: "Clean data",
+      Icon: ShieldCheck,
+      action: () => navigate("Clean data"),
+      hint: "Preview and remove personal data",
+    },
     {
       label: "Publish",
       Icon: Store,

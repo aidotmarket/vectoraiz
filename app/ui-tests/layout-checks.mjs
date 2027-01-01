@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 
 export async function assertLayout(browser, selectView) {
-    for (const width of [1280, 680, 360]) {
+    for (const width of [1280, 960, 360]) {
       await browser.setWindowSize(width, 800);
       for (const view of ['settings', 'ai-apps']) {
         await selectView(view);
