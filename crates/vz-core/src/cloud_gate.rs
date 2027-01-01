@@ -32,8 +32,8 @@ impl Provider {
     }
     fn host(self) -> &'static str {
         match self {
-            Self::Anthropic => "api.anthropic.com",
-            Self::OpenAi => "api.openai.com",
+            Self::Anthropic => ALLOWED[0],
+            Self::OpenAi => ALLOWED[1],
         }
     }
 }
@@ -577,6 +577,7 @@ pub fn request(p: Provider, question: &str, passages: &str) -> Result<Value, Sen
     if question.chars().count() > 2000 {
         return Err(SendError::QuestionTooLong);
     }
+    // OpenAI model reference: https://developers.openai.com/api/docs/models
     let manifest: Value =
         serde_json::from_str(include_str!("../../../spike/fixtures/providers.json"))
             .expect("bundled providers");

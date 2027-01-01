@@ -616,7 +616,12 @@ fn office_container_limits_in_rewrite_and_readback() {
     }
     let mut parts = fixture("docx");
     for i in 0..1024 {
-        add(&mut parts, &format!("word/part{i}.xml"), "application/xml", "<part/>");
+        add(
+            &mut parts,
+            &format!("word/part{i}.xml"),
+            "application/xml",
+            "<part/>",
+        );
     }
     let bytes = archive(&parts);
     let limit = Some(bytes.len() as u64 + 1024);

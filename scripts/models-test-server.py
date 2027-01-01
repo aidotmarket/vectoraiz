@@ -8,6 +8,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import ssl
 import socketserver
@@ -31,8 +32,12 @@ def main():
     started = time.monotonic()
     root = Path(sys.argv[1])
     openssl = shutil.which('openssl')
-    providers = json.loads((Path(__file__).resolve().parents[1] / 'spike/fixtures/providers.json').read_text())
-    provider_names = ','.join('DNS:' + entry['host'] for entry in providers.values())
+    gate = (Path(__file__).resolve().parents[1] / 'crates/vz-core/src/cloud_gate.rs').read_text()
+    # Use the same hostnames that the Rust transport resolves to loopback in tests.
+    allowed = re.search(r'pub const ALLOWED: \[&str; \d+\] = (\[.*?\]);', gate, re.DOTALL)
+    if not allowed:
+        raise ValueError('Missing provider allowlist in cloud_gate.rs')
+    provider_names = ','.join('DNS:' + host for host in json.loads(allowed.group(1)))
     config = root / 'openssl.cnf'
     config.write_text('[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n'
                       f'[dn]\nCN=localhost\n[ext]\nsubjectAltName=DNS:localhost,{provider_names},IP:127.0.0.1\n'

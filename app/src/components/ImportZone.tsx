@@ -123,9 +123,9 @@ export function ImportZone({ state }: { state: AppState }) {
             </div>
           </div>
           <SourceList sources={sources} />
-          {actions}
         </div>
       )}
+      {actions}
       {pending && modelError && <p role="alert">{modelError}</p>}
       {!pending && models && !models.ready && <p className="muted">{M1_COPY.searchNeeded}</p>}
       {!models && <p>{modelError || "Checking models…"}</p>}
@@ -141,7 +141,6 @@ export function ImportZone({ state }: { state: AppState }) {
           </button>
         </div>
       )}
-      {!showSelection && actions}
       <div id="index-feedback" tabIndex={-1} role="status" aria-live="polite">
         {indexing && <Progress value={completed} total={indexMeter?.total} label="Indexing files" />}
         {indexProgress && <p>{indexProgress}</p>}

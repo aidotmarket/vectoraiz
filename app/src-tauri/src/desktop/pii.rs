@@ -100,7 +100,9 @@ pub(super) async fn pii_prepare_ai_handoff<R: Runtime>(
     tauri::async_runtime::spawn_blocking(move || {
         pii_scrub::handoff::prepare(&home, &selected_sources, output_folder.as_deref())
             .map_err(|_| "ai_guide_unavailable".into())
-    }).await.map_err(|_| "ai_guide_unavailable".to_owned())?
+    })
+    .await
+    .map_err(|_| "ai_guide_unavailable".to_owned())?
 }
 
 #[tauri::command]
@@ -112,11 +114,15 @@ pub(super) async fn pii_load_ai_handoff<R: Runtime>(
     tauri::async_runtime::spawn_blocking(move || {
         pii_scrub::handoff::load(&home, pasted_json.as_deref()).map_err(|error| {
             match error.to_string().as_str() {
-                code @ ("invalid_ai_config" | "ai_config_too_large" | "unsafe_ai_config") => code.to_owned(),
+                code @ ("invalid_ai_config" | "ai_config_too_large" | "unsafe_ai_config") => {
+                    code.to_owned()
+                }
                 _ => "ai_config_unavailable".into(),
             }
         })
-    }).await.map_err(|_| "ai_config_unavailable".to_owned())?
+    })
+    .await
+    .map_err(|_| "ai_config_unavailable".to_owned())?
 }
 
 #[tauri::command]
@@ -249,7 +255,14 @@ pub(super) async fn pii_scrub_preview<R: Runtime>(
     let _ = app.emit_to("main", "pii-scrub-preview-started", Started { job_id });
     let token = cancel.clone();
     let prepared = tauri::async_runtime::spawn_blocking(move || {
-        pii_scrub::preview_filtered(&source_roots, &output_dir, policy, &private, &token, exclude_files.unwrap_or_default())
+        pii_scrub::preview_filtered(
+            &source_roots,
+            &output_dir,
+            policy,
+            &private,
+            &token,
+            exclude_files.unwrap_or_default(),
+        )
     })
     .await;
     let mut jobs = state.0.lock().unwrap();
@@ -475,6 +488,15 @@ mod tests {
         std::fs::write(&file, "fixture").unwrap();
         let resolved = pii_resolve_paths(handle.clone(), vec![file.clone()], None).unwrap();
         assert_eq!(resolved.resolved, vec![file.clone()]);
+        tauri::async_runtime::block_on(pii_list_sources(handle.clone(), vec![file.clone()]))
+            .unwrap();
+        let json = serde_json::json!({
+            "selected_sources": [file],
+            "output_folder": dir.path().join("output"),
+            "policy": PiiScrubPolicy::default(),
+        });
+        tauri::async_runtime::block_on(pii_load_ai_handoff(handle.clone(), Some(json.to_string())))
+            .unwrap();
         let show = || {
             tauri::async_runtime::block_on(file_preview(
                 handle.clone(),

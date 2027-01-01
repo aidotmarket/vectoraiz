@@ -19,6 +19,37 @@ fn run(plan: Prepared) -> ScrubProvenanceReceipt {
 }
 
 #[test]
+fn pii_scrub_ai_guide_uses_paths_only_and_validates_json() {
+    let (dir, input, output) = fixture();
+    let home = dir.path().canonicalize().unwrap();
+    let source = input.join("report.csv");
+    fs::write(&source, "private-content-marker,private@example.invalid").unwrap();
+    let sources = [source];
+    handoff::prepare(&home, &sources, Some(&output)).unwrap();
+    let guide = fs::read_to_string(home.join(".vectoraiz/WORK_WITH_MY_AI.md")).unwrap();
+    assert!(guide.contains(sources[0].to_str().unwrap()));
+    assert!(!guide.contains("private-content-marker"));
+    assert!(!guide.contains("private@example.invalid"));
+    let mut config = serde_json::json!({
+        "selected_sources": sources,
+        "output_folder": output,
+        "policy": PiiScrubPolicy::default(),
+    });
+    let text = config.to_string();
+    let path = home.join(".vectoraiz/ai-config.json");
+    fs::write(&path, &text).unwrap();
+    for pasted in [None, Some(text.as_str())] {
+        let loaded = serde_json::to_value(handoff::load(&home, pasted).unwrap()).unwrap();
+        assert_eq!(loaded["config"], config);
+    }
+    config["policy"]["mode"] = serde_json::json!("unknown");
+    assert!(handoff::load(&home, Some(&config.to_string())).is_err());
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&sources[0], &path).unwrap();
+    assert!(handoff::load(&home, None).is_err());
+}
+
+#[test]
 fn pii_scrub_checks_identifiers_and_allows_exact_phrases() {
     let policy = PiiScrubPolicy {
         mode: Mode::CategoryTags,

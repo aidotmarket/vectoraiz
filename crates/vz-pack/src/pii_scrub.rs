@@ -324,7 +324,12 @@ pub struct Prepared {
 pub fn validate_selection(roots: &[PathBuf], output: &Path, private: &[PathBuf]) -> Result<()> {
     let scope = Scope::new(roots, output, private)?;
     for (i, root) in scope.roots.iter().enumerate() {
-        ensure!(!scope.roots[..i].iter().any(|other| other.starts_with(root) || root.starts_with(other)), "invalid_source_selection");
+        ensure!(
+            !scope.roots[..i]
+                .iter()
+                .any(|other| other.starts_with(root) || root.starts_with(other)),
+            "invalid_source_selection"
+        );
     }
     scope.validate_output()
 }

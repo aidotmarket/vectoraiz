@@ -2699,6 +2699,147 @@ it("keeps failed file names and OCR reasons after later successful files and cou
   expect(result).toContain("and 1 more");
 });
 
+function mockSourceList(truncated = false) {
+  const paths = ["/reports/one.csv", "/reports/two.csv"];
+  piiInvoke.mockImplementation(async (command, args) => {
+    if (command === "pii_pick_folder") return "/reports";
+    if (command === "pii_pick_files") return paths;
+    if (command === "pii_resolve_paths") return { resolved: args.paths, rejected: [] };
+    if (command === "pii_list_sources") return {
+      files: paths.map(path => ({
+        path, relative_path: path.split("/").pop(), kind: "csv", size_bytes: 100,
+      })),
+      truncated, total_files: truncated ? 5 : 2, total_bytes: truncated ? 500 : 200,
+    };
+    return null;
+  });
+}
+
+it("selects a folder on Home and updates its stats as enumerated files are unchecked", async () => {
+  mockSourceList(true);
+  render(<App />);
+  fireEvent.click(screen.getByRole("button", { name: /Index a folder/ }));
+  const home = within(screen.getByRole("region", { name: "Home" }));
+  const files = within(await home.findByRole("list", { name: "Selected files" }));
+  expect(piiInvoke).toHaveBeenCalledWith("pii_list_sources", { paths: ["/reports"] });
+  expect(home.getByText("Folder").closest("section")).toHaveTextContent("reports");
+  expect(home.getByText("Files").closest("section")).toHaveTextContent("5 selected");
+  expect(home.getByText("and 3 more files")).toBeVisible();
+  expect(files.getByRole("checkbox", { name: "two.csv" })).toBeChecked();
+  const first = files.getByRole("checkbox", { name: "one.csv" });
+  fireEvent.click(first);
+  expect(first).not.toBeChecked();
+  expect(home.getByText("Files").closest("section")).toHaveTextContent("4 selected");
+  expect(home.getByText(/4 files selected in reports/)).toHaveTextContent("400 B");
+  fireEvent.click(home.getByRole("button", { name: "Index selected files" }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("pipeline_index",
+    expect.objectContaining({ folder: "/reports", excludeFiles: ["/reports/one.csv"] })));
+});
+
+it("offers enabled inline actions for chosen files and indexes only checked files after download", async () => {
+  mockSourceList();
+  let downloaded = false;
+  modelsInvoke.mockImplementation(async command => {
+    if (command === "models_download") downloaded = true;
+    return downloaded ? readyModels : missingModels;
+  });
+  render(<App />);
+  fireEvent.click(screen.getByRole("button", { name: "Choose Files…" }));
+  const zone = within(screen.getByRole("region", { name: "Folders" }));
+  const download = await zone.findByRole("button", { name: "Download search model & index" });
+  expect(download).toBeEnabled();
+  expect(zone.getByRole("button", { name: "Clean personal data →" })).toBeEnabled();
+  fireEvent.click(zone.getByRole("checkbox", { name: "two.csv" }));
+  fireEvent.click(download);
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("pipeline_index",
+    expect.objectContaining({ folder: "/reports", includeFiles: ["/reports/one.csv"] })));
+  expect(downloaded).toBe(true);
+});
+
+it("carries chosen files into Clean data from the inline action", async () => {
+  mockSourceList();
+  render(<App />);
+  fireEvent.click(screen.getByRole("button", { name: "Choose Files…" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Clean personal data →" }));
+  expect(screen.getByRole("heading", { name: "Auto-Scrub PII" })).toBeVisible();
+  expect(screen.getByText("/reports/one.csv")).toBeVisible();
+  expect(screen.getByText("/reports/two.csv")).toBeVisible();
+});
+
+it("shows policy help on hover and focus and opens the matching rule from Learn more", async () => {
+  render(<App />);
+  fireEvent.click(screen.getByRole("link", { name: "Clean data" }));
+  const name = "Corporate Blocklist";
+  const trigger = screen.getByRole("button", { name: "Info about " + name });
+  fireEvent.mouseEnter(trigger);
+  expect(screen.getByRole("group", { name })).toHaveTextContent("maria_wh2");
+  fireEvent.mouseLeave(trigger);
+  expect(screen.queryByRole("group", { name })).toBeNull();
+  act(() => trigger.focus());
+  const bubble = within(screen.getByRole("group", { name }));
+  expect(bubble.getByText(/always overrides the allowlist/)).toBeVisible();
+  fireEvent.keyDown(trigger, { key: "Tab" });
+  const learn = bubble.getByRole("button", { name: /Learn more/ });
+  expect(learn).toHaveFocus();
+  fireEvent.click(learn);
+  const panel = within(screen.getByRole("region", { name: "Replacement Policy Reference" }));
+  const rule = panel.getByRole("heading", { name }).closest("article");
+  expect(rule).toHaveAttribute("data-active");
+  expect(rule).toHaveFocus();
+});
+
+it.each(["saved", "pasted"])("prepares the AI guide and validates %s JSON before filling PII Studio", async source => {
+  const user = userEvent.setup();
+  const prompt = "Read ~/.vectoraiz/WORK_WITH_MY_AI.md to see how vectorAIz works on my Mac. Ask me the short questions needed to set up my data cleaning and replacement policy, then save the finished configuration to ~/.vectoraiz/ai-config.json so vectorAIz fills everything in.";
+  const config = {
+    selected_sources: ["/reports/one.csv"], output_folder: "/clean",
+    policy: {
+      mode: "category_tags", blocklist_terms: ["wh2"], allowlist_terms: ["Brand"],
+      locale: "fr-FR", strip_office_metadata: false, neutralize_filenames: true, column_actions: {},
+    },
+  };
+  mockSourceList();
+  const picker = piiInvoke.getMockImplementation()!;
+  let blocked = true;
+  piiInvoke.mockImplementation(async (command, args) => {
+    if (command === "pii_prepare_ai_handoff") return { prompt, guide_markdown: "Guide" };
+    if (command === "pii_load_ai_handoff") return { found: true, config, modified_ms: 10 };
+    if (command === "pii_resolve_paths" && args.validateOutput) {
+      if (blocked) throw new Error("output_overlap");
+      return { resolved: ["/canonical/one.csv", "/canonical/clean"], rejected: [] };
+    }
+    return picker(command, args);
+  });
+  render(<App />);
+  fireEvent.click(screen.getByRole("link", { name: "Clean data" }));
+  fireEvent.click(screen.getByRole("button", { name: "Work with my AI" }));
+  const dialog = within(await screen.findByRole("dialog", { name: "Work with my AI" }));
+  expect(piiInvoke).toHaveBeenCalledWith("pii_prepare_ai_handoff", { selectedSources: [], outputFolder: null });
+  expect(await navigator.clipboard.readText()).toBe(prompt);
+  const pastedJson = JSON.stringify(config);
+  if (source === "pasted") {
+    fireEvent.click(dialog.getByText("Paste JSON from browser AI"));
+    fireEvent.change(dialog.getByLabelText("Paste JSON from browser AI"), { target: { value: pastedJson } });
+  }
+  const load = dialog.getByRole("button", { name: source === "pasted" ? "Apply" : "Load from my AI" });
+  await user.click(load);
+  expect(await dialog.findByRole("alert")).toHaveTextContent("outside your sources");
+  expect(piiInvoke).toHaveBeenCalledWith("pii_load_ai_handoff", source === "pasted" ? { pastedJson } : undefined);
+  expect(piiInvoke).toHaveBeenCalledWith("pii_resolve_paths", {
+    paths: ["/reports/one.csv", "/clean"], validateOutput: true,
+  });
+  expect(screen.queryByText("/canonical/one.csv")).toBeNull();
+  blocked = false;
+  await user.click(load);
+  expect(await screen.findByText("/canonical/one.csv")).toBeVisible();
+  expect(screen.getByText("/canonical/clean")).toBeVisible();
+  expect(screen.getByRole("radio", { name: "Category Tags" })).toBeChecked();
+  expect(screen.getByRole("textbox", { name: "Corporate Blocklist" })).toHaveValue("wh2");
+  expect(screen.getByRole("textbox", { name: "Protected Allowlist" })).toHaveValue("Brand");
+  expect(screen.getByRole("combobox", { name: "Locale" })).toHaveValue("fr-FR");
+  expect(screen.getByRole("button", { name: "Scan & Preview" })).toBeEnabled();
+});
+
 it("opens Auto-Scrub PII from the six-link sidebar and exposes the available estate inventory", async () => {
   piiInvoke.mockResolvedValue({ resolved: [], rejected: [], rejection_reasons: [] });
   render(<App />);
@@ -2731,6 +2872,10 @@ async function selectScrubSources() {
 
 function mockScrubPicker() {
   piiInvoke.mockImplementation(async (command, args) => {
+    if (command === "pii_list_sources") return {
+      files: [{ path: "/canonical/input.csv", relative_path: "input.csv", kind: "csv", size_bytes: 100 }],
+      total_files: 1, total_bytes: 100, truncated: false,
+    };
     if (command === "pii_pick_files") return ["/input.csv"];
     if (command === "pii_resolve_paths") return {
       resolved: args.paths.length ? ["/canonical/input.csv"] : [], rejected: [], rejection_reasons: [],
@@ -2744,6 +2889,10 @@ function mockScrubPicker() {
 it("resolves dropped sources locally and reports rejected paths with access guidance", async () => {
   vi.stubGlobal("__TAURI_INTERNALS__", {});
   piiInvoke.mockImplementation(async (command, args) => {
+    if (command === "pii_list_sources") return {
+      files: [{ path: "/canonical/data.csv", relative_path: "data.csv", kind: "csv", size_bytes: 100 }],
+      total_files: 1, total_bytes: 100, truncated: false,
+    };
     if (command === "pii_resolve_paths" && args.paths.length) return {
       resolved: ["/canonical/data.csv"], rejected: ["/blocked"],
       rejection_reasons: ["permission_denied. Check macOS System Settings > Privacy & Security > Files and Folders"],

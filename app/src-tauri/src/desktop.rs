@@ -861,7 +861,7 @@ async fn pipeline_index<R: tauri::Runtime>(
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
         }
-        let mut run = || -> anyhow::Result<serde_json::Value> {
+        let run = || -> anyhow::Result<serde_json::Value> {
             let engines = cache.get_or_load(false, || {
                 vz_core::engine::Engines::load_embedding(&assets, &pins, pipeline_cpu_requested())
                     .map_err(desktop_pipeline::model_load_error)

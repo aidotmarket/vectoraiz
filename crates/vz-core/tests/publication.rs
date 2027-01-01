@@ -210,7 +210,9 @@ async fn t5_t7_cancel_reuses_only_confirmed_successes_and_empty_cancel_has_no_hi
                 assert!(cancel.cancel());
             }
         },
-        &control, None, vec![],
+        &control,
+        None,
+        vec![],
     )
     .await
     .unwrap_err();
@@ -233,7 +235,9 @@ async fn t5_t7_cancel_reuses_only_confirmed_successes_and_empty_cancel_has_no_hi
         &engines,
         &assets,
         |_| {},
-        &control, None, vec![],
+        &control,
+        None,
+        vec![],
     )
     .await
     .unwrap_err();
@@ -1143,7 +1147,18 @@ async fn selected_files_replace_only_the_requested_scope() {
         (Some(vec![a.clone()]), vec![], 1),
         (None, vec![b], 1),
     ] {
-        let result = active_index::reindex_controlled(data.path(), source.path(), &engines, &assets, |_| {}, &ScanControl::default(), include, exclude).await.unwrap();
+        let result = active_index::reindex_controlled(
+            data.path(),
+            source.path(),
+            &engines,
+            &assets,
+            |_| {},
+            &ScanControl::default(),
+            include,
+            exclude,
+        )
+        .await
+        .unwrap();
         assert_eq!(result.total, expected);
         let docs = documents(data.path());
         assert_eq!(docs.len(), expected);

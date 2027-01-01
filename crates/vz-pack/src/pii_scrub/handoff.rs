@@ -47,13 +47,21 @@ fn directory(home: &Path, create: bool) -> Result<Option<File>> {
             Err(error) => return Err(error.into()),
         }
     }
-    let dir = match at::openat(&home, ".vectoraiz", OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::CLOEXEC, Permissions::empty()) {
+    let dir = match at::openat(
+        &home,
+        ".vectoraiz",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Permissions::empty(),
+    ) {
         Ok(fd) => File::from(fd),
         Err(rustix::io::Errno::NOENT) if !create => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     let metadata = dir.metadata()?;
-    ensure!(metadata.uid() == home.metadata()?.uid(), "unsafe_ai_directory");
+    ensure!(
+        metadata.uid() == home.metadata()?.uid(),
+        "unsafe_ai_directory"
+    );
     if create && metadata.mode() & 0o777 != 0o700 {
         at::fchmod(&dir, mode)?;
     }
@@ -63,13 +71,21 @@ fn directory(home: &Path, create: bool) -> Result<Option<File>> {
 
 fn write_guide(dir: &File, text: &str) -> Result<()> {
     match at::statat(dir, GUIDE, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(stat) => ensure!(at::FileType::from_raw_mode(stat.st_mode) == at::FileType::RegularFile, "unsafe_ai_guide"),
+        Ok(stat) => ensure!(
+            at::FileType::from_raw_mode(stat.st_mode) == at::FileType::RegularFile,
+            "unsafe_ai_guide"
+        ),
         Err(rustix::io::Errno::NOENT) => (),
         Err(error) => return Err(error.into()),
     }
     let temp = format!(".guide-{}", uuid::Uuid::new_v4());
     let mode = Permissions::from_bits_truncate(0o600);
-    let mut file = File::from(at::openat(dir, &temp, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, mode)?);
+    let mut file = File::from(at::openat(
+        dir,
+        &temp,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        mode,
+    )?);
     let result = (|| -> Result<()> {
         at::fchmod(&file, mode)?;
         file.write_all(text.as_bytes())?;
@@ -85,22 +101,34 @@ fn write_guide(dir: &File, text: &str) -> Result<()> {
 
 fn cli_path() -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    std::env::current_exe().ok().and_then(|path| path.parent().map(Path::to_owned))
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_owned))
         .into_iter()
-        .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()))
+        .chain(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ))
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join("vectoraiz-cli"))
-        .find(|path| path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+        .find(|path| {
+            path.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
 }
 
-pub fn prepare(home: &Path, selected_sources: &[PathBuf], output_folder: Option<&Path>) -> Result<Guide> {
+pub fn prepare(
+    home: &Path,
+    selected_sources: &[PathBuf],
+    output_folder: Option<&Path>,
+) -> Result<Guide> {
     let dir = directory(home, true)?.context("ai_directory_missing")?;
     let context = serde_json::json!({
         "selected_sources": selected_sources,
         "output_folder": output_folder,
         "cli_path": cli_path(),
     });
-    let guide_markdown = format!(r#"# Work with my AI
+    let guide_markdown = format!(
+        r#"# Work with my AI
 
 vectorAIz cleans local CSV, text, spreadsheets, Office documents and PDFs. It previews replacements, exports clean copies to a separate folder and checks the output. Search indexing and model downloads are optional. Never inspect source contents, send samples to a service, or export on my behalf.
 
@@ -136,7 +164,9 @@ Write one UTF-8 JSON object under 1 MiB to ~/.vectoraiz/ai-config.json. Use abso
 ## Browser AI
 
 If you cannot write local files, return only the finished JSON for me to paste into “Paste JSON from browser AI”. I will review the settings and click Scan & Preview in vectorAIz.
-"#, schema = include_str!("handoff-schema.json"));
+"#,
+        schema = include_str!("handoff-schema.json")
+    );
     write_guide(&dir, &guide_markdown)?;
     let path = home.join(".vectoraiz");
     Ok(Guide {
@@ -149,21 +179,56 @@ If you cannot write local files, return only the finished JSON for me to paste i
 
 fn parse(bytes: &[u8]) -> Result<Config> {
     ensure!(bytes.len() as u64 <= MAX_CONFIG, "ai_config_too_large");
-    let config: Config = serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("invalid_ai_config"))?;
-    ensure!(!config.selected_sources.is_empty() && config.selected_sources.iter().chain(std::iter::once(&config.output_folder)).all(|p| vz_core::estate_inventory::validate_root_path(p).is_ok()), "invalid_ai_config");
+    let config: Config =
+        serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("invalid_ai_config"))?;
+    ensure!(
+        !config.selected_sources.is_empty()
+            && config
+                .selected_sources
+                .iter()
+                .chain(std::iter::once(&config.output_folder))
+                .all(|p| vz_core::estate_inventory::validate_root_path(p).is_ok()),
+        "invalid_ai_config"
+    );
     let policy = &config.policy;
-    ensure!(policy.column_actions.keys().all(|key| !key.trim().is_empty())
-        && [&policy.blocklist_terms, &policy.allowlist_terms].iter().all(|terms| terms.len() <= 1024 && terms.iter().all(|term| !term.trim().is_empty() && term.len() <= 1024 && !term.contains([',', '\n', '\r']))), "invalid_ai_config");
+    ensure!(
+        policy
+            .column_actions
+            .keys()
+            .all(|key| !key.trim().is_empty())
+            && [&policy.blocklist_terms, &policy.allowlist_terms]
+                .iter()
+                .all(|terms| terms.len() <= 1024
+                    && terms.iter().all(|term| !term.trim().is_empty()
+                        && term.len() <= 1024
+                        && !term.contains([',', '\n', '\r']))),
+        "invalid_ai_config"
+    );
     Ok(config)
 }
 
 pub fn load(home: &Path, pasted: Option<&str>) -> Result<Loaded> {
     if let Some(text) = pasted {
-        return Ok(Loaded { found: true, modified_ms: None, config: Some(parse(text.as_bytes())?) });
+        return Ok(Loaded {
+            found: true,
+            modified_ms: None,
+            config: Some(parse(text.as_bytes())?),
+        });
     }
-    let missing = Loaded { found: false, modified_ms: None, config: None };
-    let Some(dir) = directory(home, false)? else { return Ok(missing) };
-    let file = match at::openat(&dir, CONFIG, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Permissions::empty()) {
+    let missing = Loaded {
+        found: false,
+        modified_ms: None,
+        config: None,
+    };
+    let Some(dir) = directory(home, false)? else {
+        return Ok(missing);
+    };
+    let file = match at::openat(
+        &dir,
+        CONFIG,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Permissions::empty(),
+    ) {
         Ok(fd) => File::from(fd),
         Err(rustix::io::Errno::NOENT) => return Ok(missing),
         Err(_) => anyhow::bail!("unsafe_ai_config"),
@@ -174,6 +239,13 @@ pub fn load(home: &Path, pasted: Option<&str>) -> Result<Loaded> {
     let mut bytes = Vec::new();
     file.take(MAX_CONFIG + 1).read_to_end(&mut bytes)?;
     let config = parse(&bytes)?;
-    let modified_ms = metadata.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_millis();
-    Ok(Loaded { found: true, modified_ms: Some(modified_ms), config: Some(config) })
+    let modified_ms = metadata
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis();
+    Ok(Loaded {
+        found: true,
+        modified_ms: Some(modified_ms),
+        config: Some(config),
+    })
 }

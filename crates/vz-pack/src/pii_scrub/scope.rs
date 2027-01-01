@@ -146,7 +146,10 @@ struct ListedFile {
 /// Metadata only. Check every component of each discovered path without
 /// re-canonicalizing descendants or opening their contents for a preview.
 pub fn list_sources(paths: &[PathBuf], private: &[PathBuf]) -> Result<SourceList> {
-    let mut roots = paths.iter().map(|path| resolve_source(path, private)).collect::<Result<Vec<_>>>()?;
+    let mut roots = paths
+        .iter()
+        .map(|path| resolve_source(path, private))
+        .collect::<Result<Vec<_>>>()?;
     roots.sort();
     roots.dedup();
     let mut list = SourceList::default();
@@ -180,7 +183,10 @@ pub fn list_sources(paths: &[PathBuf], private: &[PathBuf]) -> Result<SourceList
                 continue;
             }
             list.total_files += 1;
-            list.total_bytes = list.total_bytes.checked_add(metadata.len()).context("File size overflow")?;
+            list.total_bytes = list
+                .total_bytes
+                .checked_add(metadata.len())
+                .context("File size overflow")?;
             if list.files.len() == 500 {
                 list.truncated = true;
                 continue;
@@ -188,9 +194,17 @@ pub fn list_sources(paths: &[PathBuf], private: &[PathBuf]) -> Result<SourceList
             let name = path_string(Path::new(entry.file_name()))?;
             list.files.push(ListedFile {
                 path: path.to_owned(),
-                relative_path: if root == path { PathBuf::from(&name) } else { path.strip_prefix(root)?.to_owned() },
+                relative_path: if root == path {
+                    PathBuf::from(&name)
+                } else {
+                    path.strip_prefix(root)?.to_owned()
+                },
                 name,
-                kind: path.extension().and_then(|ext| ext.to_str()).unwrap_or("file").to_ascii_lowercase(),
+                kind: path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .unwrap_or("file")
+                    .to_ascii_lowercase(),
                 size_bytes: metadata.len(),
             });
         }

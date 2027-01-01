@@ -1167,7 +1167,16 @@ pub(crate) async fn scan_candidate(
         workspace.initialize()?;
     }
     let outcome = {
-        let run = crate::index::scan(&mut workspace, &identity, root, engines, assets, progress, include_files, exclude_files);
+        let run = crate::index::scan(
+            &mut workspace,
+            &identity,
+            root,
+            engines,
+            assets,
+            progress,
+            include_files,
+            exclude_files,
+        );
         let mut run = Box::pin(run);
         futures::future::poll_fn(|cx| {
             if cancelled() {
@@ -1675,7 +1684,9 @@ mod tests {
                 &engines,
                 &source.path().join("no-assets"),
                 |_| {},
-                &control, None, vec![],
+                &control,
+                None,
+                vec![],
             )
             .await;
             CANCEL_HOOK.with(|hook| *hook.borrow_mut() = None);

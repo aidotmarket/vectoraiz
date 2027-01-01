@@ -970,7 +970,9 @@ mod scan_registration_tests {
                 &engines,
                 &assets,
                 |_| {},
-                &control, None, vec![],
+                &control,
+                None,
+                vec![],
             ),
         );
         assert!(result.is_err());

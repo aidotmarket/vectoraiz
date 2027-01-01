@@ -384,7 +384,9 @@ pub(crate) async fn scan(
         };
         if entry.file_type().is_file()
             && !excluded.contains(entry.path())
-            && included.as_mut().is_none_or(|paths| paths.remove(entry.path()))
+            && included
+                .as_mut()
+                .is_none_or(|paths| paths.remove(entry.path()))
             && entry
                 .path()
                 .extension()
@@ -407,7 +409,10 @@ pub(crate) async fn scan(
             files.push(entry.into_path());
         }
     }
-    anyhow::ensure!(included.as_ref().is_none_or(|paths| paths.is_empty()), "Selected files unavailable");
+    anyhow::ensure!(
+        included.as_ref().is_none_or(|paths| paths.is_empty()),
+        "Selected files unavailable"
+    );
     if included.is_some() || !excluded.is_empty() {
         anyhow::ensure!(!files.is_empty(), "No supported files selected");
     }

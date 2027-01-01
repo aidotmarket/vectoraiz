@@ -53,8 +53,17 @@ pub(crate) async fn index_command(
     include_files: Option<Vec<std::path::PathBuf>>,
     exclude_files: Vec<std::path::PathBuf>,
 ) -> anyhow::Result<vz_core::index::Progress> {
-    vz_core::active_index::reindex_controlled(data, folder, engines, assets, progress, control, include_files, exclude_files)
-        .await
+    vz_core::active_index::reindex_controlled(
+        data,
+        folder,
+        engines,
+        assets,
+        progress,
+        control,
+        include_files,
+        exclude_files,
+    )
+    .await
 }
 
 /// Presentation only: keep canonical internal and source paths unchanged.
@@ -158,7 +167,17 @@ mod tests {
                 cancel: _cancel,
                 control,
             } = begin_index(operations, folder.to_str().unwrap()).map_err(anyhow::Error::msg)?;
-            index_command(data, folder, engines, assets, |_| {}, &control, None, vec![]).await?;
+            index_command(
+                data,
+                folder,
+                engines,
+                assets,
+                |_| {},
+                &control,
+                None,
+                vec![],
+            )
+            .await?;
             Ok(())
         }
         command(&operations, data.path(), &a, &engines, &assets)
@@ -193,11 +212,18 @@ mod tests {
         } = begin_index(&operations, a.to_str().unwrap()).unwrap();
         assert!(operations.request_cancel());
         assert!(control.is_cancelled());
-        assert!(
-            index_command(data.path(), &a, &engines, &assets, |_| {}, &control, None, vec![])
-                .await
-                .is_err()
-        );
+        assert!(index_command(
+            data.path(),
+            &a,
+            &engines,
+            &assets,
+            |_| {},
+            &control,
+            None,
+            vec![]
+        )
+        .await
+        .is_err());
         assert_eq!(std::fs::read(root.join("state.sqlite")).unwrap(), before);
         drop(guard);
         std::fs::remove_dir_all(&a).unwrap();
