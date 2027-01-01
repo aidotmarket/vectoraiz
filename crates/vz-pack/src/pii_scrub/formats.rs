@@ -15,6 +15,8 @@ use std::{
 };
 use vz_core::{office, pipeline::sha256};
 
+const OFFICE_LIMIT: Option<u64> = Some(512 * 1024 * 1024);
+
 pub fn supported(kind: &str) -> bool {
     matches!(
         kind,
@@ -36,7 +38,7 @@ impl Pass<'_> {
     pub fn process(&mut self, data: Vec<u8>) -> Result<Vec<u8>> {
         match self.kind {
             "parquet" => self.parquet(data),
-            "docx" | "xlsx" | "pptx" => self.office(&data),
+            "docx" | "xlsx" | "pptx" => self.office(data),
             "eml" => self.mail(&data),
             "html" | "htm" => {
                 let plain = visible(std::str::from_utf8(&data)?);
@@ -334,7 +336,7 @@ impl Pass<'_> {
         Ok(result.into_bytes())
     }
 
-    fn office(&mut self, data: &[u8]) -> Result<Vec<u8>> {
+    fn office(&mut self, data: Vec<u8>) -> Result<Vec<u8>> {
         if !self.policy.strip_office_metadata && !self.verify {
             self.preview.warnings.push("Office metadata is removed by the safe rebuild even when metadata stripping is disabled.".into());
         }
@@ -342,11 +344,11 @@ impl Pass<'_> {
         // The first pass removes metadata, expands shared strings and freezes
         // formulas. Inspect the resulting stable locations for hash-bound edits.
         let sanitized = if self.verify {
-            data.to_vec()
+            data
         } else {
-            office::rebuild(&name, data, &BTreeMap::new())?.0
+            office::rebuild_bounded(&name, &data, &BTreeMap::new(), OFFICE_LIMIT)?.0
         };
-        let report = office::inspect(&name, &sanitized)?;
+        let report = office::inspect_bounded(&name, &sanitized, OFFICE_LIMIT)?;
         ensure!(
             !report.warnings.iter().any(|w| w.contains("kept hidden")),
             "Hidden Office content"
@@ -425,7 +427,7 @@ impl Pass<'_> {
         if self.verify || edits.is_empty() {
             return Ok(sanitized);
         }
-        Ok(office::rebuild(&name, &sanitized, &edits)?.0)
+        Ok(office::rebuild_bounded(&name, &sanitized, &edits, OFFICE_LIMIT)?.0)
     }
 }
 
@@ -479,6 +481,9 @@ const MALFORMED: &str = "CSV skipped because a record width differs from the hea
 const AMBIGUOUS: &str = "CSV skipped because the delimiter is ambiguous.";
 
 pub(super) fn warning(error: &anyhow::Error) -> Option<&'static str> {
+    if error.to_string() == office::OFFICE_MEMORY_LIMIT {
+        return Some("office_memory_limit: Office file skipped because the package exceeds the 512 MiB memory limit.");
+    }
     [XLSX_DROP, AMBIGUOUS, MALFORMED]
         .into_iter()
         .find(|msg| error.to_string() == *msg)

@@ -1837,7 +1837,26 @@ fn walk(
     Ok(result)
 }
 fn read_package(input: &[u8]) -> Result<(BTreeMap<String, Vec<u8>>, u64)> {
+    read_package_bounded(input, None)
+}
+
+pub const OFFICE_MEMORY_LIMIT: &str = "office_memory_limit";
+
+fn read_package_bounded(
+    input: &[u8],
+    limit: Option<u64>,
+) -> Result<(BTreeMap<String, Vec<u8>>, u64)> {
     let mut zip = zip::ZipArchive::new(Cursor::new(input))?;
+    // Account for the live archive before inflating any members. Archives
+    // using data descriptors also need the running check below.
+    let remaining = limit.map(|limit| limit.saturating_sub(input.len() as u64));
+    if let Some(remaining) = remaining {
+        ensure!(
+            zip.decompressed_size()
+                .is_none_or(|size| size <= u128::from(remaining)),
+            OFFICE_MEMORY_LIMIT
+        );
+    }
     // ZipArchive indexes by name and collapses exact duplicates. Count the
     // original central-directory records before trusting that index.
     let mut central = usize::try_from(zip.central_directory_start())?;
@@ -1882,21 +1901,28 @@ fn read_package(input: &[u8]) -> Result<(BTreeMap<String, Vec<u8>>, u64)> {
             continue;
         }
         ensure!(
-            part.size() <= part.compressed_size().saturating_mul(100),
+            part.size()
+                <= part
+                    .compressed_size()
+                    .saturating_mul(crate::parsers::MAX_RATIO),
             "Office expansion ratio exceeds 100:1 at {name}"
         );
-        let mut bytes = Vec::new();
         let declared = part.size();
-        part.by_ref()
-            .take(declared.saturating_add(1))
-            .read_to_end(&mut bytes)?;
+        total = total
+            .checked_add(declared)
+            .context("Office size overflow")?;
+        let mut bytes = Vec::new();
+        if let Some(remaining) = remaining {
+            ensure!(total <= remaining, OFFICE_MEMORY_LIMIT);
+            bytes
+                .try_reserve_exact(usize::try_from(declared)?)
+                .map_err(|_| anyhow::anyhow!(OFFICE_MEMORY_LIMIT))?;
+        }
+        part.by_ref().take(declared).read_to_end(&mut bytes)?;
         ensure!(
-            bytes.len() as u64 == part.size(),
+            bytes.len() as u64 == declared && part.read(&mut [0])? == 0,
             "Office declared/actual size mismatch at {name}"
         );
-        total = total
-            .checked_add(bytes.len() as u64)
-            .context("Office size overflow")?;
         parts.insert(name, bytes);
     }
     Ok((parts, total))
@@ -2214,10 +2240,14 @@ pub fn rebuild(
     input: &[u8],
     edits: &BTreeMap<String, Edit>,
 ) -> Result<(Vec<u8>, Report)> {
-    rebuild_inner(name,input,edits).map_err(|e|anyhow::anyhow!("This Office file cannot be safely prepared for listing: {name}: {e:#}. Save a supported, unencrypted .docx/.xlsx/.pptx without macros or external dependencies, then re-ingest, or exclude this file."))
+    rebuild_bounded(name,input,edits,None).map_err(|e|anyhow::anyhow!("This Office file cannot be safely prepared for listing: {name}: {e:#}. Save a supported, unencrypted .docx/.xlsx/.pptx without macros or external dependencies, then re-ingest, or exclude this file."))
 }
 pub fn inspect(name: &str, input: &[u8]) -> Result<Report> {
-    let (parts, total) = read_package(input)?;
+    inspect_bounded(name, input, None)
+}
+
+pub fn inspect_bounded(name: &str, input: &[u8], limit: Option<u64>) -> Result<Report> {
+    let (parts, total) = read_package_bounded(input, limit)?;
     validate_graph(&parts, name.rsplit('.').next().unwrap_or(""))?;
     let mut report = Report {
         allowlist_version: ALLOWLIST_VERSION,
@@ -2459,14 +2489,15 @@ pub fn edit_with_chart_sources(
     }
     Ok((output, report))
 }
-fn rebuild_inner(
+pub fn rebuild_bounded(
     name: &str,
     input: &[u8],
     edits: &BTreeMap<String, Edit>,
+    limit: Option<u64>,
 ) -> Result<(Vec<u8>, Report)> {
     let ext = name.rsplit('.').next().unwrap_or("");
     ensure!(words("docx xlsx pptx", ext), "unsupported Office extension");
-    let (mut parts, expanded) = read_package(input)?;
+    let (mut parts, expanded) = read_package_bounded(input, limit)?;
     let source_parts = parts.len();
     let mut report = Report::default();
     let mut trees = BTreeMap::new();
@@ -2969,7 +3000,8 @@ fn rebuild_inner(
     }
     let output = zip.finish()?.into_inner();
     // The independent walk reopens ZIP headers, type table and relationships.
-    let reopened = inspect(name, &output)?;
+    drop(rewritten);
+    let reopened = inspect_bounded(name, &output, limit)?;
     report.allowlist_version = ALLOWLIST_VERSION;
     report.warnings.extend(reopened.warnings);
     report.inventory = reopened.inventory;
@@ -3018,6 +3050,35 @@ fn validate_references(root: &Node, part: &str, ids: Option<&BTreeSet<String>>) 
 #[cfg(test)]
 mod media_tests {
     use super::*;
+
+    #[test]
+    fn bounded_package_refuses_aggregate_before_inflation() {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for name in ["first.xml", "second.xml"] {
+            zip.start_file(
+                name,
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+            zip.write_all(&[0; 1024]).unwrap();
+        }
+        let input = zip.finish().unwrap().into_inner();
+        let limit = Some(input.len() as u64 + 1536);
+        let error = rebuild_bounded("test.docx", &input, &BTreeMap::new(), limit)
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), OFFICE_MEMORY_LIMIT);
+        assert_eq!(
+            inspect_bounded("test.docx", &input, limit)
+                .err()
+                .unwrap()
+                .to_string(),
+            OFFICE_MEMORY_LIMIT
+        );
+        assert_eq!(read_package(&input).unwrap().1, 2048);
+    }
+
     #[test]
     fn png_declaring_huge_dimensions_exceeds_decode_limit() {
         let mut encoded = Cursor::new(Vec::new());

@@ -307,17 +307,16 @@ fn metadata_document(
         let at = format!("pdf/object[{}:{}]", id.0, id.1);
         walk(object, &at, 0, &doc, out)?;
         if let Object::Stream(stream) = object {
-            if decoded_ids.contains(id) {
+            // The Reader callback already bounded and counted object streams.
+            if decoded_ids.contains(id) && !stream.dict.has_type(b"ObjStm") {
                 let raw = stream.content.len() as u64;
                 let max = ratio_limit
                     .saturating_sub(expanded)
                     .min(raw.saturating_add(DOCUMENT_BYTES.saturating_sub(amplification)));
                 let size = decoded_size(stream, &at, max)?;
                 receipts.insert(*id, size);
-                if !stream.dict.has_type(b"ObjStm") {
-                    expanded += size;
-                    amplification += stream_expansion(size, raw);
-                }
+                expanded += size;
+                amplification += stream_expansion(size, raw);
             }
         }
     }
@@ -513,6 +512,8 @@ fn decoded_size(stream: &lopdf::Stream, at: &str, max: u64) -> Result<u64> {
                         );
                     }
                 }
+                let encoded_size = encoded.len() as u64;
+                let max = max.min(encoded_size.saturating_mul(crate::parsers::MAX_RATIO));
                 let mut decoder =
                     flate2::read::ZlibDecoder::new(encoded).take(max.saturating_add(1));
                 let decoded = std::io::copy(&mut decoder, &mut std::io::sink())

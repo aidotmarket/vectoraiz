@@ -6,6 +6,8 @@ use mailparse::{DispositionType, MailHeaderMap};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, io::BufRead, path::Path};
 
+// The 128 MiB message and 256 MiB projection limits leave ample headroom
+// for MIME decoding below the worker's 1,536 MiB RSS watchdog.
 pub const MAX_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_DEPTH: usize = 16;
 const MAX_PARTS: usize = 512;
