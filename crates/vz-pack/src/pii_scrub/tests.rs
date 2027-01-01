@@ -26,15 +26,24 @@ fn run(plan: Prepared) -> ScrubProvenanceReceipt {
 }
 
 #[test]
-fn pii_scrub_ai_guide_uses_paths_only_and_validates_json() {
+fn pii_scrub_ai_guide_omits_paths_and_validates_json() {
     let (dir, input, output) = fixture();
     let home = dir.path().canonicalize().unwrap();
-    let source = input.join("report.csv");
+    let source = input.join("SourceCanary@example.invalid.csv");
+    let output = output.join("OutputCanary");
     fs::write(&source, "private-content-marker,private@example.invalid").unwrap();
     let sources = [source];
-    handoff::prepare(&home, &sources, Some(&output)).unwrap();
+    handoff::prepare(&home).unwrap();
     let guide = fs::read_to_string(home.join(".vectoraiz/WORK_WITH_MY_AI.md")).unwrap();
-    assert!(guide.contains(sources[0].to_str().unwrap()));
+    for canary in [
+        "SourceCanary",
+        "OutputCanary",
+        home.to_str().unwrap(),
+        "cli_path",
+    ] {
+        assert!(!guide.contains(canary));
+    }
+    assert!(guide.contains("~/.vectoraiz/control.sock"));
     assert!(!guide.contains("private-content-marker"));
     assert!(!guide.contains("private@example.invalid"));
     let mut config = serde_json::json!({
@@ -87,6 +96,127 @@ fn pii_scrub_checks_identifiers_and_allows_exact_phrases() {
     assert_eq!(
         replace("Name: Jo Smith\nAddress: 8 Main Street"),
         "Name: [PERSON]\nAddress: [ADDRESS]"
+    );
+}
+
+#[test]
+fn pii_scrub_handoff_effective_actions_and_key_precedence() {
+    let (dir, input, output) = fixture();
+    fs::write(
+        input.join("contacts.csv"),
+        "Email,Private\nalice@example.invalid,bob@example.invalid\n",
+    )
+    .unwrap();
+    let config = handoff::Config {
+        selected_sources: vec![input],
+        output_folder: output.clone(),
+        policy: PiiScrubPolicy {
+            column_actions: BTreeMap::from([
+                ("Email".into(), Action::Keep),
+                ("Private".into(), Action::Drop),
+            ]),
+            ..Default::default()
+        },
+    };
+    let loaded = handoff::load(dir.path(), Some(&serde_json::to_string(&config).unwrap())).unwrap();
+    let mut config: handoff::Config =
+        serde_json::from_value(serde_json::to_value(loaded).unwrap()["config"].clone()).unwrap();
+    let prepare = |policy| preview(&config.selected_sources, &output, policy, &[]).unwrap();
+    let plan = prepare(config.policy.clone());
+    let columns = &plan.preview.detected_columns;
+    assert_eq!(
+        (columns[0].action, columns[1].action),
+        (Action::Keep, Action::Drop)
+    );
+    config
+        .policy
+        .column_actions
+        .insert(columns[0].column_key.clone(), Action::Replace);
+    config
+        .policy
+        .column_actions
+        .insert(columns[1].column_key.clone(), Action::Keep);
+    let receipt = run(plan);
+    assert_eq!(
+        (receipt.kept_columns_count, receipt.columns_dropped_count),
+        (1, 1)
+    );
+    let file = output.join("contacts-cleaned.csv");
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "Email\nalice@example.invalid\n"
+    );
+    fs::remove_dir_all(&output).unwrap();
+    let plan = prepare(config.policy);
+    let columns = &plan.preview.detected_columns;
+    assert_eq!(
+        (columns[0].action, columns[1].action),
+        (Action::Replace, Action::Keep)
+    );
+    let receipt = run(plan);
+    assert_eq!(
+        (receipt.kept_columns_count, receipt.columns_dropped_count),
+        (1, 0)
+    );
+    assert_eq!(
+        fs::read_to_string(file).unwrap(),
+        "Email,Private\n[EMAIL_001],bob@example.invalid\n"
+    );
+}
+
+#[test]
+fn pii_scrub_preview_keys_exclude_kept_and_dropped_names_from_discovery() {
+    let (_dir, input, output) = fixture();
+    let mut roots = vec![];
+    for (folder, person) in [("one", "Alice Example"), ("two", "David Example")] {
+        let root = input.join(folder);
+        fs::create_dir(&root).unwrap();
+        fs::write(
+            root.join("contacts.csv"),
+            format!("Name,Value\n{person},1\n"),
+        )
+        .unwrap();
+        roots.push(root);
+    }
+    let memo = input.join("memo.txt");
+    let text = "Alice Example and David Example";
+    fs::write(&memo, text).unwrap();
+    roots.push(memo);
+    let mut policy = PiiScrubPolicy::default();
+    let original = preview(&roots, &output, policy.clone(), &[]).unwrap();
+    let keys: Vec<_> = original
+        .preview
+        .detected_columns
+        .iter()
+        .filter(|col| col.name == "Name")
+        .map(|col| col.column_key.clone())
+        .collect();
+    assert_eq!(keys.len(), 2);
+    assert_ne!(keys[0], keys[1]);
+    policy.column_actions = BTreeMap::from([
+        (keys[0].clone(), Action::Keep),
+        (keys[1].clone(), Action::Drop),
+    ]);
+    let plan = preview(&roots, &output, policy, &[]).unwrap();
+    assert_eq!(plan.preview.detected_columns[0].action, Action::Keep);
+    assert_eq!(plan.preview.detected_columns[2].action, Action::Drop);
+    assert!(plan.preview.sample_diffs.is_empty());
+    let receipt = run(plan);
+    assert_eq!(
+        (receipt.kept_columns_count, receipt.columns_dropped_count),
+        (1, 1)
+    );
+    assert_eq!(
+        fs::read_to_string(output.join("contacts-cleaned.csv")).unwrap(),
+        "Name,Value\nAlice Example,1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(output.join("contacts-2-cleaned.csv")).unwrap(),
+        "Value\n1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(output.join("memo-cleaned.txt")).unwrap(),
+        text
     );
 }
 
@@ -398,6 +528,15 @@ fn pii_scrub_office_rebuilds_all_three_formats() {
 }
 
 const PHONE_CASES: &[(&str, &str)] = &[
+    ("2024-05-01 06-12345678", "2024-05-01 [PHONE]"),
+    ("2024-05-01 0171 1234567", "2024-05-01 [PHONE]"),
+    ("12.05.2024 0171 1234567", "12.05.2024 [PHONE]"),
+    ("2024-05-01 020 7946 0958", "2024-05-01 [PHONE]"),
+    ("2024-05-01 (415) 555-0182", "2024-05-01 [PHONE]"),
+    ("2024-05-01 3 items", "2024-05-01 3 items"),
+    ("+44 20 7946 0958 2024-05-01", "[PHONE] 2024-05-01"),
+    ("2024/07911 123456", "2024/[PHONE]"),
+    ("+44 20 7946 0958/07911 123456", "[PHONE]/[PHONE]"),
     ("030/12345678", "[PHONE]"),
     ("0171/1234567", "[PHONE]"),
     ("089/1234567", "[PHONE]"),
@@ -450,7 +589,7 @@ fn pii_scrub_phone_detection_and_readback() {
     for &(input, expected) in PHONE_CASES {
         let actual = detector.replace(input, None, false, |_, _, _| {});
         assert_eq!(actual, expected, "{input}");
-        assert!(detector.matches(input), "{input}");
+        assert_eq!(detector.matches(input), input != expected, "{input}");
         assert!(!detector.matches(expected), "{expected}");
     }
     let (_dir, input, output) = fixture();
@@ -902,47 +1041,8 @@ fn pii_scrub_xlsx_first_column_drop_skips_single_sheet() {
 
 #[test]
 fn pii_scrub_xlsx_column_actions_are_sheet_local() {
-    use std::io::{Cursor, Read, Write};
     let (_dir, input, output) = fixture();
-    let sample = include_bytes!("../../tests/fixtures/office-public/WithVariousData.xlsx");
-    let mut source = zip::ZipArchive::new(Cursor::new(sample)).unwrap();
-    let mut writer = zip::ZipWriter::new(fs::File::create(input.join("a.xlsx")).unwrap());
-    for idx in 0..source.len() {
-        let mut part = source.by_index(idx).unwrap();
-        let name = part.name().to_owned();
-        let mut content = Vec::new();
-        part.read_to_end(&mut content).unwrap();
-        if matches!(
-            name.as_str(),
-            "xl/worksheets/sheet2.xml" | "xl/worksheets/sheet3.xml"
-        ) {
-            let values = if name.contains("sheet2") {
-                ["Name", "Jane Doe", "John Smith"]
-            } else {
-                ["Address", "8 Main Street", "9 West Road"]
-            };
-            let rows = values
-                .iter()
-                .enumerate()
-                .map(|(i, v)| {
-                    format!(
-                        r#"<row r="{0}"><c r="A{0}" t="inlineStr"><is><t>{v}</t></is></c></row>"#,
-                        i + 1
-                    )
-                })
-                .collect::<String>();
-            content = String::from_utf8(content)
-                .unwrap()
-                .replace("<sheetData/>", &format!("<sheetData>{rows}</sheetData>"))
-                .replace("ref=\"A1\"", "ref=\"A1:A3\"")
-                .into_bytes();
-        }
-        writer
-            .start_file(name, zip::write::SimpleFileOptions::default())
-            .unwrap();
-        writer.write_all(&content).unwrap();
-    }
-    writer.finish().unwrap();
+    super::fixtures::xlsx(&input.join("a.xlsx"), ["Name", "Jane Doe", "John Smith"]);
     let prepare = |policy| preview(std::slice::from_ref(&input), &output, policy, &[]).unwrap();
     let plan = prepare(anonymous());
     assert_eq!(plan.preview.files_scanned, 1, "{:?}", plan.preview.warnings);
@@ -1256,7 +1356,17 @@ fn pii_scrub_prose_names_and_addresses() {
     })
     .unwrap();
     let mut replace = |s: &str| detector.replace(s, None, false, |_, _, _| {});
+    for prose in [
+        "Connect via port 443.",
+        "Route via channel 12.",
+        "Forward via interface 2.",
+        "via node 3",
+        "Via port 443",
+    ] {
+        assert_eq!(replace(prose), prose);
+    }
     for address in [
+        "Via Roma 12, 00184 Roma",
         "Calle de Serrano 45, 28001 Madrid",
         "Wilhelminakade 909, 3072 AP Rotterdam, Netherlands",
         "Friedrichstrasse 112, 10117 Berlin",

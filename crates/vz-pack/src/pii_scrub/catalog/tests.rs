@@ -196,6 +196,26 @@ fn catalog_hash_gate_and_disk_states() {
 }
 
 #[test]
+fn catalog_gate_ignores_nested_ds_store_and_deleted_descendants() {
+    let (_temp, home, source) = setup();
+    fs::create_dir(source.join("nested")).unwrap();
+    fs::write(source.join("nested/one.txt"), "hello world").unwrap();
+    let folder = export(&home, &source, "clean");
+    let db = Catalog::open(&home).unwrap();
+    fs::write(folder.join("nested/.DS_Store"), "metadata").unwrap();
+    let report = db.index_gate(&home, &home).unwrap().unwrap();
+    assert!(report.verified);
+    assert_eq!(report.outputs.digests.len(), 1);
+    assert_eq!(
+        report.outputs.digests[&folder.join("nested/one-cleaned.txt")],
+        vz_core::pipeline::sha256(b"hello world")
+    );
+    fs::remove_dir_all(&folder).unwrap();
+    assert!(db.index_gate(&home, &home).unwrap().is_none());
+    assert!(!db.verify_folder(&home, &folder).unwrap().verified);
+}
+
+#[test]
 fn catalog_legacy_registry_manifest_gate() {
     let (_temp, home, source) = setup();
     fs::write(source.join("one.txt"), "fixture").unwrap();

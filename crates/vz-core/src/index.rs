@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -307,6 +307,7 @@ pub async fn index(
 #[derive(Default)]
 pub(crate) struct ScanOutcome {
     pub completed_walk: bool,
+    pub catalog_mismatch: bool,
     pub source: Option<std::path::PathBuf>,
     pub seen: HashSet<String>,
     pub succeeded: HashSet<String>,
@@ -323,6 +324,13 @@ pub(crate) struct ScanOutcome {
     pub seal_updates: Vec<(String, Seal)>,
 }
 
+/// A file under a tracked root must have an approved digest, including on reuse.
+#[derive(Default)]
+pub struct VerifiedOutputs {
+    pub roots: Vec<PathBuf>,
+    pub digests: HashMap<PathBuf, String>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn scan(
     state: &mut ScanWorkspace,
@@ -333,6 +341,7 @@ pub(crate) async fn scan(
     mut progress: impl FnMut(&Progress),
     include_files: Option<Vec<PathBuf>>,
     exclude_files: Vec<PathBuf>,
+    verified: Option<VerifiedOutputs>,
 ) -> Result<ScanOutcome> {
     let folder = folder.to_owned();
     if !folder.is_dir() {
@@ -480,6 +489,15 @@ pub(crate) async fn scan(
                     outcome.retain.insert(path_text.clone());
                 }
                 return Err(anyhow::anyhow!("generation directory unavailable: {error}"));
+            }
+            if let Some(approval) = &verified {
+                if approval.roots.iter().any(|root| path.starts_with(root))
+                    && approval.digests.get(&path) != Some(&hash)
+                {
+                    outcome.changed.insert(path_text.clone());
+                    outcome.catalog_mismatch = true;
+                    bail!("File changed after catalog verification. Use Verify folder in Library.");
+                }
             }
             let [staged, published] = state.unchanged(&path_text, &hash)?;
             let mut staged_error = None;

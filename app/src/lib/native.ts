@@ -179,8 +179,7 @@ export type AiConfig = { selected_sources: string[]; output_folder: string; poli
 type AiLoad = { found: false } | { found: true; modified_ms?: number; config: AiConfig };
 
 export const piiListSources = (paths: string[]) => invoke<SourceList>("pii_list_sources", { paths });
-export const piiPrepareAiHandoff = (selectedSources: string[], outputFolder: string | null) =>
-  invoke<AiGuide>("pii_prepare_ai_handoff", { selectedSources, outputFolder });
+export const piiPrepareAiHandoff = () => invoke<AiGuide>("pii_prepare_ai_handoff");
 export const piiLoadAiHandoff = (pastedJson?: string) =>
   invoke<AiLoad>("pii_load_ai_handoff", pastedJson === undefined ? undefined : { pastedJson });
 
@@ -208,7 +207,7 @@ export type PiiScrubPreview = {
     file_kind: string;
     name: string;
     entity_counts: Counts;
-    default_action: ColumnAction;
+    action: ColumnAction;
   }[];
   entity_counts: Counts;
   sample_diffs: {

@@ -746,6 +746,8 @@ impl Catalog {
 #[derive(Default, serde::Serialize)]
 pub struct Verification {
     pub verified: bool,
+    #[serde(skip)]
+    pub outputs: vz_core::index::VerifiedOutputs,
     pub mixed_relational_runs: bool,
     pub run_ids: BTreeSet<String>,
     pub files: Vec<CheckedFile>,
@@ -812,7 +814,35 @@ impl Catalog {
         }
         let mut result = Verification::default();
         for root in tracked {
+            // The index walker never follows links below the selected directory.
+            // A deleted descendant cannot contribute documents to this scan.
+            if let Ok(relative) = root.strip_prefix(&folder) {
+                let mut path = folder.clone();
+                let mut reachable = true;
+                for component in relative.components() {
+                    path.push(component);
+                    match path.symlink_metadata() {
+                        Ok(meta) if meta.is_dir() => {}
+                        Ok(_) => {
+                            reachable = false;
+                            break;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            reachable = false;
+                            break;
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                if !reachable {
+                    continue;
+                }
+            }
+            result.outputs.roots.push(root.clone());
             self.verify_into(&root, &batches, &mut result)?;
+        }
+        if result.outputs.roots.is_empty() {
+            return Ok(None);
         }
         result.finalize();
         Ok(Some(result))
@@ -890,7 +920,7 @@ impl Catalog {
             if entry.file_type().is_dir() {
                 continue;
             }
-            if path == folder.join(".DS_Store")
+            if entry.file_name() == ".DS_Store"
                 && entry.file_type().is_file()
                 && !expected.contains_key(path)
             {
@@ -901,6 +931,7 @@ impl Catalog {
                 "unverified"
             } else if let Ok(hash) = hash_output(path) {
                 if wanted.as_ref() == Some(&hash) {
+                    report.outputs.digests.insert(path.to_owned(), hash);
                     "present"
                 } else {
                     for id in matches.query_map([&hash], |r| r.get::<_, String>(0))? {
@@ -912,8 +943,9 @@ impl Catalog {
                                 .to_str()
                                 .context("invalid_output")?
                                 .to_owned(),
-                            hash,
+                            hash.clone(),
                         );
+                        report.outputs.digests.insert(path.to_owned(), hash);
                         "present"
                     } else if wanted.is_some() {
                         "modified_since_verification"

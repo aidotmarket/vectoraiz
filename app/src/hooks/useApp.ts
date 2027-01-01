@@ -337,6 +337,14 @@ export function useApp() {
       return result;
     } catch (cause) {
       let detail = String(cause);
+      if (typeof cause === "object" && cause && "error" in cause && cause.error === "catalog_verification_failed") {
+        const report = "verification" in cause ? cause.verification as FolderVerification : undefined;
+        const problem = report?.files?.find(file => file.disk_state !== "present");
+        const state = report?.mixed_relational_runs ? "mixed relational runs"
+          : problem?.disk_state.replaceAll("_", " ") ?? "unverified";
+        const file = problem && problem.path !== target ? " (" + problem.path + ")" : "";
+        detail = "Verification failed for " + target + file + " (" + state + "). Use Verify folder in Library before indexing again.";
+      }
       let skippedFolders: SkippedFolder[] = [];
       if (
         typeof cause === "object" &&

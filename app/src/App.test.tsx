@@ -639,6 +639,23 @@ it("indexes a manually entered library folder without file filters", async () =>
   }));
 });
 
+it("shows the folder and verification state when the catalog blocks indexing", async () => {
+  invoke.mockImplementation(async command => {
+    if (command === "pipeline_index") throw {
+      error: "catalog_verification_failed",
+      verification: { files: [{ path: "/clean/report.txt", disk_state: "modified_since_verification" }] },
+    };
+    return { available: false };
+  });
+  render(<App />);
+  await userEvent.type(await pathField(), "/clean");
+  await userEvent.click(at("Library").getByRole("button", { name: "Index folder" }));
+  const alert = await screen.findByText(/Verify folder in Library/);
+  expect(alert).toHaveTextContent("/clean/report.txt");
+  expect(alert).toHaveTextContent("modified since verification");
+  expect(alert).not.toHaveTextContent("[object Object]");
+});
+
 it("shows the final skipped-folder report when no files could be processed", async () => {
   const pending = deferred();
   invoke.mockImplementation(async command => command === "pipeline_index" ? pending.promise : { available: false });
@@ -2836,7 +2853,7 @@ it.each(["saved", "pasted"])("prepares the AI guide and validates %s JSON before
     selected_sources: ["/reports/one.csv"], output_folder: "/clean",
     policy: {
       mode: "category_tags", blocklist_terms: ["wh2"], allowlist_terms: ["Brand"],
-      locale: "fr-FR", strip_office_metadata: false, neutralize_filenames: true, column_actions: {},
+      locale: "fr-FR", strip_office_metadata: false, neutralize_filenames: true, column_actions: { Email: "keep", Private: "drop" },
     },
   };
   mockSourceList();
@@ -2844,6 +2861,14 @@ it.each(["saved", "pasted"])("prepares the AI guide and validates %s JSON before
   let blocked = true;
   piiInvoke.mockImplementation(async (command, args) => {
     if (command === "ai_control_start") return { prompt, guide_markdown: "Guide", state: { enabled: true } };
+    if (command === "pii_scrub_preview") return {
+      preview_id: args.policy.column_actions.key1 ? "overridden" : "initial",
+      files_scanned: 1, files_skipped: 0, warnings: [], entity_counts: {}, sample_diffs: [],
+      detected_columns: [
+        { name: "Email", column_key: "key1", file_kind: "csv", entity_counts: {}, action: args.policy.column_actions.key1 ?? "keep" },
+        { name: "Private", column_key: "key2", file_kind: "csv", entity_counts: {}, action: "drop" },
+      ],
+    };
     if (command === "pii_load_ai_handoff") return { found: true, config, modified_ms: 10 };
     if (command === "pii_resolve_paths" && args.validateOutput) {
       if (blocked) throw new Error("output_overlap");
@@ -2878,7 +2903,17 @@ it.each(["saved", "pasted"])("prepares the AI guide and validates %s JSON before
   expect(screen.getByRole("textbox", { name: "Corporate Blocklist" })).toHaveValue("wh2");
   expect(screen.getByRole("textbox", { name: "Protected Allowlist" })).toHaveValue("Brand");
   expect(screen.getByRole("combobox", { name: "Locale" })).toHaveValue("fr-FR");
-  expect(screen.getByRole("button", { name: "Scan & Preview" })).toBeEnabled();
+  await user.click(screen.getByRole("button", { name: "Scan & Preview" }));
+  const email = await screen.findByRole("combobox", { name: /Action for Email/ });
+  expect(email).toHaveValue("keep");
+  expect(screen.getByRole("combobox", { name: /Action for Private/ })).toHaveValue("drop");
+  fireEvent.change(email, { target: { value: "replace" } });
+  await user.click(screen.getByRole("button", { name: "Refresh preview" }));
+  await waitFor(() => expect(piiInvoke).toHaveBeenCalledWith("pii_scrub_preview", expect.objectContaining({
+    policy: expect.objectContaining({ column_actions: { Email: "keep", Private: "drop", key1: "replace" } }),
+  })));
+  expect(screen.getByRole("combobox", { name: /Action for Email/ })).toHaveValue("replace");
+  expect(screen.getByRole("combobox", { name: /Action for Private/ })).toHaveValue("drop");
 });
 
 it("opens Auto-Scrub PII from the six-link sidebar and exposes the available estate inventory", async () => {
@@ -3245,7 +3280,7 @@ it("inspects history, previews tracked files and writes attributed, append-only 
   expect(inspector.getAllByRole("listitem")[1]).toHaveTextContent("EMAIL 4 · PERSON 2");
   expect(inspector.getAllByRole("listitem")[1]).toHaveTextContent("3 dropped · 2 kept · Metadata stripped Yes");
   expect(inspector.getAllByText("Sheet 2 · Input column 1 → output column 2")).toHaveLength(2);
-  expect(inspector.getByText("Notes stay private on this Mac and are never included in buyer packages.")).toBeVisible();
+  expect(inspector.getByText("Notes stay local on this Mac and are never included in buyer packages. An authorized local AI assistant can read them while connected.")).toBeVisible();
   expect(inspector.getByText("Agent review").closest("article")).toHaveTextContent("AI: Analyst");
   expect(inspector.queryByText("Edit / Supersede")).toBeNull();
   fireEvent.change(inspector.getByLabelText("New tag"), { target: { value: "reviewed" } });
@@ -3414,8 +3449,8 @@ it("filters samples, requires a fresh policy and copies only the receipt even fo
       preview_id: args.policy.column_actions["file:1"] ? "fresh" : "old",
       files_scanned: 1, files_skipped: 0, warnings: [], entity_counts: { EMAIL: 1, TERM: 1 },
       detected_columns: [
-        { name: "Contact", column_key: "file:1", file_kind: "csv", entity_counts: { EMAIL: 1 }, default_action: "replace" },
-        { name: "", column_key: "file:2", file_kind: "csv", entity_counts: {}, default_action: "replace" },
+        { name: "Contact", column_key: "file:1", file_kind: "csv", entity_counts: { EMAIL: 1 }, action: "replace" },
+        { name: "", column_key: "file:2", file_kind: "csv", entity_counts: {}, action: "replace" },
       ],
       sample_diffs: [
         { column_key: "file:1", file_label: "file", location: "A1", entity_kind: "EMAIL", before: "a@example.org", after: "[EMAIL_001]" },
@@ -3572,6 +3607,9 @@ it("authorizes local control, applies live actions and revokes access from the t
   expect(screen.getByRole("radio", { name: "Category Tags" })).toBeChecked();
   expect(screen.getByRole("textbox", { name: "Corporate Blocklist" })).toHaveValue("project");
   await action("4", { kind: "preview" });
+  expect(piiInvoke).toHaveBeenCalledWith("ai_control_action_result", expect.objectContaining({
+    actionId: "4", snapshot: expect.objectContaining({ preview_id: "preview" }),
+  }));
   expect(screen.getByText("private@example.invalid")).toBeVisible();
   await action("5", { kind: "scrub" });
   expect(screen.getByText("Zero-Leak Verified")).toBeVisible();

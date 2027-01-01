@@ -39,6 +39,29 @@ pub(crate) fn begin_index(
     })
 }
 
+pub(crate) fn catalog_gate(
+    home: &Path,
+    folder: &Path,
+) -> Result<Option<vz_core::index::VerifiedOutputs>, tauri::ipc::InvokeError> {
+    // Let the scanner decide whether an unavailable source requires revocation.
+    // If it reappears before the walk, no file has an approved digest.
+    if !folder.is_dir() {
+        return Ok(Some(vz_core::index::VerifiedOutputs {
+            roots: vec![folder.to_owned()],
+            ..Default::default()
+        }));
+    }
+    let report = vz_pack::pii_scrub::catalog::Catalog::open(home)
+        .and_then(|db| db.index_gate(home, folder))
+        .map_err(|_| tauri::ipc::InvokeError::from("Catalog verification unavailable"))?;
+    match report {
+        Some(report) if !report.verified => Err(tauri::ipc::InvokeError::from(
+            serde_json::json!({"error":"catalog_verification_failed","verification":report}),
+        )),
+        report => Ok(report.map(|report| report.outputs)),
+    }
+}
+
 /// The desktop indexing command delegates source availability to the scanner:
 /// missing current selections must revoke, while a missing different source must
 /// preserve the published selection.
@@ -52,6 +75,7 @@ pub(crate) async fn index_command(
     control: &vz_core::active_index::ScanControl,
     include_files: Option<Vec<std::path::PathBuf>>,
     exclude_files: Vec<std::path::PathBuf>,
+    verified: Option<vz_core::index::VerifiedOutputs>,
 ) -> anyhow::Result<vz_core::index::Progress> {
     vz_core::active_index::reindex_controlled(
         data,
@@ -62,6 +86,7 @@ pub(crate) async fn index_command(
         control,
         include_files,
         exclude_files,
+        verified,
     )
     .await
 }
@@ -142,6 +167,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cleaned_output_index_enforces_catalog_and_revokes_missing_source() {
+        use vz_pack::pii_scrub;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let assets = repo.join(".assets");
+        let engines = vz_core::engine::Engines::load_embedding(
+            &assets,
+            &repo.join("spike/fixtures/models.json"),
+            true,
+        )
+        .unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let source = home.join("source");
+        let output = home.join("clean");
+        std::fs::create_dir_all(source.join("nested")).unwrap();
+        std::fs::write(source.join("nested/a.txt"), "A searchable original.").unwrap();
+        std::fs::write(source.join("nested/b.txt"), "A searchable document.").unwrap();
+        let plan = pii_scrub::preview(&[source], &output, Default::default(), &[]).unwrap();
+        let receipt =
+            plan.run_catalogued(&home, "run".into(), None, &Default::default(), &mut |_| {});
+        assert_eq!(receipt.status, "done");
+        std::fs::write(output.join("nested/.DS_Store"), "metadata").unwrap();
+        let scan = |folder: std::path::PathBuf, verified| {
+            let (data, engines, assets) = (&data, &engines, &assets);
+            async move {
+                index_command(
+                    data.path(),
+                    &folder,
+                    engines,
+                    assets,
+                    |_| {},
+                    &Default::default(),
+                    None,
+                    vec![],
+                    verified,
+                )
+                .await
+            }
+        };
+        let docs =
+            || State::review_documents(&vz_core::active_index::resolve_state(data.path())).unwrap();
+        let approved = catalog_gate(&home, &output).unwrap();
+        scan(output.clone(), approved).await.unwrap();
+        assert_eq!(docs().len(), 2);
+        let missing = home.join("missing");
+        assert!(
+            scan(missing.clone(), catalog_gate(&home, &missing).unwrap())
+                .await
+                .is_err()
+        );
+        assert_eq!(docs().len(), 2);
+        let approved = catalog_gate(&home, &output).unwrap();
+        let file = output.join("nested/b-cleaned.txt");
+        std::fs::write(&file, "A searchable different").unwrap();
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().len(),
+            "A searchable document.".len() as u64
+        );
+        assert!(catalog_gate(&home, &output).is_err());
+        let error = scan(output.clone(), approved).await.unwrap_err();
+        assert!(
+            error.to_string().contains("catalog verification"),
+            "{error}"
+        );
+        let retained = docs();
+        assert_eq!(retained.len(), 1);
+        assert!(retained[0].path.ends_with("a-cleaned.txt"));
+        std::fs::write(&file, "A searchable document.").unwrap();
+        scan(output.clone(), catalog_gate(&home, &output).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(docs().len(), 2);
+        std::fs::remove_dir_all(&output).unwrap();
+        assert!(scan(output.clone(), catalog_gate(&home, &output).unwrap())
+            .await
+            .is_err());
+        assert!(docs().is_empty());
+        scan(home.clone(), catalog_gate(&home, &home).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(docs().len(), 2);
+    }
+
+    #[tokio::test]
     async fn desktop_index_missing_source_and_startup_cancel() {
         use vz_core::{active_index, engine::Engines};
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -176,6 +286,7 @@ mod tests {
                 &control,
                 None,
                 vec![],
+                None,
             )
             .await?;
             Ok(())
@@ -220,7 +331,8 @@ mod tests {
             |_| {},
             &control,
             None,
-            vec![]
+            vec![],
+            None,
         )
         .await
         .is_err());

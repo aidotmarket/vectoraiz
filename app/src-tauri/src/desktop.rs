@@ -896,14 +896,7 @@ async fn pipeline_index<R: tauri::Runtime>(
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
         }
-        let gate = vz_pack::pii_scrub::catalog::Catalog::open(&home)
-            .and_then(|db| db.index_gate(&home, std::path::Path::new(&folder)))
-            .map_err(|_| tauri::ipc::InvokeError::from("Catalog verification unavailable"))?;
-        if let Some(report) = gate.filter(|r| !r.verified) {
-            return Err(tauri::ipc::InvokeError::from(
-                serde_json::json!({"error":"catalog_verification_failed","verification":report}),
-            ));
-        }
+        let verified = desktop_pipeline::catalog_gate(&home, std::path::Path::new(&folder))?;
         let run = || -> anyhow::Result<serde_json::Value> {
             let engines = cache.get_or_load(false, || {
                 vz_core::engine::Engines::load_embedding(&assets, &pins, pipeline_cpu_requested())
@@ -923,6 +916,7 @@ async fn pipeline_index<R: tauri::Runtime>(
                     &scan_control,
                     include_files,
                     exclude_files.unwrap_or_default(),
+                    verified,
                 ))?;
             Ok(serde_json::to_value(result)?)
         };

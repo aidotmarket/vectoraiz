@@ -502,6 +502,13 @@ fn decide_scan(
     if current && outcome.unavailable {
         return ScanDecision::RevokeSource;
     }
+    if outcome.catalog_mismatch {
+        return if current {
+            ScanDecision::RevokeSource
+        } else {
+            ScanDecision::RevokeFailedPaths
+        };
+    }
     if current && outcome.completed_walk {
         return if outcome.stats.infrastructure_failed == 0 {
             ScanDecision::Publish
@@ -1038,6 +1045,7 @@ pub(crate) struct ScanOptions<'a> {
     pub control: Option<&'a ScanControl>,
     pub include_files: Option<Vec<PathBuf>>,
     pub exclude_files: Vec<PathBuf>,
+    pub verified: Option<crate::index::VerifiedOutputs>,
 }
 
 /// Scan reads only committed published content and writes only private retry work.
@@ -1056,6 +1064,7 @@ pub(crate) async fn scan_candidate(
         control,
         include_files,
         exclude_files,
+        verified,
     } = options;
     use crate::{
         index::{ScanRow, ScanWorkspace},
@@ -1176,6 +1185,7 @@ pub(crate) async fn scan_candidate(
             progress,
             include_files,
             exclude_files,
+            verified,
         );
         let mut run = Box::pin(run);
         futures::future::poll_fn(|cx| {
@@ -1472,9 +1482,15 @@ pub(crate) async fn scan_candidate(
     }
     if decision != ScanDecision::Publish {
         let resume = !workspace.staged()?.is_empty();
-        let error = validate_publication(&outcome.stats, populated)
-            .err()
-            .unwrap_or_else(|| anyhow::anyhow!("publication refused"));
+        let error = if outcome.catalog_mismatch {
+            anyhow::anyhow!(
+                "File changed after catalog verification. Use Verify folder in Library."
+            )
+        } else {
+            validate_publication(&outcome.stats, populated)
+                .err()
+                .unwrap_or_else(|| anyhow::anyhow!("publication refused"))
+        };
         let message = error.to_string().replace("; Re-index to resume", "");
         let message = format!(
             "{message}{}{}",
@@ -1543,6 +1559,7 @@ pub async fn reindex_controlled(
     control: &ScanControl,
     include_files: Option<Vec<PathBuf>>,
     exclude_files: Vec<PathBuf>,
+    verified: Option<crate::index::VerifiedOutputs>,
 ) -> Result<crate::index::Progress> {
     fs::create_dir_all(data)?;
     let _selection = selection_fence(data, true)?;
@@ -1557,6 +1574,7 @@ pub async fn reindex_controlled(
             control: Some(control),
             include_files,
             exclude_files,
+            verified,
             ..Default::default()
         },
     )
@@ -1687,6 +1705,7 @@ mod tests {
                 &control,
                 None,
                 vec![],
+                None,
             )
             .await;
             CANCEL_HOOK.with(|hook| *hook.borrow_mut() = None);

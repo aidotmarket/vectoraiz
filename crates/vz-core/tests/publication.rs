@@ -213,6 +213,7 @@ async fn t5_t7_cancel_reuses_only_confirmed_successes_and_empty_cancel_has_no_hi
         &control,
         None,
         vec![],
+        None,
     )
     .await
     .unwrap_err();
@@ -238,6 +239,7 @@ async fn t5_t7_cancel_reuses_only_confirmed_successes_and_empty_cancel_has_no_hi
         &control,
         None,
         vec![],
+        None,
     )
     .await
     .unwrap_err();
@@ -1134,6 +1136,61 @@ async fn unsupported_checksum_valid_wal_stops_before_cleanup() {
 }
 
 #[tokio::test]
+async fn catalog_digest_mismatch_refuses_partial_switch_and_keeps_unrelated_index() {
+    let (engines, assets) = fixture();
+    let data = tempfile::tempdir().unwrap();
+    let current = tempfile::tempdir().unwrap();
+    fs::write(
+        current.path().join("old.txt"),
+        "Published unrelated source.",
+    )
+    .unwrap();
+    active_index::reindex(
+        data.path(),
+        current.path(),
+        &engines,
+        &assets,
+        |_| {},
+        || false,
+    )
+    .await
+    .unwrap();
+    let before = rows(data.path());
+    let candidate = tempfile::tempdir().unwrap();
+    let root = candidate.path().canonicalize().unwrap();
+    let first = root.join("a.txt");
+    let last = root.join("z.txt");
+    fs::write(&first, "Approved document.").unwrap();
+    fs::write(&last, "Original content.").unwrap();
+    let verified = vz_core::index::VerifiedOutputs {
+        roots: vec![root.clone()],
+        digests: [&first, &last]
+            .into_iter()
+            .map(|path| (path.clone(), vz_core::pipeline::file_sha256(path).unwrap()))
+            .collect(),
+    };
+    fs::write(&last, "Replaced content.").unwrap();
+    let error = active_index::reindex_controlled(
+        data.path(),
+        &root,
+        &engines,
+        &assets,
+        |_| {},
+        &ScanControl::default(),
+        None,
+        vec![],
+        Some(verified),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("catalog verification"),
+        "{error}"
+    );
+    assert_eq!(rows(data.path()), before);
+}
+
+#[tokio::test]
 async fn selected_files_replace_only_the_requested_scope() {
     let (engines, assets) = fixture();
     let data = tempfile::tempdir().unwrap();
@@ -1164,6 +1221,7 @@ async fn selected_files_replace_only_the_requested_scope() {
             &ScanControl::default(),
             include,
             exclude,
+            None,
         )
         .await
         .unwrap();
@@ -1187,6 +1245,7 @@ async fn selected_files_replace_only_the_requested_scope() {
             &ScanControl::default(),
             Some(vec![link]),
             vec![],
+            None,
         )
         .await
         .unwrap_err();

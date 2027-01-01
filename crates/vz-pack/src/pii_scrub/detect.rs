@@ -63,7 +63,13 @@ static PATTERNS: LazyLock<Vec<(Kind, Regex)>> = LazyLock::new(|| {
         (
             ADDRESS,
             regex(
-                r"(?i)\b(?:Calle|Avenida|Avda\.?|Paseo|Plaza|Rua|Via)[ \t]+(?:[\p{L}\p{M}'’.-]+[ \t]+){1,5}[0-9]{1,5}[a-z]?\b(?:,[ \t]*[0-9]{4,5}[ \t]+[\p{L}\p{M} .'-]{2,30})?",
+                r"\bVia[ \t]+(?:[\p{L}\p{M}'’.-]+[ \t]+){1,5}[0-9]{1,5}[a-z]?,[ \t]*[0-9]{5}[ \t]+[\p{L}\p{M} .'-]{2,30}",
+            ),
+        ),
+        (
+            ADDRESS,
+            regex(
+                r"(?i)\b(?:Calle|Avenida|Avda\.?|Paseo|Plaza|Rua)[ \t]+(?:[\p{L}\p{M}'’.-]+[ \t]+){1,5}[0-9]{1,5}[a-z]?\b(?:,[ \t]*[0-9]{4,5}[ \t]+[\p{L}\p{M} .'-]{2,30})?",
             ),
         ),
         (
@@ -693,9 +699,11 @@ struct Exclusions {
 }
 
 fn nonphones(text: &str, groups: &[regex::Match<'_>]) -> Exclusions {
+    // A leading-zero area code followed by local groups (e.g. 0475/12.24.56)
+    // is not a year-first date.
     static DATE: LazyLock<Regex> = LazyLock::new(|| {
         regex(
-            r"\b(?:[0-9]{1,2}[./-][0-9]{1,2}[./-][0-9]{4}|[0-9]{4}[./-](?:0?[1-9]|1[0-2])[./-](?:0?[1-9]|[12][0-9]|3[01]))(?:[ T][0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?)?\b",
+            r"\b(?:(?:0?[1-9]|[12][0-9]|3[01])[./-](?:0?[1-9]|[12][0-9]|3[01])[./-][12][0-9]{3}|[12][0-9]{3}[./-](?:0?[1-9]|1[0-2])[./-](?:0?[1-9]|[12][0-9]|3[01]))(?:[ T][0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?)?\b",
         )
     });
     static ISBN: LazyLock<Regex> =
@@ -866,6 +874,10 @@ fn phone_candidates(
     let mut invalid_card_end = 0;
     for (i, first) in groups.iter().enumerate() {
         let start = first.start();
+        // A date is a complete unit, even if a phone or quantity follows.
+        if overlaps(&excluded.dates, start, first.end()) {
+            continue;
+        }
         let prefix = &text[..start];
         let offset = prefix.char_indices().rev().nth(63).map_or(0, |(i, _)| i);
         let labelled = hint == Some(PHONE) || LABEL.is_match(&prefix[offset..]);
@@ -881,6 +893,9 @@ fn phone_candidates(
         {
             continue;
         }
+        let joined_to_phone = follows_phone[i]
+            && i > 0
+            && matches!(&text[groups[i - 1].end()..start], " " | "-" | ".");
         let mut digits = 0;
         let mut candidates = Vec::new();
         let mut sizes = Vec::new();
@@ -891,13 +906,19 @@ fn phone_candidates(
                 && (!matches!(separator, " " | "-" | "/" | "." | "")
                     || group.as_str().starts_with('+')
                     || excluded.boundaries.contains(&group.start())
+                    || excluded.dates.contains_key(&group.start())
                     || (separator == "/"
                         && digits < 7
                         && group.as_str().len() >= 5
                         && !labelled
                         && !prefixed
-                        && !first.as_str().starts_with('0')
-                        && (digits <= 2 || sizes.len() > 1)))
+                        // A leading zero can be a local area code, unless
+                        // this group is the tail of an already valid phone.
+                        && (!first.as_str().starts_with('0') || joined_to_phone)
+                        && (digits <= 2
+                            || sizes.len() > 1
+                            || group.as_str().starts_with('0')
+                            || digits == 4)))
             {
                 break;
             }
@@ -947,15 +968,10 @@ fn phone_candidates(
             }
             let value = &text[start..end];
             if !labelled && !prefixed {
-                let date = excluded
-                    .dates
-                    .range(..=start)
-                    .next_back()
-                    .is_some_and(|(_, &to)| end <= to);
                 let coordinates = value.split_once(' ').is_some_and(|(a, b)| {
                     !b.contains(' ') && a.matches('.').count() == 1 && b.matches('.').count() == 1
                 });
-                if date || coordinates {
+                if coordinates {
                     continue;
                 }
             }
@@ -982,13 +998,7 @@ fn phone_candidates(
             if labelled || prefixed || grouped {
                 phones[i].push(i + count);
                 follows_phone[i + count] = true;
-                // A following date can delimit a complete phone. A date
-                // inside the phone cannot truncate an otherwise valid span.
-                if matches!(parts, [3, 3, 4] | [3, 4, 4] | [5, 6] | [2, 2, 2, 2, 2])
-                    || groups
-                        .get(i + count)
-                        .is_some_and(|next| excluded.dates.contains_key(&next.start()))
-                {
+                if matches!(parts, [3, 3, 4] | [3, 4, 4] | [5, 6] | [2, 2, 2, 2, 2]) {
                     break;
                 }
             }

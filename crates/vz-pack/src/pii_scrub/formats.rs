@@ -497,7 +497,7 @@ impl Pass<'_> {
         if let std::collections::btree_map::Entry::Vacant(entry) = headers.entry(identity.clone()) {
             let name = if header { value } else { letters };
             ensure!(
-                self.column_action(name, &identity) != Action::Drop,
+                self.column_action(name, &self.column_key(&identity)) != Action::Drop,
                 XLSX_DROP
             );
             entry.insert((index, self.column(name, index, &identity), self.hint(index)));

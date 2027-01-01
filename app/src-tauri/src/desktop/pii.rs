@@ -22,6 +22,18 @@ struct Jobs {
 }
 
 impl PiiJobs {
+    pub(super) fn with_preview<T>(
+        &self,
+        id: &str,
+        map: impl FnOnce(&PiiScrubPreview) -> T,
+    ) -> Option<T> {
+        let jobs = self.0.lock().unwrap();
+        jobs.preview
+            .as_ref()
+            .filter(|plan| plan.preview.preview_id == id)
+            .map(|plan| map(&plan.preview))
+    }
+
     pub(super) fn remember(&self, roots: &[PathBuf]) {
         self.0.lock().unwrap().roots.extend(roots.iter().cloned());
     }
@@ -105,13 +117,10 @@ pub(super) fn resolve_paths(
 #[tauri::command]
 pub(super) async fn pii_prepare_ai_handoff<R: Runtime>(
     app: tauri::AppHandle<R>,
-    selected_sources: Vec<PathBuf>,
-    output_folder: Option<PathBuf>,
 ) -> Result<pii_scrub::handoff::Guide, String> {
     let home = app.path().home_dir().map_err(|_| "ai_guide_unavailable")?;
     tauri::async_runtime::spawn_blocking(move || {
-        pii_scrub::handoff::prepare(&home, &selected_sources, output_folder.as_deref())
-            .map_err(|_| "ai_guide_unavailable".into())
+        pii_scrub::handoff::prepare(&home).map_err(|_| "ai_guide_unavailable".into())
     })
     .await
     .map_err(|_| "ai_guide_unavailable".to_owned())?

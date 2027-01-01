@@ -94,7 +94,7 @@ function Preview({ preview, policy, change }: {
                 <td>{column.column_key} · {column.file_kind}</td>
                 <td><Counts counts={column.entity_counts} /></td>
                 <td><select aria-label={`Action for ${column.name.trim() || "column"} (${column.column_key})`}
-                  value={policy.column_actions[column.column_key] ?? column.default_action}
+                  value={policy.column_actions[column.column_key] ?? column.action}
                   onChange={(event) => change(column.column_key, event.target.value as ColumnAction)}>
                   <option value="replace">Replace</option>
                   <option value="drop">Drop</option>
@@ -523,7 +523,7 @@ export function PiiStudio({ state, control, onStart }: {
   }, [actionId]);
 
   // Acknowledge only after React commits the updated controls and result.
-  // Samples remain in the preview table. Only these summary fields go to IPC.
+  // Rust resolves the preview ID against the prepared job and builds the socket summary.
   useEffect(() => {
     if (!control?.enabled) return;
     const list = state.sources.list;
@@ -533,12 +533,7 @@ export function PiiStudio({ state, control, onStart }: {
       output_folder: output || null,
       policy,
       files: list && { total_files: state.sources.count, total_bytes: state.sources.bytes, truncated: list.truncated },
-      preview: preview && !stale ? {
-        preview_id: preview.preview_id, files_scanned: preview.files_scanned, files_skipped: preview.files_skipped,
-        datasets: preview.datasets, detected_columns: preview.detected_columns, entity_counts: preview.entity_counts,
-        warnings: preview.warnings.map((warning) => warning.endsWith("is kept unchanged and excluded from readback.")
-          ? "A kept column is excluded from readback." : warning),
-      } : null,
+      preview_id: preview && !stale ? preview.preview_id : null,
       receipt: receipt && { ...receiptFields(receipt), error: null },
       library: { indexed_folder: state.models?.last_indexed_folder ?? null, indexing: state.indexing },
       models: { ready: !!state.models?.ready, downloading: state.transferBusy, answer_ready: state.models?.answer?.state === "ready" },

@@ -167,6 +167,9 @@ jobs:
           export VZ_ESTATE_RUNTIME="$RUNNER_TEMP/estate-comparison"
           export VZ_ESTATE_WORKER="$PWD/target/debug/vz-parser-worker"
           cargo test --locked -p vz-pack --lib pii_scrub
+          cargo test --locked -p vectoraiz desktop::ai_control::tests
+          cargo test --locked -p vectoraiz cleaned_outputs::tests
+          cargo test --locked -p vectoraiz ipc_permissions
           cargo test --locked -p vectoraiz pii_scrub_worker
           cargo test --locked -p vz-core --lib estate_scan_real_worker_canaries -- --ignored
           cargo test --locked -p vz-pack --lib estate_scan_worker_refusals_are_item_exclusions -- --ignored

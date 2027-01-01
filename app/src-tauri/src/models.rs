@@ -973,6 +973,7 @@ mod scan_registration_tests {
                 &control,
                 None,
                 vec![],
+                None,
             ),
         );
         assert!(result.is_err());

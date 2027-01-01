@@ -506,6 +506,7 @@ impl Job<'_> {
             let source = &scope.sources[item.index];
             let mut file = item.reopen(&dir.file, &item.temp, &|| check(self.cancel))?;
             let mut pass = Pass::new(&mut detector, policy, source, self.cancel, 0);
+            // Readback uses the resolved output coordinates from the staged pass.
             pass.kept.clone_from(&item.kept);
             pass.hints.clone_from(&item.hints);
             pass.verify_file(&mut file, item.index, &mut self.receipt)?;

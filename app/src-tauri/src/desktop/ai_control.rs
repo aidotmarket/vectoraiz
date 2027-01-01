@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use vz_core::estate_inventory::open_inventory_source;
 use vz_pack::pii_scrub::{
     catalog::{Catalog, Change, Page},
-    handoff, DatasetSummary, DetectedColumn, PiiScrubPolicy, ScrubProvenanceReceipt,
+    handoff, DatasetSummary, PiiScrubPolicy, PiiScrubPreview, ScrubProvenanceReceipt,
 };
 
 const MAX_HEADER: usize = 16 * 1024;
@@ -210,17 +210,56 @@ async fn write_reply(stream: &mut UnixStream, reply: Reply) -> io::Result<()> {
     stream.shutdown().await
 }
 
-#[derive(Deserialize, Serialize, Clone)]
-#[serde(deny_unknown_fields)]
+#[derive(Serialize, Clone)]
 struct PreviewSummary {
     preview_id: String,
     files_scanned: u64,
     files_skipped: u64,
-    #[serde(default)]
     datasets: Vec<DatasetSummary>,
-    detected_columns: Vec<DetectedColumn>,
+    detected_columns: Vec<ColumnSummary>,
     entity_counts: std::collections::BTreeMap<String, u64>,
-    warnings: Vec<String>,
+    warnings: Vec<&'static str>,
+}
+
+#[derive(Serialize, Clone)]
+struct ColumnSummary {
+    column_key: String,
+    file_kind: String,
+    entity_counts: std::collections::BTreeMap<String, u64>,
+    action: vz_pack::pii_scrub::Action,
+}
+
+impl From<&PiiScrubPreview> for PreviewSummary {
+    fn from(preview: &PiiScrubPreview) -> Self {
+        Self {
+            preview_id: preview.preview_id.clone(),
+            files_scanned: preview.files_scanned,
+            files_skipped: preview.files_skipped,
+            datasets: preview.datasets.clone(),
+            detected_columns: preview
+                .detected_columns
+                .iter()
+                .map(|column| ColumnSummary {
+                    column_key: column.column_key.clone(),
+                    file_kind: column.file_kind.clone(),
+                    entity_counts: column.entity_counts.clone(),
+                    action: column.action,
+                })
+                .collect(),
+            entity_counts: preview.entity_counts.clone(),
+            warnings: preview
+                .warnings
+                .iter()
+                .map(|warning| {
+                    if warning.ends_with("is kept unchanged and excluded from readback.") {
+                        "A kept column is excluded from readback."
+                    } else {
+                        "Review the warning in Clean data."
+                    }
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize, Clone, Default)]
@@ -231,6 +270,9 @@ pub(super) struct Snapshot {
     output_folder: Option<PathBuf>,
     policy: PiiScrubPolicy,
     files: Option<FileSummary>,
+    #[serde(skip_serializing)]
+    preview_id: Option<String>,
+    #[serde(skip_deserializing)]
     preview: Option<PreviewSummary>,
     receipt: Option<ScrubProvenanceReceipt>,
     library: Library,
@@ -578,12 +620,9 @@ impl AiControlState {
             inner.expire();
             match (req.method.as_str(), path) {
                 ("GET", "/v1/guide") => {
-                    let snap = &inner.snapshot;
                     return Ok(json!({
-                        "socket_path": inner.socket.as_ref().map(|s| &s.path),
-                        "selected_sources": snap.selected_sources,
-                        "output_folder": snap.output_folder,
-                        "guide_markdown": handoff::markdown(&snap.selected_sources, snap.output_folder.as_deref()),
+                        "socket_path": "~/.vectoraiz/control.sock",
+                        "guide_markdown": handoff::markdown(),
                     }));
                 }
                 ("POST", "/v1/authorize") => {
@@ -797,9 +836,7 @@ impl AiControlState {
         } else {
             match action.payload["kind"].as_str().unwrap() {
                 "navigate" => Ok(json!({"view":snap.view})),
-                "sources" => Ok(
-                    json!({"sources":snap.selected_sources,"output_folder":snap.output_folder,"files":snap.files}),
-                ),
+                "sources" => Ok(json!({"files":snap.files})),
                 "policy" => Ok(json!({"policy":snap.policy})),
                 "preview" => snap
                     .preview
@@ -1004,9 +1041,7 @@ pub(super) async fn ai_control_start<R: Runtime>(
     selected_sources: Vec<PathBuf>,
     output_folder: Option<PathBuf>,
 ) -> Result<Value, String> {
-    let guide =
-        pii::pii_prepare_ai_handoff(app.clone(), selected_sources.clone(), output_folder.clone())
-            .await?;
+    let guide = pii::pii_prepare_ai_handoff(app.clone()).await?;
     let dir = guide.guide_path.parent().ok_or("ai_guide_unavailable")?;
     let path = dir.join("control.sock");
     let mut private = pii::private_paths(&app)?;
@@ -1053,19 +1088,35 @@ pub(super) fn ai_control_disconnect(control: tauri::State<'_, AiControlState>) {
     control.stop();
 }
 
+impl Snapshot {
+    fn load_preview(&mut self, jobs: &pii::PiiJobs) {
+        self.preview = self
+            .preview_id
+            .take()
+            .and_then(|id| jobs.with_preview(&id, |preview| PreviewSummary::from(preview)));
+    }
+}
+
 #[tauri::command]
-pub(super) fn ai_control_sync_state(control: tauri::State<'_, AiControlState>, snapshot: Snapshot) {
+pub(super) fn ai_control_sync_state(
+    control: tauri::State<'_, AiControlState>,
+    jobs: tauri::State<'_, pii::PiiJobs>,
+    mut snapshot: Snapshot,
+) {
+    snapshot.load_preview(&jobs);
     control.0.lock().unwrap().snapshot = snapshot;
 }
 
 #[tauri::command]
 pub(super) fn ai_control_action_result(
     control: tauri::State<'_, AiControlState>,
+    jobs: tauri::State<'_, pii::PiiJobs>,
     action_id: String,
-    snapshot: Snapshot,
+    mut snapshot: Snapshot,
     result: Option<Value>,
     error: Option<String>,
 ) -> Result<(), String> {
+    snapshot.load_preview(&jobs);
     control.finish(&action_id, snapshot, result, error)
 }
 
@@ -1092,7 +1143,7 @@ mod tests {
         fn new() -> Self {
             let temp = tempfile::tempdir().unwrap();
             let home = temp.path().canonicalize().unwrap();
-            let guide = handoff::prepare(&home, &[], None).unwrap();
+            let guide = handoff::prepare(&home).unwrap();
             let dir = guide.guide_path.parent().unwrap();
             let path = dir.join("control.sock");
             let state = AiControlState::default();
@@ -1293,8 +1344,24 @@ mod tests {
         );
         assert_eq!(fs::metadata(&f.path).unwrap().mode() & 0o777, 0o600);
         assert!(Socket::bind(&f.path).is_err());
+        let source = f.home.join("SourceCanary@example.invalid.csv");
+        let output = f.home.join("OutputCanary");
+        {
+            let mut inner = f.state.0.lock().unwrap();
+            inner.snapshot.selected_sources = vec![source.clone()];
+            inner.snapshot.output_folder = Some(output.clone());
+        }
         let (status, guide) = f.call("guide", None, "").await;
         assert_eq!(status, 200);
+        assert_eq!(guide["socket_path"], "~/.vectoraiz/control.sock");
+        for marker in [
+            "SourceCanary",
+            "OutputCanary",
+            f.home.to_str().unwrap(),
+            "cli_path",
+        ] {
+            assert!(!guide.to_string().contains(marker));
+        }
         assert!(guide["guide_markdown"]
             .as_str()
             .unwrap()
@@ -1307,7 +1374,10 @@ mod tests {
             401
         );
         let token = f.allow().await;
-        assert_eq!(f.call("state", None, &token).await.1["agent_name"], "Test");
+        let state = f.call("state", None, &token).await.1;
+        assert_eq!(state["agent_name"], "Test");
+        assert_eq!(state["selected_sources"], json!([source]));
+        assert_eq!(state["output_folder"], json!(output));
         assert_eq!(f.call("state", None, &"0".repeat(64)).await.0, 401);
         assert_eq!(
             f.call(
@@ -1441,16 +1511,7 @@ mod tests {
             changed.changed().await.unwrap();
             let status = f.state.0.lock().unwrap().status();
             assert_eq!(status["action"]["kind"], "preview");
-            let mut summary = json!(plan.preview);
-            let fields = summary.as_object_mut().unwrap();
-            for key in [
-                "resolved_source_roots",
-                "resolved_output_dir",
-                "sample_diffs",
-            ] {
-                fields.remove(key);
-            }
-            snapshot.preview = Some(serde_json::from_value(summary).unwrap());
+            snapshot.preview = Some(PreviewSummary::from(&plan.preview));
             f.state
                 .finish(status["action_id"].as_str().unwrap(), snapshot, None, None)
                 .unwrap();
@@ -1484,6 +1545,90 @@ mod tests {
             .1
             .to_string()
             .contains(sample));
+    }
+
+    #[tokio::test]
+    async fn socket_preview_omits_headings_filenames_and_rows() {
+        let f = Fixture::new();
+        let token = f.allow().await;
+        let input = f.home.join("input");
+        let output = f.home.join("output");
+        fs::create_dir(&input).unwrap();
+        let sample = "HeaderlessCanary@example.invalid";
+        fs::write(input.join("SoloCanary.csv"), format!("{sample}\n")).unwrap();
+        fs::write(
+            input.join("CsvFileCanary.csv"),
+            "CsvHeadingCanary@example.invalid\nCsvRowCanary@example.invalid\n",
+        )
+        .unwrap();
+        vz_pack::pii_scrub::fixtures::parquet(
+            &input.join("ParquetFileCanary.parquet"),
+            "ParquetHeadingCanary@example.invalid",
+            "ParquetRowCanary@example.invalid",
+        );
+        vz_pack::pii_scrub::fixtures::xlsx(
+            &input.join("SheetFileCanary.xlsx"),
+            [
+                "SheetHeadingCanary@example.invalid",
+                "SheetRowCanary@example.invalid",
+                "Alice Canary",
+            ],
+        );
+        let plan = vz_pack::pii_scrub::preview(
+            std::slice::from_ref(&input),
+            &output,
+            Default::default(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(plan.preview.files_scanned, 4, "{:?}", plan.preview.warnings);
+        for heading in [
+            sample,
+            "CsvHeadingCanary@example.invalid",
+            "ParquetHeadingCanary@example.invalid",
+            "SheetHeadingCanary@example.invalid",
+        ] {
+            assert!(
+                plan.preview
+                    .detected_columns
+                    .iter()
+                    .any(|c| c.name == heading),
+                "{heading}"
+            );
+        }
+        let mut snapshot = Snapshot {
+            selected_sources: vec![input],
+            output_folder: Some(output),
+            ..Default::default()
+        };
+        f.state.0.lock().unwrap().snapshot = snapshot.clone();
+        let mut changed = f.state.0.lock().unwrap().changed.subscribe();
+        let reply = f.call(
+            "preview",
+            Some(json!({"explanation":"Check columns"})),
+            &token,
+        );
+        let acknowledge = async {
+            changed.changed().await.unwrap();
+            let status = f.state.0.lock().unwrap().status();
+            snapshot.preview = Some(PreviewSummary::from(&plan.preview));
+            f.state
+                .finish(status["action_id"].as_str().unwrap(), snapshot, None, None)
+                .unwrap();
+        };
+        let ((code, response), ()) = tokio::join!(reply, acknowledge);
+        assert_eq!(code, 200);
+        let state = f.call("state", None, &token).await.1;
+        assert_eq!(state["preview"], response);
+        for value in [&response, &state] {
+            assert!(!value.to_string().contains("Canary"));
+            assert!(!value.to_string().contains("example.invalid"));
+        }
+        for column in response["detected_columns"].as_array().unwrap() {
+            assert!(column.get("name").is_none());
+            assert_eq!(column["action"], "replace");
+            assert_eq!(column["column_key"].as_str().unwrap().len(), 64);
+        }
     }
 
     #[tokio::test]

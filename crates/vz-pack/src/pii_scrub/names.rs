@@ -84,6 +84,7 @@ pub(super) fn resolve(
                 format!("{base}-{number}{suffix}{extension}")
             };
             if occupied.insert(key(&target)) {
+                // Only the export label changes. Column policy keys use source.path.
                 source.label = target;
                 break;
             }

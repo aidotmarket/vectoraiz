@@ -2,6 +2,8 @@
 pub mod catalog;
 pub mod cleaned_outputs;
 mod detect;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixtures;
 mod formats;
 pub mod handoff;
 mod job;
@@ -77,7 +79,7 @@ pub struct DetectedColumn {
     pub file_kind: String,
     pub name: String,
     pub entity_counts: Counts,
-    pub default_action: Action,
+    pub action: Action,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -195,6 +197,7 @@ struct Pass<'a> {
     policy: &'a PiiScrubPolicy,
     cancel: &'a AtomicBool,
     label: &'a str,
+    source_path: &'a Path,
     kind: &'a str,
     preview: PiiScrubPreview,
     dropped: u64,
@@ -219,6 +222,7 @@ impl<'a> Pass<'a> {
             policy,
             cancel,
             label: &source.label,
+            source_path: &source.path,
             kind: &source.kind,
             preview: Default::default(),
             dropped: 0,
@@ -290,11 +294,18 @@ impl<'a> Pass<'a> {
         self.hints.get(&index).copied()
     }
 
-    fn column_action(&self, name: &str, identity: &str) -> Action {
-        let key = format!("{}:{identity}", self.label);
+    fn column_key(&self, identity: &str) -> String {
+        // The output label can change after discovery, including for collisions.
+        let mut bytes = self.source_path.as_os_str().as_encoded_bytes().to_vec();
+        bytes.push(0);
+        bytes.extend_from_slice(identity.as_bytes());
+        sha256(&bytes)
+    }
+
+    fn column_action(&self, name: &str, key: &str) -> Action {
         self.policy
             .column_actions
-            .get(&key)
+            .get(key)
             .or_else(|| self.policy.column_actions.get(name))
             .copied()
             .unwrap_or_default()
@@ -308,14 +319,14 @@ impl<'a> Pass<'a> {
                 Action::Replace
             };
         }
-        let key = format!("{}:{identity}", self.label);
-        let action = self.column_action(name, identity);
+        let key = self.column_key(identity);
+        let action = self.column_action(name, &key);
         self.preview.detected_columns.push(DetectedColumn {
             column_key: key,
             file_kind: self.kind.into(),
             name: name.into(),
             entity_counts: Counts::new(),
-            default_action: Action::Replace,
+            action,
         });
         match action {
             Action::Drop => self.dropped += 1,

@@ -105,7 +105,7 @@ function Annotations({ history, hash, refresh }: {
     </section>
     <section className="stack">
       <h3>Notes</h3>
-      <p className="muted">Notes stay private on this Mac and are never included in buyer packages.</p>
+      <p className="muted">Notes stay local on this Mac and are never included in buyer packages. An authorized local AI assistant can read them while connected.</p>
       {history.notes.map(note => <article key={note.id} className="catalog-row stack">
         <div className="actions">
           <span className="chip neutral">{actorName(note.author)}</span>
