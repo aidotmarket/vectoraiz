@@ -27,7 +27,7 @@ export async function assertLayout(browser, selectView) {
         assert.ok(geometry.scroll > 0, JSON.stringify(geometry));
         assert.equal(geometry.pageScroll, 0);
         assert.deepEqual(geometry.before, geometry.after);
-        assert.equal(geometry.after.length, 5);
+        assert.equal(geometry.after.length, 6);
         for (const item of geometry.after) {
           assert.ok(item.top >= 0 && item.bottom <= geometry.height, JSON.stringify(geometry));
         }

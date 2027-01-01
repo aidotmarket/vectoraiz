@@ -9,12 +9,12 @@ describe('native first launch (offline)', () => {
     // discovery requires the separate wdio IPC plugin, which we do not use.
     const [mainWindow] = await browser.getWindowHandles();
     await browser.switchToWindow(mainWindow);
-    const heading = await $('main > .view[aria-label="Ask your library"] h1');
+    const heading = await $('main > .view[aria-label="Home"] h2.page-heading');
     await heading.waitForDisplayed();
-    assert.equal(await heading.getText(), 'Ask your library');
+    assert.equal(await heading.getText(), 'Your library');
     await browser.waitUntil(async () => (await $('main').getText()).includes('Search model needed: download or import it first.'),
       { timeoutMsg: 'Fresh offline launch must need models' });
-    for (const name of ['Library', 'AI apps', 'Settings', 'Ask']) {
+    for (const name of ['Library', 'AI apps', 'Settings', 'Ask', 'Home']) {
       const link = await $(`nav a[href="#${name.toLowerCase().replace(' ', '-')}"]`);
       await link.click();
       await $(`main > .view[aria-label="${name === 'Ask' ? 'Ask your library' : name}"]:not([hidden])`).waitForDisplayed();
@@ -59,7 +59,7 @@ describe('native first launch (offline)', () => {
       await document.fonts.ready;
       // Use the heading's real family, size and weight. Remove only Inter to
       // measure the same fallback stack the app would use if Inter failed.
-      const rendered = getComputedStyle(document.querySelector('.view:not([hidden]) h1'));
+      const rendered = getComputedStyle(document.querySelector('.top-bar h1'));
       const families = rendered.fontFamily.split(',').map(family => family.trim());
       const isInter = family => family.replace(/["']/g, '') === 'Inter';
       const fallbackFamily = families.filter(family => !isInter(family)).join(', ');
