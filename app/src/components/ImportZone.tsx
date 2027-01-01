@@ -98,21 +98,19 @@ export function ImportZone({ state }: { state: AppState }) {
           {picker.message}
         </p>
       )}
-      {picker.fallback && (
-        <details open={picker.manual} onToggle={(event) => picker.setManual(event.currentTarget.open)}>
-          <summary>Enter a path instead</summary>
-          <label>
-            Folder{" "}
-            <input
-              id="library-folder"
-              disabled={disabled}
-              placeholder="Choose a folder to index"
-              value={folder}
-              onChange={(event) => setFolder(event.target.value)}
-            />
-          </label>
-        </details>
-      )}
+      <details open={picker.manual} onToggle={(event) => picker.setManual(event.currentTarget.open)}>
+        <summary>Enter a path instead</summary>
+        <label>
+          Folder{" "}
+          <input
+            id="library-folder"
+            disabled={disabled}
+            placeholder="Choose a folder to index"
+            value={folder}
+            onChange={(event) => setFolder(event.target.value)}
+          />
+        </label>
+      </details>
       {showSelection && (
         <div className="selection stack">
           <div className="actions">

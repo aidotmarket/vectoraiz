@@ -47,6 +47,7 @@ export function usePicker(
           )
         ) {
           setFallback(true);
+          setManual(true);
           setMessage(unavailable);
         } else if (/access|permission denied|not permitted|path unavailable/i.test(detail))
           setMessage(accessHelp);

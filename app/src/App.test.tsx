@@ -290,9 +290,6 @@ function at(view: "Ask" | "Library" | "AI apps" | "Settings" | "Diagnostics" | "
 }
 async function pathField() {
   at("Library");
-  if (!screen.queryByText("Enter a path instead")) {
-    await userEvent.click(screen.getByRole("button", {name: "Choose Folder…"}));
-  }
   const summary = await screen.findByText("Enter a path instead");
   if (!summary.closest("details")!.open) fireEvent.click(summary);
   return screen.getByLabelText("Folder");
@@ -606,6 +603,16 @@ it("imports the typed folder and displays each result without an alert", async (
   expect(screen.getByText("chat.gguf: missing")).toBeInTheDocument();
   expect(modelsInvoke).toHaveBeenCalledWith("models_import", { folder: "/offline/models" });
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("offers a collapsed manual path with the folder picker and opens it on fallback", async () => {
+  render(<App />);
+  const library = at("Library");
+  const details = library.getByText("Enter a path instead").closest("details")!;
+  expect(details.open).toBe(false);
+  expect(library.getByLabelText("Folder")).toHaveAttribute("id", "library-folder");
+  await userEvent.click(library.getByRole("button", { name: "Choose Folder…" }));
+  await waitFor(() => expect(details.open).toBe(true));
 });
 
 it.each(["", "   "])("keeps Index disabled for Folder %j", async folder => {
@@ -2727,7 +2734,7 @@ it("selects a folder on Home and updates its stats as enumerated files are unche
   const home = within(screen.getByRole("region", { name: "Home" }));
   const files = within(await home.findByRole("list", { name: "Selected files" }));
   expect(piiInvoke).toHaveBeenCalledWith("pii_list_sources", { paths: ["/reports"] });
-  expect(home.getByText("Folder").closest("section")).toHaveTextContent("reports");
+  expect(home.getByRole("heading", { name: "Folder" }).closest("section")).toHaveTextContent("reports");
   expect(home.getByText("Files").closest("section")).toHaveTextContent("5 selected");
   expect(home.getByText("and 3 more files")).toBeVisible();
   expect(files.getByRole("checkbox", { name: "two.csv" })).toBeChecked();
