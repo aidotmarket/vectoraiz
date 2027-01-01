@@ -61,15 +61,12 @@ fn pii_scrub_checks_identifiers_and_allows_exact_phrases() {
     let mut replace = |s: &str| detector.replace(s, None, false, |_, _, _| {});
     assert_eq!(
         replace("Nina Ricci, MELISSA, maria_wh2, XMaria, Maria"),
-        "Nina Ricci, MELISSA, [TERM]_wh2, X[TERM], [TERM]"
+        "Nina [TERM], [TERM], [TERM]_wh2, X[TERM], [TERM]"
     );
     assert_eq!(replace("GB82 WEST 1234 5698 7654 32"), "[IBAN]");
     assert_eq!(replace("GB83WEST12345698765432"), "GB83WEST12345698765432");
     assert_eq!(replace("GB82 WEST 1234 5698 7654 32 paid"), "[IBAN] paid");
-    assert_eq!(
-        replace("Name: Nina Ricci and Jane"),
-        "Name: Nina Ricci [PERSON]"
-    );
+    assert_eq!(replace("Name: Nina Ricci and Jane"), "Name: Nina [PERSON]");
     assert_eq!(replace("SSN: 123456789"), "SSN: [ID]");
     assert_eq!(replace("4111 1111 1111 1112"), "4111 1111 1111 1112");
     assert_eq!(replace("4111 1111 1111 1111"), "[CARD]");
@@ -584,7 +581,7 @@ fn pii_scrub_nfc_overlaps_and_allowlist_boundaries() {
             false,
             |_, _, _| {}
         ),
-        "[TERM] [TERM] Nina [TERM]"
+        "[TERM] [TERM] [TERM]"
     );
 }
 
@@ -1103,20 +1100,311 @@ fn pii_scrub_readback_checks_raw_values_even_without_a_hint() {
     let (_dir, input, output) = fixture();
     fs::write(input.join("names.csv"), "Name,Details\nJane Doe,Jane Doe\n").unwrap();
     let prepare = |policy| preview(std::slice::from_ref(&input), &output, policy, &[]).unwrap();
-    let result =
-        prepare(Default::default()).run("test".into(), &AtomicBool::new(false), &mut |_| {});
-    assert_eq!(result.status, "failed");
-    assert!(result.remaining_leaks_count > 0);
-    assert!(!output.exists());
-    assert!(!serde_json::to_string(&result).unwrap().contains("Jane Doe"));
+    let plan = prepare(Default::default());
+    assert_eq!(plan.preview.sample_diffs[1].after, "[PERSON_001]");
+    run(plan);
     assert_eq!(
-        result.error.as_deref(),
-        Some("readback_failed: dataset-000001, column 2")
+        fs::read_to_string(output.join("dataset-000001.csv")).unwrap(),
+        "Name,Details\n[PERSON_001],[PERSON_001]\n"
     );
+    fs::remove_file(output.join("dataset-000001.csv")).unwrap();
     run(prepare(PiiScrubPolicy {
         column_actions: BTreeMap::from([("Details".into(), Action::Keep)]),
         ..Default::default()
     }));
+}
+
+#[test]
+fn pii_scrub_injected_staged_leak_fails_readback() {
+    use std::io::{Seek, Write};
+    let (_dir, input, output) = fixture();
+    fs::write(input.join("names.csv"), "Name,Details\nJane Doe,Jane Doe\n").unwrap();
+    let plan = preview(&[input], &output, Default::default(), &[]).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut detector = Detector::new(&plan.policy).unwrap();
+    assert!(
+        discover_entities(&mut detector, &plan.scope.sources, &plan.policy, &cancel)
+            .unwrap()
+            .is_empty()
+    );
+    let source = &plan.scope.sources[0];
+    let mut staged = tempfile::tempfile().unwrap();
+    let mut scrub = Pass::new(&mut detector, &plan.policy, source, &cancel, 0);
+    scrub.process_source(source, &mut staged).unwrap();
+    let hints = scrub.hints;
+    staged.rewind().unwrap();
+    staged.set_len(0).unwrap();
+    staged
+        .write_all(b"Name,Details\n[PERSON_001],Jane Doe\n")
+        .unwrap();
+    staged.rewind().unwrap();
+    let mut verify = Pass::new(&mut detector, &plan.policy, source, &cancel, 0);
+    verify.hints = hints;
+    let mut receipt = plan.panic_receipt();
+    assert!(verify.verify_file(&mut staged, 0, &mut receipt).is_err());
+    assert_eq!(receipt.remaining_leaks_count, 1);
+    assert_eq!(
+        receipt.error.as_deref(),
+        Some("readback_failed: dataset-000001, column 2")
+    );
+    assert!(!serde_json::to_string(&receipt)
+        .unwrap()
+        .contains("Jane Doe"));
+    assert!(!output.exists());
+}
+
+#[test]
+fn pii_scrub_batch_excludes_kept_dropped_and_protected_values() {
+    let (_dir, input, output) = fixture();
+    fs::write(input.join("a.md"), "Hannah Abbott, [PERSON_001], Anna, Jo, Monday, June, May, None, unknown, N/A, Jane Doe, ÉAnna, Annabelle, Anna_2, Keep Person, Drop Person").unwrap();
+    fs::write(input.join("b.csv"), "Name,Keep,Drop,Details\nHannah Abbott,Hannah Abbott,Hannah Abbott,Hannah Abbott\nAnna,Keep Person,Drop Person,Anna\nJo,,,Jo\nMonday,,,Monday\nJune,,,June\nMay,,,May\nNone,,,None\nunknown,,,unknown\nN/A,,,N/A\nJane Doe,,,Jane Doe\n").unwrap();
+    let policy = PiiScrubPolicy {
+        column_actions: BTreeMap::from([
+            ("Keep".into(), Action::Keep),
+            ("Drop".into(), Action::Drop),
+        ]),
+        allowlist_terms: vec!["Jane Doe".into()],
+        ..Default::default()
+    };
+    let plan = preview(&[input], &output, policy, &[]).unwrap();
+    assert_eq!(plan.preview.datasets[0].entity_counts["PERSON"], 2);
+    run(plan);
+    assert_eq!(fs::read_to_string(output.join("dataset-000001.md")).unwrap(),
+        "[PERSON_001], [PERSON_001], [PERSON_002], Jo, Monday, June, May, None, unknown, N/A, Jane Doe, ÉAnna, Annabelle, Anna_2, Keep Person, Drop Person");
+    let csv = fs::read_to_string(output.join("dataset-000002.csv")).unwrap();
+    assert!(csv.contains("Name,Keep,Details\n[PERSON_001],Hannah Abbott,[PERSON_001]"));
+    assert!(!csv.contains("Drop Person"));
+}
+
+#[test]
+fn pii_scrub_email_discovery_reaches_earlier_prose() {
+    let (_dir, input, output) = fixture();
+    fs::write(
+        input.join("a.md"),
+        concat!(
+            "# Doppler Calibration\n",
+            "Hannah Abbott met Sofia Navarro and Hendrik van der Berg.\n\n",
+            "[hidden]: https://private@example.org\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        input.join("b.eml"),
+        concat!(
+            "From: \"Hannah Abbott\" <support@example.org>\r\n",
+            "To: sofia.navarro@example.org\r\n",
+            "Cc: hendrik.vdb@example.org\r\n\r\n",
+            "Please ask Hannah Abbott for an update.",
+        ),
+    )
+    .unwrap();
+    let plan = preview(&[input], &output, Default::default(), &[]).unwrap();
+    assert_eq!(plan.preview.datasets[0].entity_counts["PERSON"], 3);
+    run(plan);
+    let memo = fs::read_to_string(output.join("dataset-000001.md")).unwrap();
+    assert_eq!(
+        memo,
+        "Doppler Calibration\n[PERSON_001] met [PERSON_002] and [PERSON_003].\n"
+    );
+    let email = fs::read_to_string(output.join("dataset-000002.eml")).unwrap();
+    assert_eq!(email.matches("[PERSON_001]").count(), 2);
+    assert!(!email.contains("Hannah Abbott"));
+}
+
+#[test]
+fn pii_scrub_prose_names_and_addresses() {
+    let mut detector = Detector::new(&PiiScrubPolicy {
+        mode: Mode::CategoryTags,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut replace = |s: &str| detector.replace(s, None, false, |_, _, _| {});
+    for address in [
+        "Calle de Serrano 45, 28001 Madrid",
+        "Wilhelminakade 909, 3072 AP Rotterdam, Netherlands",
+        "Friedrichstrasse 112, 10117 Berlin",
+        "742 Evergreen Terrace, San Francisco, CA 94107",
+        "24 Rue de Rivoli, 75004 Paris",
+        "26 Willow Lane, LS2 9JT",
+    ] {
+        assert_eq!(replace(address), "[ADDRESS]", "{address}");
+    }
+    for label in [
+        "**Coordinator:**",
+        "escalation support contact:",
+        "billing contact:",
+        "lead:",
+        "manager:",
+        "director:",
+        "prepared by:",
+        "signed by:",
+        "schedule for:",
+        "attn:",
+        "attention:",
+    ] {
+        let input = format!("{label} __Sofia Navarro__");
+        assert_eq!(replace(&input), format!("{label} __[PERSON]__"));
+    }
+    assert_eq!(
+        replace("Dr. Samuel Okafor and Prof. Eva van der Berg."),
+        "Dr. [PERSON] and Prof. [PERSON]."
+    );
+    assert_eq!(
+        replace("Kind regards,\r\n  Hannah Abbott"),
+        "Kind regards,\r\n  [PERSON]"
+    );
+}
+
+#[test]
+fn pii_scrub_five_file_batch() {
+    use std::io::{Cursor, Read, Write};
+    let (_dir, input, output) = fixture();
+    let sensor = "# Sensor spec\n100-meter highway segments at 20 Hz. Celsius and Doppler.";
+    fs::write(input.join("a-sensor.md"), sensor).unwrap();
+    fs::write(
+        input.join("b-vendor.md"),
+        concat!(
+            "**Coordinator:** Sofia Navarro\n",
+            "Thomas Lindqvist and Hendrik Van Der Berg report to Jonathan Mercer.\n",
+            "Hannah Abbott is available. Doppler Calibration\n",
+            "Calle de Serrano 45, 28001 Madrid\n",
+            "Wilhelminakade 909, 3072 AP Rotterdam, Netherlands\n",
+            "Friedrichstrasse 112, 10117 Berlin\n",
+            "t.lindqvist@example.org, hendrik.vdb@example.org, j.mercer@example.org\n",
+        ),
+    )
+    .unwrap();
+    fs::write(input.join("c-customers.csv"), concat!(
+        "Name,Email,Phone,IBAN,SSN,Details\n",
+        "Hannah Abbott,sofia.navarro@example.org,415-555-0182,GB82 WEST 1234 5698 7654 32,123-45-6789,Samuel Okafor\n",
+    )).unwrap();
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (path, xml) in [
+        (
+            "[Content_Types].xml",
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+            <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+            <Default Extension="xml" ContentType="application/xml"/>
+            <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+            <Override PartName="/word/comments.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"/>
+            <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>
+        </Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+            <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>
+        </Relationships>"#,
+        ),
+        (
+            "word/_rels/document.xml.rels",
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/>
+        </Relationships>"#,
+        ),
+        (
+            "docProps/core.xml",
+            r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <dc:creator>Elena Rossi</dc:creator><cp:lastModifiedBy>Marie Laurent</cp:lastModifiedBy>
+        </cp:coreProperties>"#,
+        ),
+        (
+            "word/comments.xml",
+            r#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="0" w:author="Elena Rossi"><w:p><w:r><w:t>Private comment</w:t></w:r></w:p></w:comment></w:comments>"#,
+        ),
+        (
+            "word/document.xml",
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Elena Rossi and Marie Laurent agreed with Hannah Abbott.</w:t></w:r></w:p></w:body></w:document>"#,
+        ),
+    ] {
+        zip.start_file(path, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(xml.as_bytes()).unwrap();
+    }
+    fs::write(
+        input.join("d-partner.docx"),
+        zip.finish().unwrap().into_inner(),
+    )
+    .unwrap();
+    fs::write(
+        input.join("e-support.eml"),
+        concat!(
+            "From: \"Hannah Abbott\" <hannah.abbott@oxford-clinical.example>\r\n",
+            "To: s.okafor@example.org\r\nSubject: Escalation\r\n\r\n",
+            "Please ask Dr. Samuel Okafor to call 415-555-0182.\r\nBest,\r\nHannah Abbott\r\n",
+        ),
+    )
+    .unwrap();
+    let plan = preview(&[input], &output, Default::default(), &[]).unwrap();
+    assert_eq!(plan.preview.files_scanned, 5, "{:?}", plan.preview.warnings);
+    assert!(plan.preview.datasets[0].entity_counts.is_empty());
+    let hannah: Vec<_> = plan
+        .preview
+        .sample_diffs
+        .iter()
+        .filter(|d| d.before == "Hannah Abbott")
+        .collect();
+    assert_eq!(hannah.len(), 5);
+    let token = hannah[0].after.clone();
+    assert!(hannah.iter().all(|d| d.after == token));
+    let receipt = run(plan);
+    assert_eq!(receipt.files_processed, 5);
+    assert!(receipt.office_metadata_stripped);
+    assert_eq!(
+        fs::read_to_string(output.join("dataset-000001.md")).unwrap(),
+        sensor
+    );
+    let memo = fs::read_to_string(output.join("dataset-000002.md")).unwrap();
+    assert!(memo.contains("Doppler Calibration"));
+    assert_eq!(memo.matches("[ADDRESS_").count(), 3);
+    let csv = fs::read_to_string(output.join("dataset-000003.csv")).unwrap();
+    let mail = fs::read_to_string(output.join("dataset-000005.eml")).unwrap();
+    assert!(mail.contains(&format!("From: {token} <[EMAIL_")));
+    assert!(mail.contains(&format!("Best,\r\n{token}")));
+    let mut doc =
+        zip::ZipArchive::new(fs::File::open(output.join("dataset-000004.docx")).unwrap()).unwrap();
+    assert!(doc.by_name("docProps/core.xml").is_err());
+    assert!(doc.by_name("word/comments.xml").is_err());
+    let mut xml = String::new();
+    for i in 0..doc.len() {
+        doc.by_index(i).unwrap().read_to_string(&mut xml).unwrap();
+    }
+    for text in [&memo, &csv, &xml, &mail] {
+        assert!(text.contains(&token));
+        for raw in [
+            "Hannah",
+            "Abbott",
+            "Sofia",
+            "Navarro",
+            "Thomas",
+            "Lindqvist",
+            "Hendrik",
+            "Van Der Berg",
+            "Jonathan",
+            "Mercer",
+            "Elena",
+            "Rossi",
+            "Marie",
+            "Laurent",
+            "Samuel",
+            "Okafor",
+            "Serrano",
+            "Madrid",
+            "Wilhelminakade",
+            "Rotterdam",
+            "Friedrichstrasse",
+            "Berlin",
+            "@example.org",
+            "oxford-clinical.example",
+            "415-555-0182",
+            "GB82",
+            "123-45-6789",
+            "Private comment",
+        ] {
+            assert!(!text.contains(raw), "{raw} in {text}");
+        }
+    }
 }
 
 #[test]
@@ -1220,13 +1508,15 @@ fn pii_scrub_council_numeric_cases() {
 #[test]
 fn pii_scrub_readback_word_boundaries() {
     let mut detector = Detector::new(&Default::default()).unwrap();
+    detector.begin_discovery();
     for raw in [
         "Mark", "May", "1011", "Li", "none", "-", "/", "Jane Doe", "Robert", "N/A", "NA",
         "Unknown", "null", "A",
     ] {
         detector.replace(raw, Some(detect::PERSON), false, |_, _, _| {});
     }
-    detector.prepare_readback().unwrap();
+    detector.finish_source(true);
+    detector.prepare_matcher().unwrap();
     for value in [
         "Marketing",
         "report for May",
@@ -1239,6 +1529,7 @@ fn pii_scrub_readback_word_boundaries() {
         "null",
         "A",
         "9101142",
+        "Li",
         "Library",
         "none of the above",
         "A/B",
@@ -1247,7 +1538,7 @@ fn pii_scrub_readback_word_boundaries() {
     ] {
         assert!(!detector.matches(value), "{value}");
     }
-    for value in ["Mark", "Li", "Jane Doe", "report for Robert"] {
+    for value in ["Mark", "Jane Doe", "report for Robert"] {
         assert!(detector.matches(value), "{value}");
     }
 }

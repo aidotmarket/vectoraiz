@@ -148,6 +148,28 @@ fn check(cancel: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
+fn discover_entities(
+    detector: &mut Detector,
+    sources: &[Source],
+    policy: &PiiScrubPolicy,
+    cancel: &AtomicBool,
+) -> Result<BTreeMap<usize, anyhow::Error>> {
+    let mut skipped = BTreeMap::new();
+    for (index, source) in sources.iter().enumerate() {
+        check(cancel)?;
+        detector.begin_discovery();
+        let mut pass = Pass::new(detector, policy, source, cancel, 0);
+        let result = pass.process_source(source, std::io::sink());
+        detector.finish_source(result.is_ok());
+        if let Err(error) = result {
+            skipped.insert(index, error);
+        }
+    }
+    check(cancel)?;
+    detector.prepare_matcher()?;
+    Ok(skipped)
+}
+
 struct Pass<'a> {
     detector: &'a mut Detector,
     policy: &'a PiiScrubPolicy,
@@ -387,14 +409,20 @@ pub fn preview_filtered(
         ..Default::default()
     };
     let mut detector = Detector::new(&policy).map_err(|_| anyhow::anyhow!("invalid_policy"))?;
+    let failures = discover_entities(&mut detector, &scope.sources, &policy, cancel)?;
     let mut labels = BTreeSet::new();
     let mut required_bytes = 0u64;
-    for source in &scope.sources {
+    for (index, source) in scope.sources.iter().enumerate() {
         check(cancel)?;
         ensure!(
             labels.insert(source.label.to_lowercase()),
             "duplicate_output_names"
         );
+        if let Some(error) = failures.get(&index) {
+            preview.files_skipped += 1;
+            preview.warnings.push(skipped(&source.kind, Some(error)));
+            continue;
+        }
         let mut pass = Pass::new(
             &mut detector,
             &policy,

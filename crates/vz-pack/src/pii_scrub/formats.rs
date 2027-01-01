@@ -55,21 +55,27 @@ impl Pass<'_> {
             "md" | "markdown" | "txt" => {
                 let text = std::str::from_utf8(&data)?;
                 ensure!(!text.contains('\0'), "Binary input");
-                let decoded = if self.kind == "txt" {
-                    text.to_owned()
-                } else {
-                    markdown_text(text)
-                };
-                let clean = self.text(&decoded, "body", None, None);
-                Ok(if self.kind == "txt" {
-                    clean
-                } else {
-                    clean
-                        .replace('&', "&amp;")
-                        .replace('<', "&lt;")
-                        .replace('>', "&gt;")
+                if self.kind == "txt" {
+                    return Ok(self.text(text, "body", None, None).into_bytes());
                 }
-                .into_bytes())
+                let decoded = markdown_text(text);
+                let clean = self.text(&decoded, "body", None, None);
+                // Preserve clean headings and paragraphs only when every byte
+                // outside visible text is ordinary Markdown formatting.
+                if clean == decoded
+                    && !text.contains(['<', '>', '&'])
+                    && text
+                        .lines()
+                        .map(|line| line.trim_start_matches('#').trim_start())
+                        .eq(decoded.lines())
+                {
+                    return Ok(data);
+                }
+                Ok(clean
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+                    .into_bytes())
             }
             _ => anyhow::bail!("Unsupported format"),
         }
@@ -336,6 +342,28 @@ impl Pass<'_> {
         Ok(result.into_bytes())
     }
 
+    fn discover_authors(&mut self, xml: &str) -> Result<()> {
+        use quick_xml::events::Event;
+        let mut reader = quick_xml::Reader::from_str(xml);
+        loop {
+            match reader.read_event()? {
+                Event::Start(tag)
+                    if matches!(
+                        tag.local_name().as_ref(),
+                        b"creator" | b"lastModifiedBy" | b"author" | b"Author" | b"Manager"
+                    ) =>
+                {
+                    let text = reader.read_text(tag.name())?;
+                    let name = quick_xml::escape::unescape(&text)?;
+                    self.text(&name, "metadata", Some(detect::PERSON), None);
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn office(&mut self, data: Vec<u8>) -> Result<Vec<u8>> {
         if !self.policy.strip_office_metadata && !self.verify {
             self.preview.warnings.push("Office metadata is removed by the safe rebuild even when metadata stripping is disabled.".into());
@@ -346,7 +374,18 @@ impl Pass<'_> {
         let sanitized = if self.verify {
             data
         } else {
-            office::rebuild_bounded(&name, &data, &BTreeMap::new(), OFFICE_LIMIT)?.0
+            let (clean, report) =
+                office::rebuild_bounded(&name, &data, &BTreeMap::new(), OFFICE_LIMIT)?;
+            if self.detector.discovering() {
+                for part in report
+                    .removals
+                    .iter()
+                    .filter(|part| part.location.starts_with("docProps/"))
+                {
+                    self.discover_authors(&part.value)?;
+                }
+            }
+            clean
         };
         let report = office::inspect_bounded(&name, &sanitized, OFFICE_LIMIT)?;
         ensure!(

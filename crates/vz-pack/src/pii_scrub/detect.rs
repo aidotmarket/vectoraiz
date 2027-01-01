@@ -61,9 +61,39 @@ static PATTERNS: LazyLock<Vec<(Kind, Regex)>> = LazyLock::new(|| {
             ),
         ),
         (
+            ADDRESS,
+            regex(
+                r"(?i)\b(?:Calle|Avenida|Avda\.?|Paseo|Plaza|Rua|Via)[ \t]+(?:[\p{L}\p{M}'’.-]+[ \t]+){1,5}[0-9]{1,5}[a-z]?\b(?:,[ \t]*[0-9]{4,5}[ \t]+[\p{L}\p{M} .'-]{2,30})?",
+            ),
+        ),
+        (
+            ADDRESS,
+            regex(
+                r"(?i)\b(?:[\p{L}\p{M}'’.-]+[ \t]+){0,3}[\p{L}\p{M}'’.-]*(?:straat|laan|weg|plein|gracht|kade|dijk|singel|straße|strasse|str\.?|allee|platz|gasse)[ \t]+[0-9]{1,5}[a-z]?,[ \t]*(?:[1-9][0-9]{3}[ \t]*[a-z]{2}|[0-9]{5})[ \t]+[\p{L}\p{M}.'-]{2,30}(?:,[ \t]*[\p{L}\p{M}.'-]{2,30})?",
+            ),
+        ),
+        (
+            ADDRESS,
+            regex(
+                r"(?i)\b[0-9]{1,5}[a-z]?[ \t]+(?:[\p{L}\p{M}0-9'’.-]+[ \t]+){0,5}(?:street|st\.?|road|rd\.?|avenue|ave\.?|lane|ln\.?|drive|dr\.?|boulevard|blvd\.?|terrace|court|place|way|close|square|highway|parkway|(?:rue|avenue|boulevard|chemin|quai|place)[ \t]+(?:[\p{L}\p{M}'’.-]+[ \t]+){0,4}[\p{L}\p{M}'’.-]+),[ \t]*(?:[a-z]{1,2}[0-9][a-z0-9]?[ \t]*[0-9][a-z]{2}|[0-9]{5}[ \t]+[\p{L}\p{M} .'-]{2,30}|[\p{L}\p{M} .'-]{2,30},[ \t]*[a-z]{2}[ \t]+[0-9]{5}(?:-[0-9]{4})?)\b",
+            ),
+        ),
+        (
             PERSON,
             regex(
-                r"(?im)\b(?:full[ _-]?name|first[ _-]?name|last[ _-]?name|surname|name|nom|prénom|naam|contact(?: person)?|employee|customer|author|staff|person)\s*[:=][ \t]*([\p{L}\p{M}][\p{L}\p{M}0-9'’ .-]*)",
+                r"\b(?:Dr|Mr|Mrs|Ms|Miss|Prof|Herr|Frau|Mme|Mlle|Dhr|Mevr)\.?[ \t]+(\p{Lu}[\p{L}\p{M}'’-]+(?:[ \t]+(?:van|von|der|den|del|de|la|le|du|\p{Lu}[\p{L}\p{M}'’-]+)){1,4})\b",
+            ),
+        ),
+        (
+            PERSON,
+            regex(
+                r"(?i)\b(?:best|regards|kind regards|sincerely|thanks|many thanks|cheers),?[ \t]*\r?\n[ \t]*((?-i:\p{Lu}[\p{L}\p{M}'’-]+(?:[ \t]+\p{Lu}[\p{L}\p{M}'’-]+){1,3}))",
+            ),
+        ),
+        (
+            PERSON,
+            regex(
+                r"(?im)\b(?:__)?(?:full[ _-]?name|first[ _-]?name|last[ _-]?name|surname|name|nom|prénom|naam|contact(?: person)?|employee|customer|author|staff|person|coordinator|escalation[^:\r\n]{0,30}contact|billing contact|lead|manager|director|prepared by|signed by|schedule for|attn|attention)(?:\*\*|__)?[ \t]*[:=](?:\*\*|__)?[ \t]*(?:\*\*|__)?([\p{L}\p{M}][\p{L}\p{M}0-9'’ .-]*)",
             ),
         ),
     ]
@@ -245,6 +275,113 @@ fn terms(values: &[String]) -> Result<Vec<Regex>> {
         .collect()
 }
 
+fn propagates(value: &str) -> bool {
+    value.chars().filter(|c| c.is_alphanumeric()).count() >= 3
+        && !matches!(
+            value.to_lowercase().as_str(),
+            "n/a"
+                | "na"
+                | "unknown"
+                | "none"
+                | "null"
+                | "january"
+                | "february"
+                | "march"
+                | "april"
+                | "may"
+                | "june"
+                | "july"
+                | "august"
+                | "september"
+                | "october"
+                | "november"
+                | "december"
+                | "monday"
+                | "tuesday"
+                | "wednesday"
+                | "thursday"
+                | "friday"
+                | "saturday"
+                | "sunday"
+        )
+}
+
+fn bounded(text: &str, range: Range<usize>) -> bool {
+    let word = |c: char| {
+        c.is_alphanumeric() || c == '_' || unicode_normalization::char::is_combining_mark(c)
+    };
+    !text[..range.start].chars().next_back().is_some_and(word)
+        && !text[range.end..].chars().next().is_some_and(word)
+}
+
+#[derive(Default)]
+struct Discovery {
+    originals: BTreeMap<String, Kind>,
+    locals: BTreeSet<String>,
+    names: BTreeSet<String>,
+}
+
+impl Discovery {
+    fn collect(&mut self, text: &str, spans: &BTreeMap<usize, (usize, Option<Kind>)>) {
+        for (&start, &(end, kind)) in spans {
+            let Some(kind) = kind else { continue };
+            let value = &text[start..end];
+            if kind == EMAIL {
+                if let Some((local, _)) = value.split_once('@') {
+                    self.locals
+                        .insert(local.to_lowercase().replace(['.', '_', '-'], ""));
+                }
+            }
+            if propagates(value)
+                && (!matches!(kind, ADDRESS | PERSON) || value.contains(char::is_alphabetic))
+            {
+                self.originals.entry(value.to_owned()).or_insert(kind);
+            }
+        }
+        static WORD: LazyLock<Regex> = LazyLock::new(|| {
+            regex(r"\b(?:\p{Lu}[\p{L}\p{M}'’-]+|van|von|der|de|del|la|den|du|le)\b")
+        });
+        let mut words = Vec::new();
+        let mut end = 0;
+        for word in WORD.find_iter(text) {
+            if !words.is_empty()
+                && !text[end..word.start()]
+                    .chars()
+                    .all(|c| matches!(c, ' ' | '\t'))
+            {
+                words.clear();
+            }
+            if word.as_str().starts_with(char::is_uppercase) {
+                for &start in words.iter().rev() {
+                    if text[start..].starts_with(char::is_uppercase) {
+                        self.names.insert(text[start..word.end()].to_owned());
+                    }
+                }
+            }
+            if words.len() == 4 {
+                words.remove(0);
+            }
+            words.push(word.start());
+            end = word.end();
+        }
+    }
+
+    fn correlated(&self, name: &str) -> bool {
+        let lower = name.to_lowercase();
+        let mut words = lower.split_whitespace();
+        let first = words.next().unwrap();
+        let initial = first.chars().next().unwrap();
+        let rest: Vec<_> = words.collect();
+        let surname = rest.last().unwrap();
+        let initials: String = rest.iter().filter_map(|s| s.chars().next()).collect();
+        self.locals.contains(&format!("{first}{surname}"))
+            || self.locals.contains(&format!("{initial}{surname}"))
+            || self.locals.contains(&format!("{first}{initials}"))
+            || self.locals.contains(&format!("{initial}{initials}"))
+            || self.locals.contains(&format!("{first}{}", rest.concat()))
+    }
+}
+
 pub struct Detector {
     allow: Vec<Regex>,
     block: Vec<Regex>,
@@ -252,8 +389,10 @@ pub struct Detector {
     numbers: BTreeMap<(Kind, [u8; 32]), usize>,
     next: BTreeMap<Kind, usize>,
     us: bool,
-    originals: BTreeSet<String>,
-    readback: Option<aho_corasick::AhoCorasick>,
+    batch: Discovery,
+    pending: Option<Discovery>,
+    matcher: Option<aho_corasick::AhoCorasick>,
+    kinds: Vec<Kind>,
 }
 
 impl Detector {
@@ -271,8 +410,10 @@ impl Detector {
             key,
             numbers: BTreeMap::new(),
             next: BTreeMap::new(),
-            originals: BTreeSet::new(),
-            readback: None,
+            batch: Discovery::default(),
+            pending: None,
+            matcher: None,
+            kinds: Vec::new(),
             us: policy.locale == Some(super::Locale::Us),
         })
     }
@@ -311,11 +452,42 @@ impl Detector {
         detected
     }
 
-    pub fn prepare_readback(&mut self) -> Result<()> {
-        if !self.originals.is_empty() {
-            self.readback = Some(aho_corasick::AhoCorasick::new(&self.originals)?);
+    pub fn begin_discovery(&mut self) {
+        self.pending = Some(Discovery::default());
+    }
+
+    pub fn finish_source(&mut self, scanned: bool) {
+        let source = self.pending.take().unwrap();
+        if scanned {
+            self.batch.originals.extend(source.originals);
+            self.batch.locals.extend(source.locals);
+            self.batch.names.extend(source.names);
+        }
+    }
+
+    pub fn prepare_matcher(&mut self) -> Result<()> {
+        // An address can occur in a later file than the corresponding name.
+        // Resolve candidates only after collecting all eligible email headers and cells.
+        for name in std::mem::take(&mut self.batch.names) {
+            if self.batch.correlated(&name) {
+                self.batch.originals.entry(name).or_insert(PERSON);
+            }
+        }
+        self.batch.locals.clear();
+        let originals = std::mem::take(&mut self.batch.originals);
+        if !originals.is_empty() {
+            self.kinds = originals.values().copied().collect();
+            self.matcher = Some(
+                aho_corasick::AhoCorasick::builder()
+                    .ascii_case_insensitive(true)
+                    .build(originals.keys())?,
+            );
         }
         Ok(())
+    }
+
+    pub fn discovering(&self) -> bool {
+        self.pending.is_some()
     }
 
     pub fn replace(
@@ -330,8 +502,18 @@ impl Detector {
         // Protected spans act as placeholders without introducing sentinel text
         // that could collide with input or seller terms.
         let mut protected = BTreeMap::new();
+        let mut blocks = Vec::new();
+        for pattern in &self.block {
+            blocks.extend(pattern.find_iter(text).map(|m| m.range()));
+        }
         for pattern in &self.allow {
             for m in pattern.find_iter(text) {
+                if blocks
+                    .iter()
+                    .any(|r| r.start < m.end() && m.start() < r.end)
+                {
+                    continue;
+                }
                 let left = text[..m.start()].chars().next_back();
                 let right = text[m.end()..].chars().next();
                 if left.is_some_and(char::is_alphanumeric)
@@ -342,10 +524,8 @@ impl Detector {
                 reserve(&mut protected, m.range(), None);
             }
         }
-        if readback {
-            for m in TOKEN.find_iter(text) {
-                reserve(&mut protected, m.range(), None);
-            }
+        for m in TOKEN.find_iter(text) {
+            reserve(&mut protected, m.range(), None);
         }
         let groups = GROUP.find_iter(text).collect::<Vec<_>>();
         let excluded = nonphones(text, &groups);
@@ -361,6 +541,11 @@ impl Detector {
             for captures in pattern.captures_iter(text) {
                 let m = captures.get(1).unwrap_or_else(|| captures.get(0).unwrap());
                 let value = m.as_str().trim_end();
+                let value = if matches!(*kind, PERSON | ADDRESS) {
+                    value.trim_end_matches(['.', ' ', '-'])
+                } else {
+                    value
+                };
                 let valid = match *kind {
                     IP => {
                         let boundary = |c: char| c.is_alphanumeric() || matches!(c, '_' | ':');
@@ -389,10 +574,6 @@ impl Detector {
             }
         }
         numbers(text, &groups, &phones, &mut protected);
-        let mut blocks = Vec::new();
-        for pattern in &self.block {
-            blocks.extend(pattern.find_iter(text).map(|m| m.range()));
-        }
         blocks.sort_by_key(|r| r.start);
         let mut merged: Vec<Range<usize>> = Vec::new();
         for range in blocks {
@@ -427,30 +608,29 @@ impl Detector {
                 reserve(&mut protected, start..start + trimmed.len(), Some(kind));
             }
         }
-        // Only detector and blocklist matches, plus names supplied by a
-        // person column, can establish a raw value for cross-cell readback.
-        if !readback {
-            for (&start, &(end, kind)) in &protected {
-                if kind.is_some() {
-                    self.originals.insert(text[start..end].to_owned());
-                }
+        // Check boundaries before choosing the longest match. An invalid
+        // shorter prefix must not hide a valid overlapping original.
+        if let Some(matcher) = &self.matcher {
+            let mut matches: Vec<_> = matcher
+                .find_overlapping_iter(text)
+                .filter(|m| bounded(text, m.range()))
+                .collect();
+            matches.sort_by_key(|m| (m.start(), std::cmp::Reverse(m.len())));
+            for m in matches {
+                reserve(
+                    &mut protected,
+                    m.range(),
+                    Some(self.kinds[m.pattern().as_usize()]),
+                );
             }
         }
         if let Some(kind) = hint {
             let kind = if kind == SSN_COLUMN { ID } else { kind };
             label_spans(text, &mut protected, 0..text.len(), kind);
-            if !readback && kind == PERSON {
-                let name = text.trim();
-                if name.chars().count() >= 2
-                    && name.chars().any(char::is_alphabetic)
-                    && !matches!(
-                        name.to_ascii_lowercase().as_str(),
-                        "n/a" | "na" | "unknown" | "none" | "null" | "may"
-                    )
-                {
-                    self.originals.insert(name.to_owned());
-                }
-            }
+        }
+        if let Some(discovery) = &mut self.pending {
+            discovery.collect(text, &protected);
+            return text.to_owned();
         }
         if readback {
             // A term token glued to an otherwise ambiguous number can leave a
@@ -464,26 +644,6 @@ impl Detector {
                     captures.get(1).unwrap().range(),
                     Some(PHONE),
                 );
-            }
-            if let Some(raw) = &self.readback {
-                let trimmed = text.trim();
-                if self.originals.contains(trimmed) {
-                    let start = text.len() - text.trim_start().len();
-                    reserve(&mut protected, start..start + trimmed.len(), Some(TERM));
-                }
-                let word = |c: char| c.is_alphanumeric() || c == '_';
-                for m in raw.find_overlapping_iter(text) {
-                    if text[m.range()]
-                        .chars()
-                        .filter(|c| c.is_alphanumeric())
-                        .count()
-                        >= 5
-                        && !text[..m.start()].chars().next_back().is_some_and(word)
-                        && !text[m.end()..].chars().next().is_some_and(word)
-                    {
-                        reserve(&mut protected, m.range(), Some(TERM));
-                    }
-                }
             }
         }
         let mut result = String::new();

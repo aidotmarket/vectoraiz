@@ -2930,7 +2930,7 @@ it.each([
   expect(alert).not.toHaveTextContent("Error:");
 });
 
-it.each(["event", "delayed", "missing", "cancel returned false", "unmount", "timeout"])(
+it.each(["event", "single leak", "delayed", "missing", "cancel returned false", "unmount", "timeout"])(
   "handles export progress and receipt reconciliation with %s", async (scenario) => {
   const picker = mockScrubPicker();
   piiInvoke.mockImplementation(async (command, args) => {
@@ -2948,9 +2948,9 @@ it.each(["event", "delayed", "missing", "cancel returned false", "unmount", "tim
         tokens_replaced_by_kind: { PERSON: 3 }, error: null,
       };
       return {
-        status: "failed", zero_leak_readback_passed: false, remaining_leaks_count: 2,
+        status: "failed", zero_leak_readback_passed: false, remaining_leaks_count: scenario === "single leak" ? 1 : 2,
         files_processed: 0, files_skipped: 0, columns_dropped_count: 0, office_metadata_stripped: false,
-        tokens_replaced_by_kind: { PERSON: 3 }, error: "readback_failed",
+        tokens_replaced_by_kind: { PERSON: 3 }, error: "readback_failed: dataset-000004, column body",
       };
     }
     return picker(command, args);
@@ -2994,11 +2994,12 @@ it.each(["event", "delayed", "missing", "cancel returned false", "unmount", "tim
   }
   completed = true;
   if (scenario === "cancel returned false") fireEvent.click(cancel);
-  if (scenario === "event" || scenario === "delayed") emit("active", "failed");
+  if (scenario === "event" || scenario === "single leak" || scenario === "delayed") emit("active", "failed");
   if (scenario === "missing" || scenario === "cancel returned false") {
     expect(await screen.findByText("Zero-Leak Verified")).toBeVisible();
   } else {
-    expect(await screen.findByText("Failed — 2 leaks remaining")).toBeVisible();
+    expect(await screen.findByText(scenario === "single leak" ? "Failed — 1 leak remaining" : "Failed — 2 leaks remaining")).toBeVisible();
+    expect(screen.getByText("Zero-leak verification blocked export because a residual identifier was detected in dataset-000004, column body. No files were written to your output folder.")).toBeVisible();
     expect(screen.queryByText("Zero-Leak Verified")).toBeNull();
   }
   expect(scrubEvents.size).toBe(0);

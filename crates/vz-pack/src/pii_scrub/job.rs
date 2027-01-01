@@ -332,13 +332,22 @@ impl Job<'_> {
             scope.output.parent().unwrap()
         };
         vz_core::private_fs::require_space(volume, self.plan.required_bytes)?;
-        let mut dir = Directory::open(&scope.output)?;
         let mut detector = Detector::new(policy)?;
+        let mut failures = discover_entities(&mut detector, &scope.sources, policy, self.cancel)?;
+        let mut dir = Directory::open(&scope.output)?;
         self.progress.phase = "scrubbing";
         for (index, source) in scope.sources.iter().enumerate() {
             check(self.cancel)?;
-            let pass = Pass::new(&mut detector, policy, source, self.cancel, 0);
-            if let Some(pass) = dir.stage(index, source, pass)? {
+            let staged = if let Some(error) = failures.remove(&index) {
+                if error.downcast_ref::<std::io::Error>().is_some() {
+                    return Err(error);
+                }
+                None
+            } else {
+                let pass = Pass::new(&mut detector, policy, source, self.cancel, 0);
+                dir.stage(index, source, pass)?
+            };
+            if let Some(pass) = staged {
                 self.receipt.office_metadata_stripped |=
                     matches!(source.kind.as_str(), "docx" | "pptx" | "xlsx");
                 self.receipt.columns_dropped_count += pass.dropped;
@@ -363,35 +372,15 @@ impl Job<'_> {
         self.progress.files_total = dir.files.len() as u64;
         (self.emit)(&self.progress);
         let mut pairs = BTreeMap::new();
-        detector.prepare_readback()?;
         dir.check()?;
         for item in &dir.files {
             check(self.cancel)?;
             let source = &scope.sources[item.index];
             let mut file = item.reopen(&dir.file, &item.temp, &|| check(self.cancel))?;
             let mut pass = Pass::new(&mut detector, policy, source, self.cancel, 0);
-            pass.verify = true;
             pass.kept.clone_from(&item.kept);
             pass.hints.clone_from(&item.hints);
-            if source.kind == "csv" {
-                let separator = formats::delimiter(&mut file)?;
-                pass.csv(&mut file, separator, std::io::sink())?;
-            } else {
-                let mut data = Vec::new();
-                file.read_to_end(&mut data)?;
-                pass.process(data)?;
-            }
-            self.receipt.remaining_leaks_count += pass.leaks;
-            if pass.leaks > 0 {
-                let column = pass
-                    .leak_column
-                    .map_or_else(|| "body".into(), |i| (i + 1).to_string());
-                self.receipt.error = Some(format!(
-                    "readback_failed: dataset-{:06}, column {column}",
-                    item.index + 1
-                ));
-                anyhow::bail!("Readback detected remaining PII");
-            }
+            pass.verify_file(&mut file, item.index, &mut self.receipt)?;
             pairs.insert(&source.label, &item.hash);
             self.progress.files_done += 1;
             (self.emit)(&self.progress);
@@ -422,6 +411,37 @@ impl Job<'_> {
         self.receipt.files_processed = dir.files.len() as u64;
         self.receipt.zero_leak_readback_passed = true;
         dir.committed = true;
+        Ok(())
+    }
+}
+
+impl Pass<'_> {
+    pub(super) fn verify_file(
+        &mut self,
+        mut file: &mut File,
+        index: usize,
+        receipt: &mut ScrubProvenanceReceipt,
+    ) -> Result<()> {
+        self.verify = true;
+        if self.kind == "csv" {
+            let separator = formats::delimiter(&mut file)?;
+            self.csv(&mut file, separator, std::io::sink())?;
+        } else {
+            let mut data = Vec::new();
+            file.read_to_end(&mut data)?;
+            self.process(data)?;
+        }
+        receipt.remaining_leaks_count += self.leaks;
+        if self.leaks > 0 {
+            let column = self
+                .leak_column
+                .map_or_else(|| "body".into(), |i| (i + 1).to_string());
+            receipt.error = Some(format!(
+                "readback_failed: dataset-{:06}, column {column}",
+                index + 1
+            ));
+            anyhow::bail!("Readback detected remaining PII");
+        }
         Ok(())
     }
 }

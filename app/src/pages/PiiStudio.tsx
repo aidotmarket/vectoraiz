@@ -31,6 +31,10 @@ function terms(value: string) {
 
 function message(error: unknown) {
   const reason = error instanceof Error ? error.message : String(error);
+  const target = reason.match(/^readback_failed: (.+)$/)?.[1];
+  if (target) {
+    return `Zero-leak verification blocked export because a residual identifier was detected in ${target}. No files were written to your output folder.`;
+  }
   switch (reason) {
     case "scrub_busy": return "A scan or export is already running. Wait for it to finish and try again.";
     case "preview_failed": return "Could not scan the selected sources. Check file access and try again.";
@@ -150,7 +154,7 @@ function Receipt({ receipt }: { receipt: ScrubProvenanceReceipt }) {
         <h2>Clean export receipt</h2>
         <span className={verified ? "chip success" : "chip warning"}>
           {verified ? "Zero-Leak Verified" : receipt.status === "cancelled" ? "Cancelled" :
-            receipt.remaining_leaks_count ? `Failed — ${receipt.remaining_leaks_count} leaks remaining` : "Failed — verification incomplete"}
+            receipt.remaining_leaks_count ? `Failed — ${receipt.remaining_leaks_count} leak${receipt.remaining_leaks_count === 1 ? "" : "s"} remaining` : "Failed — verification incomplete"}
         </span>
       </div>
       {receipt.error && <p role="alert">{message(receipt.error)}</p>}
