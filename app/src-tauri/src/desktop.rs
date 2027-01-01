@@ -401,6 +401,8 @@ fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R>
         pii_scrub_run,
         pii_scrub_cancel,
         pii_scrub_receipt,
+        library_files,
+        file_preview,
         estate_scan_start,
         estate_scan_page,
         estate_scan_cancel,
@@ -1846,6 +1848,7 @@ fn estate_inventory_start<R: tauri::Runtime>(
         let store = estate_store(&app, true)?;
         let generation = uuid::Uuid::new_v4();
         store.begin_estate_inventory(generation, &roots)?;
+        app.state::<PiiJobs>().remember(&roots);
         let id = uuid::Uuid::new_v4();
         let cancel = tokio_util::sync::CancellationToken::new();
         *current = Some(EstateJob {
@@ -2375,6 +2378,7 @@ mod estate_tests {
         let fixture_runtime = std::env::var_os("VZ_ESTATE_RUNTIME").map(std::path::PathBuf::from);
         let context = crate::test_context();
         let app = test::mock_builder()
+            .manage(PiiJobs::default())
             .manage(EstateJobs {
                 review_root: Some(review_root.clone()),
                 scan_runtime: Some(

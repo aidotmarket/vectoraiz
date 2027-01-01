@@ -58,6 +58,8 @@
     "allow-pii-scrub-run",
     "allow-pii-scrub-cancel",
     "allow-pii-scrub-receipt",
+    "allow-library-files",
+    "allow-file-preview",
     "allow-estate-scan-start",
     "allow-estate-scan-page",
     "allow-estate-scan-cancel",

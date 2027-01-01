@@ -11176,11 +11176,13 @@ dependencies = [
 name = "vz-pack"
 version = "0.0.33"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "arrow-array",
  "arrow-cast",
  "arrow-schema",
  "bytes",
+ "calamine",
  "chrono",
  "core-foundation-sys",
  "csv",
@@ -11195,6 +11197,7 @@ dependencies = [
  "rusqlite",
  "russh",
  "russh-sftp",
+ "rustix 1.1.5",
  "scraper",
  "serde",
  "serde_json",

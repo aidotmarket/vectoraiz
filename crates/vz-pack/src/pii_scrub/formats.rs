@@ -1,6 +1,7 @@
 use super::{check, detect, Action, Pass};
 use anyhow::{ensure, Context, Result};
 use arrow_array::{Array, ArrayRef, GenericStringArray, OffsetSizeTrait, RecordBatch};
+use arrow_cast::display::ArrayFormatter;
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use parquet::arrow::{
@@ -52,7 +53,18 @@ impl Pass<'_> {
             "md" | "markdown" | "txt" => {
                 let text = std::str::from_utf8(&data)?;
                 ensure!(!text.contains('\0'), "Binary input");
-                Ok(self.text(text, "body", None, None).into_bytes())
+                let decoded = if self.kind == "txt" {
+                    text.to_owned()
+                } else {
+                    decode_entities(text)
+                };
+                let clean = self.text(&decoded, "body", None, None);
+                Ok(if self.kind == "txt" {
+                    clean
+                } else {
+                    clean.replace('&', "&amp;")
+                }
+                .into_bytes())
             }
             _ => anyhow::bail!("Unsupported format"),
         }
@@ -61,7 +73,7 @@ impl Pass<'_> {
     fn columns(&mut self, names: &[String]) -> Result<Vec<Column>> {
         let mut columns = Vec::new();
         for (index, name) in names.iter().enumerate() {
-            let action = self.column(name, index);
+            let action = self.column(name, index, &index.to_string());
             if action == Action::Drop {
                 continue;
             }
@@ -73,7 +85,7 @@ impl Pass<'_> {
             columns.push(Column {
                 index,
                 heading,
-                hint: detect::column_hint(name),
+                hint: self.hint(index),
                 keep: action == Action::Keep,
             });
         }
@@ -82,14 +94,19 @@ impl Pass<'_> {
     }
 
     fn csv(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-        let mut reader = csv::Reader::from_reader(data);
+        let delimiter = delimiter(data)?;
+        let mut reader = csv::ReaderBuilder::new()
+            .delimiter(delimiter)
+            .from_reader(data);
         let names = reader
             .headers()?
             .iter()
             .map(str::to_owned)
             .collect::<Vec<_>>();
         let columns = self.columns(&names)?;
-        let mut writer = csv::Writer::from_writer(Vec::new());
+        let mut writer = csv::WriterBuilder::new()
+            .delimiter(delimiter)
+            .from_writer(Vec::new());
         writer.write_record(columns.iter().map(|col| &col.heading))?;
         for (row, record) in reader.records().enumerate() {
             check(self.cancel)?;
@@ -117,15 +134,54 @@ impl Pass<'_> {
     }
 
     fn parquet(&mut self, data: Vec<u8>) -> Result<Vec<u8>> {
+        let data = Bytes::from(data);
         let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
         let reader =
-            ParquetRecordBatchReaderBuilder::try_new_with_options(Bytes::from(data), options)?;
-        let fields = reader.schema().fields();
+            ParquetRecordBatchReaderBuilder::try_new_with_options(data.clone(), options.clone())?;
+        let fields = reader.schema().fields().clone();
         let names = fields
             .iter()
             .map(|field| field.name().to_owned())
             .collect::<Vec<_>>();
         let columns = self.columns(&names)?;
+        // Decide the schema across all batches before writing any row group.
+        let mut stringify = BTreeSet::new();
+        let numeric: Vec<_> = columns
+            .iter()
+            .filter(|col| !col.keep && fields[col.index].data_type().is_numeric())
+            .collect();
+        if !numeric.is_empty() {
+            stringify.extend(
+                numeric
+                    .iter()
+                    .filter(|col| col.hint.is_some())
+                    .map(|col| col.index),
+            );
+            let inspection = ParquetRecordBatchReaderBuilder::try_new_with_options(data, options)?
+                .with_batch_size(1024)
+                .build()?;
+            for batch in inspection {
+                check(self.cancel)?;
+                let batch = batch?;
+                for col in &numeric {
+                    if stringify.contains(&col.index) {
+                        continue;
+                    }
+                    let array = batch.column(col.index);
+                    let formatter = ArrayFormatter::try_new(array.as_ref(), &Default::default())?;
+                    for row in 0..array.len() {
+                        if array.is_null(row) {
+                            continue;
+                        }
+                        let value = formatter.value(row).try_to_string()?;
+                        if self.detector.matches(&value) {
+                            stringify.insert(col.index);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         let mut output_fields = Vec::new();
         for col in &columns {
             let field = &fields[col.index];
@@ -144,7 +200,12 @@ impl Pass<'_> {
                 ) || ty.is_numeric(),
                 "Unsupported Parquet carrier"
             );
-            output_fields.push(Field::new(&col.heading, ty.clone(), field.is_nullable()));
+            let output_type = if stringify.contains(&col.index) {
+                DataType::Utf8
+            } else {
+                ty.clone()
+            };
+            output_fields.push(Field::new(&col.heading, output_type, field.is_nullable()));
         }
         let schema = Arc::new(Schema::new(output_fields));
         let mut writer = ArrowWriter::try_new(Vec::new(), schema.clone(), None)?;
@@ -157,6 +218,25 @@ impl Pass<'_> {
                 let changed = match array.data_type() {
                     DataType::Utf8 if !col.keep => self.strings::<i32>(array, col)?,
                     DataType::LargeUtf8 if !col.keep => self.strings::<i64>(array, col)?,
+                    _ if stringify.contains(&col.index) => {
+                        let formatter =
+                            ArrayFormatter::try_new(array.as_ref(), &Default::default())?;
+                        let mut values = Vec::with_capacity(array.len());
+                        for row in 0..array.len() {
+                            values.push(if array.is_null(row) {
+                                None
+                            } else {
+                                let value = formatter.value(row).try_to_string()?;
+                                Some(self.text(
+                                    &value,
+                                    &format!("column {}", col.index + 1),
+                                    col.hint,
+                                    Some(col.index),
+                                ))
+                            });
+                        }
+                        Arc::new(arrow_array::StringArray::from(values))
+                    }
                     _ => array.clone(),
                 };
                 arrays.push(changed);
@@ -179,14 +259,44 @@ impl Pass<'_> {
     }
 
     fn mail(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-        use mailparse::{DispositionType, MailHeaderMap};
+        use mailparse::{DispositionType, MailAddr, MailHeaderMap};
         let mail = mailparse::parse_mail(data)?;
         let mut result = String::new();
         for name in ["From", "To", "Cc", "Bcc", "Reply-To", "Subject"] {
-            if let Some(value) = mail.headers.get_first_value(name) {
-                let clean = self
-                    .text(&value, name, None, None)
-                    .replace(['\r', '\n', '\0'], " ");
+            for header in mail.headers.get_all_headers(name) {
+                let value = header.get_value();
+                let clean = if name == "Subject" || self.verify {
+                    self.text(&value, name, None, None)
+                } else {
+                    let mut recipients = Vec::new();
+                    for entry in mailparse::addrparse_header(header)?.iter() {
+                        let addresses = match entry {
+                            MailAddr::Single(single) => std::slice::from_ref(single),
+                            MailAddr::Group(group) => {
+                                recipients.push(self.text(
+                                    &group.group_name,
+                                    name,
+                                    Some(detect::PERSON),
+                                    None,
+                                ));
+                                group.addrs.as_slice()
+                            }
+                        };
+                        for address in addresses {
+                            let email = self.text(&address.addr, name, Some(detect::EMAIL), None);
+                            let display = address
+                                .display_name
+                                .as_ref()
+                                .map(|s| self.text(s, name, Some(detect::PERSON), None));
+                            recipients.push(match display {
+                                Some(person) => format!("{person} <{email}>"),
+                                None => email,
+                            });
+                        }
+                    }
+                    recipients.join(", ")
+                }
+                .replace(['\r', '\n', '\0'], " ");
                 result.push_str(&format!("{name}: {clean}\r\n"));
             }
         }
@@ -271,8 +381,7 @@ impl Pass<'_> {
                     .iter()
                     .filter_map(|(_, node)| node.value.as_deref())
                     .collect::<String>();
-                let hint = sheet_hint(parent, &joined, &mut headers);
-                let clean = self.text(&joined, parent, hint, None);
+                let clean = self.cell(parent, &joined, &mut headers)?;
                 if clean != joined && !self.verify {
                     for (n, (idx, node)) in nodes.iter().enumerate() {
                         grouped.insert(*idx);
@@ -293,8 +402,7 @@ impl Pass<'_> {
             if !item.content && !item.location.ends_with("/text") {
                 continue;
             }
-            let hint = sheet_hint(&item.location, value, &mut headers);
-            let clean = self.text(value, &item.location, hint, None);
+            let clean = self.cell(&item.location, value, &mut headers)?;
             if clean != value && !self.verify {
                 ensure!(
                     item.kind != "Office typed value",
@@ -323,26 +431,99 @@ struct Column {
     keep: bool,
 }
 
-fn sheet_hint(
-    location: &str,
-    value: &str,
-    headers: &mut BTreeMap<String, detect::Kind>,
-) -> Option<detect::Kind> {
-    let (sheet, cell) = location.split_once("/cell/")?;
-    let reference = cell.split('/').next()?;
-    let column = reference.trim_end_matches(|c: char| c.is_ascii_digit());
-    let key = format!("{sheet}/{column}");
-    if &reference[column.len()..] == "1" {
-        if let Some(hint) = detect::column_hint(value) {
-            headers.insert(key, hint);
+impl Pass<'_> {
+    fn cell(
+        &mut self,
+        location: &str,
+        value: &str,
+        headers: &mut BTreeMap<String, (usize, Action, Option<detect::Kind>)>,
+    ) -> Result<String> {
+        let Some((parent, cell)) = location.split_once("/cell/") else {
+            return Ok(self.text(value, location, None, None));
+        };
+        let sheet = parent.split_once(".xml/").map_or(parent, |(part, _)| part);
+        let sheet = sheet.strip_prefix("xl/worksheets/").unwrap_or(sheet);
+        let reference = cell.split('/').next().unwrap();
+        let letters = reference.trim_end_matches(|c: char| c.is_ascii_digit());
+        let header = &reference[letters.len()..] == "1";
+        let index = headers.len();
+        let identity = format!("{sheet}/{letters}");
+        let (index, action, hint) = *headers.entry(identity.clone()).or_insert_with(|| {
+            let name = if header { value } else { letters };
+            (index, self.column(name, index, &identity), self.hint(index))
+        });
+        ensure!(action != Action::Drop, XLSX_DROP);
+        if action == Action::Keep {
+            return Ok(value.into());
         }
-        None
-    } else {
-        headers.get(&key).copied()
+        Ok(self.text(
+            value,
+            location,
+            if header { None } else { hint },
+            Some(index),
+        ))
     }
 }
 
-fn visible(html: &str) -> String {
+const XLSX_DROP: &str = "Office XLSX skipped because column deletion is unsupported.";
+const AMBIGUOUS: &str = "CSV skipped because the delimiter is ambiguous.";
+
+pub(super) fn warning(error: &anyhow::Error) -> Option<&'static str> {
+    [XLSX_DROP, AMBIGUOUS]
+        .into_iter()
+        .find(|msg| error.to_string() == *msg)
+}
+
+pub(super) fn delimiter(data: &[u8]) -> Result<u8> {
+    let mut matched = Vec::new();
+    for separator in [b',', b';', b'\t'] {
+        let mut reader = csv::ReaderBuilder::new()
+            .delimiter(separator)
+            .from_reader(data);
+        if reader.headers().is_ok_and(|header| header.len() > 1)
+            && reader.records().take(20).all(|row| row.is_ok())
+        {
+            matched.push(separator);
+        }
+    }
+    ensure!(matched.len() <= 1, AMBIGUOUS);
+    if matched.is_empty() {
+        let header = data.split(|&b| b == b'\n').next().unwrap_or_default();
+        let separators = [b',', b';', b'\t']
+            .into_iter()
+            .filter(|b| header.contains(b))
+            .count();
+        ensure!(separators < 2, AMBIGUOUS);
+    }
+    Ok(matched.first().copied().unwrap_or(b','))
+}
+
+fn decode_entities(text: &str) -> String {
+    static ENTITY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[a-zA-Z]+);").unwrap()
+    });
+    ENTITY
+        .replace_all(text, |caps: &regex::Captures| {
+            let entity = &caps[0];
+            let name = &entity[1..entity.len() - 1];
+            match name {
+                "commat" => "@".into(),
+                "period" => ".".into(),
+                "nbsp" => " ".into(),
+                "colon" => ":".into(),
+                "sol" => "/".into(),
+                "plus" => "+".into(),
+                "hyphen" => "-".into(),
+                "lowbar" => "_".into(),
+                _ => quick_xml::escape::unescape(entity)
+                    .map(|s| s.into_owned())
+                    .unwrap_or_else(|_| entity.into()),
+            }
+        })
+        .into_owned()
+}
+
+pub(super) fn visible(html: &str) -> String {
     let document = scraper::Html::parse_document(html);
     let mut plain = String::new();
     for node in document.root_element().descendants() {

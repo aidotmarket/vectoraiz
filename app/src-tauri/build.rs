@@ -30,6 +30,8 @@ const COMMANDS: &[&str] = &[
     "pii_scrub_run",
     "pii_scrub_cancel",
     "pii_scrub_receipt",
+    "library_files",
+    "file_preview",
     "estate_scan_start",
     "estate_scan_page",
     "estate_scan_cancel",

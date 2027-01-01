@@ -16,7 +16,7 @@ fn output_path(path: &Path) -> Result<PathBuf> {
         ensure!(path.is_dir(), "Output must be a folder");
         return Ok(path);
     }
-    ensure!(!path.is_symlink(), "Output link is unavailable");
+    ensure!(!path.is_symlink(), "symlink_skipped");
     Ok(
         canonicalize_user_root(path.parent().context("Missing output parent")?)?
             .join(path.file_name().context("Missing output folder name")?),
@@ -50,9 +50,64 @@ fn excluded(path: &Path, private: &[PathBuf]) -> Result<bool> {
     Ok(false)
 }
 
+pub fn access_error(error: &anyhow::Error) -> String {
+    use std::io::ErrorKind;
+    if let Some(errno) = error.downcast_ref::<rustix::io::Errno>() {
+        return access_error(&std::io::Error::from(*errno).into());
+    }
+    if error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()))
+    {
+        return "symlink_skipped".into();
+    }
+    let message = error.to_string();
+    for code in [
+        "private_storage",
+        "output_overlap",
+        "output_not_empty",
+        "symlink_skipped",
+    ] {
+        if message == code
+            || (code == "private_storage"
+                && message == "Choose a scope outside private review storage")
+        {
+            return code.into();
+        }
+    }
+    match error.downcast_ref::<std::io::Error>().map(|io| io.kind()) {
+        Some(ErrorKind::PermissionDenied) => "permission_denied. Check macOS System Settings > Privacy & Security > Files and Folders".into(),
+        Some(ErrorKind::NotFound) => "not_found".into(),
+        Some(ErrorKind::NotADirectory) => "symlink_skipped".into(),
+        _ => "access_unavailable".into(),
+    }
+}
+
+pub(super) fn open_preview_source(
+    path: &Path,
+    roots: &[PathBuf],
+    private: &[PathBuf],
+) -> Result<fs::File> {
+    validate_root_path(path)?;
+    ensure!(
+        roots.iter().any(|root| path.starts_with(root)),
+        "Outside selected roots"
+    );
+    ensure!(
+        !private.iter().any(|dir| path.starts_with(dir)),
+        "private_storage"
+    );
+    for dir in private {
+        if dir.try_exists()? {
+            open_inventory_source(path, false, Some(dir))?;
+        }
+    }
+    open_inventory_source(path, false, None)
+}
+
 pub fn resolve_source(path: &Path, private: &[PathBuf]) -> Result<PathBuf> {
     let path = canonicalize_user_root(path)?;
-    ensure!(!excluded(&path, private)?, "Private storage is excluded");
+    ensure!(!excluded(&path, private)?, "private_storage");
     open_inventory_source(&path, path.is_dir(), None)?;
     Ok(path)
 }
@@ -113,25 +168,29 @@ impl Scope {
             output.parent().context("Missing output parent")?
         };
         open_inventory_source(parent, true, None)?;
-        ensure!(exists || !output.is_symlink(), "Output path changed");
+        ensure!(exists || !output.is_symlink(), "symlink_skipped");
         for root in self.roots.iter().chain(&self.private) {
+            let category = if self.private.contains(root) {
+                "private_storage"
+            } else {
+                "output_overlap"
+            };
             ensure!(
                 !root.starts_with(output) && !output.starts_with(root),
-                "Choose a separate output folder"
+                category
             );
             if root.try_exists()? {
                 ensure!(
                     !contains_identity(root, parent)?
                         && !(exists && contains_identity(output, root)?),
-                    "Output overlaps a source or private storage"
+                    category
                 );
             }
         }
         if exists {
-            ensure!(
-                fs::read_dir(output)?.next().is_none(),
-                "Choose an empty output folder"
-            );
+            for entry in fs::read_dir(output)? {
+                ensure!(entry?.file_name() == ".DS_Store", "output_not_empty");
+            }
         }
         Ok(())
     }
@@ -143,10 +202,7 @@ impl Scope {
         self.validate_output()?;
         let mut seen = BTreeSet::new();
         for (index, root) in self.roots.iter().enumerate() {
-            ensure!(
-                !excluded(root, &self.private)?,
-                "Private storage is excluded"
-            );
+            ensure!(!excluded(root, &self.private)?, "private_storage");
             open_inventory_source(root, root.is_dir(), None)?;
             let mut walk = walkdir::WalkDir::new(root)
                 .follow_links(false)
@@ -155,21 +211,35 @@ impl Scope {
                 .into_iter();
             while let Some(entry) = walk.next() {
                 check(cancel)?;
-                let Ok(entry) = entry else {
-                    self.skipped += 1;
-                    continue;
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        self.skipped += 1;
+                        self.warnings
+                            .push(access_error(&std::io::Error::from(error).into()));
+                        continue;
+                    }
                 };
                 let path = entry.path();
                 if entry.file_type().is_dir() {
-                    if open_inventory_source(path, true, None).is_err()
-                        || excluded(path, &self.private)?
-                    {
+                    let rejection = if excluded(path, &self.private)? {
+                        Some("private_storage".into())
+                    } else {
+                        open_inventory_source(path, true, None)
+                            .err()
+                            .map(|e| access_error(&e))
+                    };
+                    if let Some(reason) = rejection {
+                        self.warnings.push(reason);
                         walk.skip_current_dir();
                         self.skipped += 1;
                     }
                     continue;
                 }
                 if !entry.file_type().is_file() || path.to_str().is_none() {
+                    if entry.file_type().is_symlink() {
+                        self.warnings.push("symlink_skipped".into());
+                    }
                     self.skipped += 1;
                     continue;
                 }
@@ -183,7 +253,8 @@ impl Scope {
                     .to_ascii_lowercase();
                 let file = match open_inventory_source(path, false, None) {
                     Ok(file) => file,
-                    Err(_) => {
+                    Err(error) => {
+                        self.warnings.push(access_error(&error));
                         self.skipped += 1;
                         continue;
                     }
@@ -214,6 +285,8 @@ impl Scope {
                 });
             }
         }
+        self.warnings.sort();
+        self.warnings.dedup();
         if self.skipped > 0 {
             self.warnings
                 .push("Skipped links, private, special or unavailable entries.".into());

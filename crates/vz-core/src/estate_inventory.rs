@@ -710,11 +710,7 @@ fn excluded_id(path: Option<&Path>) -> Result<Option<DirectoryId>> {
 }
 
 pub fn validate_inventory_roots(roots: &[PathBuf], excluded: Option<&Path>) -> Result<()> {
-    let roots = roots
-        .iter()
-        .map(|root| canonicalize_user_root(root))
-        .collect::<Result<Vec<_>>>()?;
-    check_inventory_roots(&roots, excluded_id(excluded)?)
+    check_inventory_roots(roots, excluded_id(excluded)?)
 }
 
 /// Open an already resolved source without following any further links.
@@ -1545,11 +1541,9 @@ mod tests {
         fs::write(projects.join("file.txt"), "readable").unwrap();
         symlink("file.txt", projects.join("nested.txt")).unwrap();
         symlink(&projects, &selected).unwrap();
-        validate_inventory_roots(std::slice::from_ref(&selected), None).unwrap();
-        assert!(
-            validate_inventory_roots(std::slice::from_ref(&selected), Some(&projects)).is_err()
-        );
         let root = canonicalize_user_root(&selected).unwrap();
+        validate_inventory_roots(std::slice::from_ref(&root), None).unwrap();
+        assert!(validate_inventory_roots(std::slice::from_ref(&root), Some(&projects)).is_err());
         let mut projector = Projector::new(PathBuf::new(), None, base.clone());
         projector.inline = true;
         let mut rows = Vec::new();

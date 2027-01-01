@@ -14,12 +14,17 @@ pub(super) struct PiiJobs(Mutex<Jobs>);
 
 #[derive(Default)]
 struct Jobs {
+    roots: std::collections::BTreeSet<PathBuf>,
     preview: Option<Prepared>,
     active: Option<(String, Arc<AtomicBool>)>,
     receipt: Option<(String, ScrubProvenanceReceipt)>,
 }
 
 impl PiiJobs {
+    pub(super) fn remember(&self, roots: &[PathBuf]) {
+        self.0.lock().unwrap().roots.extend(roots.iter().cloned());
+    }
+
     pub(super) fn cancel_active(&self) {
         if let Some((_, cancel)) = &self.0.lock().unwrap().active {
             cancel.store(true, Ordering::Release);
@@ -39,8 +44,9 @@ fn private_paths<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<Vec<PathBuf>, 
                 .ancestors()
                 .find(|p| p.exists())
                 .ok_or("Application storage unavailable")?;
-            let root =
-                canonicalize_user_root(ancestor).map_err(|_| "Application storage unavailable")?;
+            let root = ancestor
+                .canonicalize()
+                .map_err(|_| "Application storage unavailable")?;
             Ok(root.join(path.strip_prefix(ancestor).unwrap()))
         })
         .collect()
@@ -50,6 +56,7 @@ fn private_paths<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<Vec<PathBuf>, 
 pub(super) struct Resolved {
     resolved: Vec<PathBuf>,
     rejected: Vec<PathBuf>,
+    rejection_reasons: Vec<String>,
 }
 
 #[tauri::command]
@@ -61,13 +68,20 @@ pub(super) fn pii_resolve_paths<R: Runtime>(
     let mut result = Resolved {
         resolved: vec![],
         rejected: vec![],
+        rejection_reasons: vec![],
     };
     for path in paths {
         match pii_scrub::resolve_source(&path, &private) {
             Ok(valid) => result.resolved.push(valid),
-            Err(_) => result.rejected.push(path),
+            Err(error) => {
+                result.rejected.push(path);
+                result
+                    .rejection_reasons
+                    .push(pii_scrub::access_error(&error));
+            }
         }
     }
+    app.state::<PiiJobs>().remember(&result.resolved);
     Ok(result)
 }
 
@@ -123,9 +137,7 @@ return resultPaths as text"#;
     result
         .lines()
         .filter(|s| !s.is_empty())
-        .map(|s| {
-            canonicalize_user_root(Path::new(s)).map_err(|_| "Selected path unavailable".into())
-        })
+        .map(|s| canonicalize_user_root(Path::new(s)).map_err(|e| pii_scrub::access_error(&e)))
         .collect()
 }
 
@@ -141,8 +153,12 @@ async fn selection(picker: Picker) -> Result<Vec<PathBuf>, String> {
 }
 
 #[tauri::command]
-pub(super) async fn pii_pick_folder() -> Result<Option<PathBuf>, String> {
-    Ok(selection(Picker::Folder).await?.into_iter().next())
+pub(super) async fn pii_pick_folder<R: Runtime>(
+    app: tauri::AppHandle<R>,
+) -> Result<Option<PathBuf>, String> {
+    let roots = selection(Picker::Folder).await?;
+    app.state::<PiiJobs>().remember(&roots);
+    Ok(roots.into_iter().next())
 }
 
 #[tauri::command]
@@ -151,8 +167,12 @@ pub(super) async fn pii_pick_output_folder() -> Result<Option<PathBuf>, String> 
 }
 
 #[tauri::command]
-pub(super) async fn pii_pick_files() -> Result<Vec<PathBuf>, String> {
-    selection(Picker::Files).await
+pub(super) async fn pii_pick_files<R: Runtime>(
+    app: tauri::AppHandle<R>,
+) -> Result<Vec<PathBuf>, String> {
+    let roots = selection(Picker::Files).await?;
+    app.state::<PiiJobs>().remember(&roots);
+    Ok(roots)
 }
 
 #[tauri::command]
@@ -168,9 +188,17 @@ pub(super) async fn pii_scrub_preview<R: Runtime>(
     })
     .await
     .map_err(|_| "Preview failed")?
-    .map_err(|_| "Check source access and choose a separate empty output folder")?;
+    .map_err(|error| pii_scrub::access_error(&error))?;
     let result = prepared.preview.clone();
-    app.state::<PiiJobs>().0.lock().unwrap().preview = Some(prepared);
+    let state = app.state::<PiiJobs>();
+    state.remember(
+        &result
+            .resolved_source_roots
+            .iter()
+            .map(PathBuf::from)
+            .collect::<Vec<_>>(),
+    );
+    state.0.lock().unwrap().preview = Some(prepared);
     Ok(result)
 }
 
@@ -205,26 +233,56 @@ pub(super) fn pii_scrub_run<R: Runtime>(
     let cancel = Arc::new(AtomicBool::new(false));
     jobs.active = Some((job_id.clone(), cancel.clone()));
     drop(jobs);
-    let id = job_id.clone();
+    let worker = Worker {
+        app: app.clone(),
+        progress: pii_scrub::ScrubProgress {
+            job_id: job_id.clone(),
+            phase: "failed",
+            files_done: 0,
+            files_total: prepared.preview.files_scanned,
+            replacements_done: 0,
+        },
+        receipt: Some(prepared.panic_receipt()),
+    };
     tauri::async_runtime::spawn_blocking(move || {
-        let mut terminal = None;
-        let receipt = prepared.run(id.clone(), &cancel, &mut |progress| {
-            if matches!(progress.phase, "done" | "failed" | "cancelled") {
-                terminal = Some(progress.clone());
-            } else {
-                let _ = app.emit_to("main", "pii-scrub-progress", progress);
-            }
-        });
-        let state = app.state::<PiiJobs>();
-        let mut jobs = state.0.lock().unwrap();
-        jobs.receipt = Some((id, receipt));
-        jobs.active = None;
-        drop(jobs);
-        if let Some(progress) = terminal {
-            let _ = app.emit_to("main", "pii-scrub-progress", progress);
-        }
+        worker.execute(|worker| {
+            prepared.run(worker.progress.job_id.clone(), &cancel, &mut |progress| {
+                worker.progress = progress.clone();
+                if !matches!(progress.phase, "done" | "failed" | "cancelled") {
+                    let _ = worker.app.emit_to("main", "pii-scrub-progress", progress);
+                }
+            })
+        })
     });
     Ok(Started { job_id })
+}
+
+struct Worker<R: Runtime> {
+    app: tauri::AppHandle<R>,
+    progress: pii_scrub::ScrubProgress,
+    receipt: Option<ScrubProvenanceReceipt>,
+}
+
+impl<R: Runtime> Worker<R> {
+    fn execute(mut self, run: impl FnOnce(&mut Self) -> ScrubProvenanceReceipt) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut self))) {
+            Ok(receipt) => self.receipt = Some(receipt),
+            Err(_) => self.progress.phase = "failed",
+        }
+    }
+}
+
+impl<R: Runtime> Drop for Worker<R> {
+    fn drop(&mut self) {
+        let state = self.app.state::<PiiJobs>();
+        let mut jobs = state.0.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.active = None;
+        jobs.receipt = Some((self.progress.job_id.clone(), self.receipt.take().unwrap()));
+        drop(jobs);
+        let _ = self
+            .app
+            .emit_to("main", "pii-scrub-progress", &self.progress);
+    }
 }
 
 #[tauri::command]
@@ -251,4 +309,127 @@ pub(super) fn pii_scrub_receipt(
         .as_ref()
         .filter(|(id, _)| id == &job_id)
         .map(|(_, receipt)| receipt.clone())
+}
+
+#[tauri::command]
+pub(super) async fn library_files<R: Runtime>(
+    app: tauri::AppHandle<R>,
+    offset: usize,
+    limit: usize,
+) -> Result<serde_json::Value, String> {
+    let root = super::data_root(&app)?;
+    tauri::async_runtime::spawn_blocking(move || pii_scrub::library_files(&root, offset, limit))
+        .await
+        .map_err(|_| "Library unavailable")?
+        .map_err(|_| "Library unavailable".into())
+}
+
+#[tauri::command]
+pub(super) async fn file_preview<R: Runtime>(
+    app: tauri::AppHandle<R>,
+    path: Option<PathBuf>,
+    file_id: Option<String>,
+    sheet: Option<String>,
+    offset: usize,
+    limit: usize,
+) -> Result<serde_json::Value, String> {
+    let root = super::data_root(&app)?;
+    let private = private_paths(&app)?;
+    let roots = app
+        .state::<PiiJobs>()
+        .0
+        .lock()
+        .unwrap()
+        .roots
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    tauri::async_runtime::spawn_blocking(move || {
+        pii_scrub::file_preview(
+            &root,
+            &roots,
+            &private,
+            path.as_deref(),
+            file_id.as_deref(),
+            sheet.as_deref(),
+            offset,
+            limit,
+        )
+    })
+    .await
+    .map_err(|_| "Preview unavailable".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tauri::Listener;
+
+    #[test]
+    fn pii_scrub_worker_panic_publishes_failure_and_releases_job() {
+        let app = tauri::test::mock_builder()
+            .manage(PiiJobs::default())
+            .build(crate::test_context())
+            .unwrap();
+        let handle = app.handle().clone();
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let file = root.join("test.txt");
+        std::fs::write(&file, "fixture").unwrap();
+        let prepare = || {
+            pii_scrub::preview(
+                std::slice::from_ref(&file),
+                &root.join("output"),
+                Default::default(),
+                &[],
+            )
+            .unwrap()
+        };
+        let state = app.state::<PiiJobs>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        state.0.lock().unwrap().active = Some(("first".into(), cancel));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.listen_any("pii-scrub-progress", move |event| {
+            let _ = sender.send(event.payload().to_owned());
+        });
+        Worker {
+            app: handle.clone(),
+            progress: pii_scrub::ScrubProgress {
+                job_id: "first".into(),
+                phase: "copying",
+                files_done: 0,
+                files_total: 1,
+                replacements_done: 0,
+            },
+            receipt: Some(prepare().panic_receipt()),
+        }
+        .execute(|_| panic!("synthetic worker failure"));
+        let event = receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&event).unwrap()["phase"],
+            "failed"
+        );
+        let mut jobs = state.0.lock().unwrap();
+        assert!(jobs.active.is_none());
+        assert_eq!(jobs.receipt.as_ref().unwrap().1.status, "failed");
+        let plan = prepare();
+        let id = plan.preview.preview_id.clone();
+        jobs.preview = Some(plan);
+        drop(jobs);
+        let next = pii_scrub_run(handle, id, None).unwrap();
+        for _ in 0..10 {
+            let event = receiver
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            if serde_json::from_str::<serde_json::Value>(&event).unwrap()["phase"] == "done" {
+                break;
+            }
+        }
+        let jobs = state.0.lock().unwrap();
+        assert!(jobs.active.is_none());
+        assert_eq!(jobs.receipt.as_ref().unwrap().0, next.job_id);
+        assert_eq!(jobs.receipt.as_ref().unwrap().1.status, "done");
+    }
 }

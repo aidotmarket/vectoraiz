@@ -344,3 +344,588 @@ fn pii_scrub_office_rebuilds_all_three_formats() {
         }
     }
 }
+
+#[test]
+fn pii_scrub_adjacent_numbers_and_boundaries() {
+    let mut detector = Detector::new(&PiiScrubPolicy {
+        mode: Mode::CategoryTags,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut replace = |s: &str| detector.replace(s, None, false, |_, _, _| {});
+    for (input, expected) in [
+        ("4111 1111 1111 1111 12/27", "[CARD] 12/27"),
+        ("4111111111111111 12/27", "[CARD] 12/27"),
+        ("4111-1111-1111-1111 123", "[CARD] 123"),
+        ("Invoice 88231 4111 1111 1111 1111", "Invoice 88231 [CARD]"),
+        ("415 555 0182 415 555 0199", "[PHONE] [PHONE]"),
+        ("Tel 415-555-0182 2024-05-01", "Tel [PHONE] 2024-05-01"),
+        ("06 12 34 56 78 06 98 76 54 32", "[PHONE] [PHONE]"),
+        ("Ref QR45 NL91ABNA0417164300", "Ref QR45 [IBAN]"),
+        ("card4111111111111111", "card[CARD]"),
+        ("tel4155550182", "tel[PHONE]"),
+        ("user@example.xn--p1ai", "[EMAIL]"),
+        ("Name: Jane2 Doe", "Name: [PERSON]"),
+        ("44 1234 5678 9012", "[PHONE]"),
+    ] {
+        assert_eq!(replace(input), expected, "{input}");
+    }
+    for input in [
+        "2024-05-01",
+        "2024-05-01 10:30:00",
+        "1700000000",
+        "3.1415926535",
+        "-122.4194155",
+        "12345678.90",
+        "1 234 567",
+        "std::io::Read",
+        "4111 1111 1111 1112",
+        "123456783",
+    ] {
+        assert_eq!(replace(input), input);
+    }
+    for (header, raw) in [
+        ("card number", "4111111111111112"),
+        ("iban", "invalid"),
+        ("phone", "bad"),
+        ("email", "not an address"),
+    ] {
+        assert_ne!(
+            detector.replace(raw, detect::column_hint(header), false, |_, _, _| {}),
+            raw
+        );
+    }
+}
+
+#[test]
+fn pii_scrub_nfc_overlaps_and_allowlist_boundaries() {
+    let policy = PiiScrubPolicy {
+        mode: Mode::CategoryTags,
+        blocklist_terms: ["José", "Mary Jane", "Jane Smith", "Nina Ricci"]
+            .map(String::from)
+            .to_vec(),
+        allowlist_terms: vec!["Nina".into()],
+        ..Default::default()
+    };
+    let mut detector = Detector::new(&policy).unwrap();
+    assert_eq!(
+        detector.replace(
+            "Jose\u{301} Mary Jane Smith Nina Ricci",
+            None,
+            false,
+            |_, _, _| {}
+        ),
+        "[TERM] [TERM] Nina [TERM]"
+    );
+}
+
+#[test]
+fn pii_scrub_markdown_and_mail_display_names() {
+    let (_dir, input, output) = fixture();
+    fs::write(
+        input.join("a.md"),
+        "jane&#64;example.org jane&#x40;example.org jane&commat;example&period;org",
+    )
+    .unwrap();
+    fs::write(input.join("b.eml"),"From: Jane Doe <jane@example.org>\r\nTo: \"Doe, Jane\" <one@example.org>, =?UTF-8?Q?Marie_Dupont?= <two@example.org>\r\nCc: John Smith <three@example.org>\r\nBcc: other@example.org\r\nReply-To: Jane Doe <jane@example.org>\r\n\r\nHello").unwrap();
+    let receipt = run(preview(&[input], &output, Default::default(), &[]).unwrap());
+    assert!(!receipt.office_metadata_stripped);
+    assert_eq!(receipt.tokens_replaced_by_kind["PERSON"], 5);
+    assert_eq!(receipt.tokens_replaced_by_kind["EMAIL"], 9);
+    assert_eq!(
+        fs::read_to_string(output.join("dataset-000001.md")).unwrap(),
+        "[EMAIL_001] [EMAIL_001] [EMAIL_001]"
+    );
+    let mail = fs::read_to_string(output.join("dataset-000002.eml")).unwrap();
+    for raw in [
+        "Jane",
+        "Doe",
+        "Marie",
+        "Dupont",
+        "John",
+        "Smith",
+        "example.org",
+    ] {
+        assert!(!mail.contains(raw));
+    }
+}
+
+#[test]
+fn pii_scrub_delimiters_and_column_keys() {
+    let (_dir, input, output) = fixture();
+    for (file, sep) in [("a.csv", ';'), ("b.csv", '\t'), ("c.csv", ',')] {
+        fs::write(
+            input.join(file),
+            format!("Name{sep}total\nJane Doe{sep}12\n"),
+        )
+        .unwrap();
+    }
+    fs::write(input.join("d.csv"), "Name,amount;postal\nX,1;2\n").unwrap();
+    let plan = preview(&[input], &output, Default::default(), &[]).unwrap();
+    assert_eq!(plan.preview.files_skipped, 1);
+    assert!(plan
+        .preview
+        .warnings
+        .iter()
+        .any(|w| w.contains("ambiguous")));
+    assert_eq!(plan.preview.detected_columns.len(), 6);
+    for (i, diff) in plan.preview.sample_diffs.iter().enumerate() {
+        assert_eq!(
+            diff.column_key.as_ref(),
+            Some(&plan.preview.detected_columns[i * 2].column_key)
+        );
+    }
+    assert_eq!(run(plan).files_processed, 3);
+}
+
+#[test]
+fn pii_scrub_failed_readback_allows_retry() {
+    let (_dir, input, output) = fixture();
+    fs::write(input.join("a.csv"), "details\nmaria4155550182\n").unwrap();
+    let policy = PiiScrubPolicy {
+        blocklist_terms: vec!["maria".into()],
+        ..Default::default()
+    };
+    let prepare = || preview(std::slice::from_ref(&input), &output, policy.clone(), &[]).unwrap();
+    let mut phases = vec![];
+    let result = prepare().run("job".into(), &AtomicBool::new(false), &mut |p| {
+        phases.push(p.phase)
+    });
+    assert_eq!(result.status, "failed");
+    assert!(result.remaining_leaks_count > 0);
+    assert_eq!(phases.last(), Some(&"failed"));
+    assert!(!output.exists());
+    fs::write(input.join("a.csv"), "details\nmaria\n").unwrap();
+    run(prepare());
+}
+
+#[test]
+fn pii_scrub_rollback_preserves_replacements() {
+    for case in ["temp", "directory", "cancel"] {
+        let (_dir, input, output) = fixture();
+        fs::create_dir(&output).unwrap();
+        fs::write(output.join(".DS_Store"), "metadata").unwrap();
+        fs::write(input.join("a.txt"), "first").unwrap();
+        fs::write(input.join("b.txt"), "second").unwrap();
+        let plan = preview(&[input], &output, Default::default(), &[]).unwrap();
+        let cancel = AtomicBool::new(false);
+        let target = output.join("dataset-000001.txt");
+        let mut foreign = target.clone();
+        let result = plan.run("job".into(), &cancel, &mut |event| {
+            if event.phase != "publishing" {
+                return;
+            }
+            match (case, event.files_done) {
+                ("temp", 0) => {
+                    foreign = fs::read_dir(&output)
+                        .unwrap()
+                        .map(|e| e.unwrap().path())
+                        .find(|p| {
+                            p.file_name()
+                                .unwrap()
+                                .to_string_lossy()
+                                .starts_with(".scrub-")
+                        })
+                        .unwrap();
+                    fs::remove_file(&foreign).unwrap();
+                    fs::write(&foreign, "unrelated").unwrap();
+                }
+                ("directory", 1) => {
+                    fs::rename(&output, output.with_extension("old")).unwrap();
+                    fs::create_dir(&output).unwrap();
+                    fs::write(&target, "unrelated").unwrap();
+                }
+                ("cancel", 1) => {
+                    fs::remove_file(&target).unwrap();
+                    fs::write(&target, "unrelated").unwrap();
+                    cancel.store(true, Ordering::Release);
+                }
+                _ => {}
+            }
+        });
+        assert_eq!(
+            result.status,
+            if case == "cancel" {
+                "cancelled"
+            } else {
+                "failed"
+            }
+        );
+        assert_eq!(fs::read_to_string(foreign).unwrap(), "unrelated");
+        assert!(!output.join("dataset-000002.txt").exists());
+        if case == "directory" {
+            assert_eq!(
+                fs::read_dir(output.with_extension("old")).unwrap().count(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn pii_scrub_numeric_parquet_keeps_measurements_and_nulls() {
+    use arrow_array::{
+        Array, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray, UInt64Array,
+    };
+    use arrow_schema::DataType;
+    use parquet::arrow::{arrow_reader::ParquetRecordBatchReaderBuilder, ArrowWriter};
+    use std::sync::Arc;
+    let (_dir, input, output) = fixture();
+    let batch = RecordBatch::try_from_iter(vec![
+        (
+            "SSN",
+            Arc::new(Int32Array::from(vec![Some(123456789), None])) as arrow_array::ArrayRef,
+        ),
+        (
+            "BSN",
+            Arc::new(Int32Array::from(vec![Some(123456782), None])),
+        ),
+        (
+            "phone",
+            Arc::new(Int64Array::from(vec![Some(4155550182), None])),
+        ),
+        (
+            "card number",
+            Arc::new(UInt64Array::from(vec![Some(4111111111111111), None])),
+        ),
+        (
+            "reference",
+            Arc::new(Int64Array::from(vec![Some(4111111111111111), None])),
+        ),
+        (
+            "mobile",
+            Arc::new(Float64Array::from(vec![Some(4155550182.0), None])),
+        ),
+        (
+            "weight",
+            Arc::new(Float64Array::from(vec![Some(3.1415926535), None])),
+        ),
+        (
+            "keep",
+            Arc::new(Int64Array::from(vec![Some(4111111111111111), None])),
+        ),
+        (
+            "drop",
+            Arc::new(Int64Array::from(vec![Some(123456782), None])),
+        ),
+    ])
+    .unwrap();
+    let mut writer = ArrowWriter::try_new(
+        fs::File::create(input.join("numbers.parquet")).unwrap(),
+        batch.schema(),
+        None,
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let table = file_preview(
+        &input,
+        std::slice::from_ref(&input),
+        &[],
+        Some(&input.join("numbers.parquet")),
+        None,
+        None,
+        1,
+        1,
+    );
+    assert_eq!(table["total_rows"], 2);
+    assert_eq!(table["rows"][0][0], "");
+    let policy = PiiScrubPolicy {
+        column_actions: BTreeMap::from([
+            ("keep".into(), Action::Keep),
+            ("drop".into(), Action::Drop),
+        ]),
+        ..Default::default()
+    };
+    let plan = preview(&[input], &output, policy, &[]).unwrap();
+    assert_eq!(plan.preview.sample_diffs.len(), 6);
+    for (i, diff) in plan.preview.sample_diffs.iter().enumerate() {
+        assert_eq!(
+            diff.column_key.as_ref(),
+            Some(&plan.preview.detected_columns[i].column_key)
+        );
+    }
+    assert_eq!(run(plan).columns_dropped_count, 1);
+    let file = fs::File::open(output.join("dataset-000001.parquet")).unwrap();
+    let result = ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.num_columns(), 8);
+    for (i, tag) in ["ID", "ID", "PHONE", "CARD", "CARD", "PHONE"]
+        .iter()
+        .enumerate()
+    {
+        let column = result
+            .column(i)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert!(column.value(0).starts_with(&format!("[{tag}_")));
+        assert!(column.is_null(1));
+    }
+    assert_eq!(result.column(6).data_type(), &DataType::Float64);
+    assert_eq!(result.column(7).data_type(), &DataType::Int64);
+    assert_eq!(
+        result
+            .column(7)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        4111111111111111
+    );
+}
+
+#[test]
+fn pii_scrub_xlsx_column_actions_are_sheet_local() {
+    use std::io::{Cursor, Read, Write};
+    let (_dir, input, output) = fixture();
+    let sample = include_bytes!("../../tests/fixtures/office-public/WithVariousData.xlsx");
+    let mut source = zip::ZipArchive::new(Cursor::new(sample)).unwrap();
+    let mut writer = zip::ZipWriter::new(fs::File::create(input.join("a.xlsx")).unwrap());
+    for idx in 0..source.len() {
+        let mut part = source.by_index(idx).unwrap();
+        let name = part.name().to_owned();
+        let mut content = Vec::new();
+        part.read_to_end(&mut content).unwrap();
+        if matches!(
+            name.as_str(),
+            "xl/worksheets/sheet2.xml" | "xl/worksheets/sheet3.xml"
+        ) {
+            let values = if name.contains("sheet2") {
+                ["Name", "Jane Doe", "John Smith"]
+            } else {
+                ["Address", "8 Main Street", "9 West Road"]
+            };
+            let rows = values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    format!(
+                        r#"<row r="{0}"><c r="A{0}" t="inlineStr"><is><t>{v}</t></is></c></row>"#,
+                        i + 1
+                    )
+                })
+                .collect::<String>();
+            content = String::from_utf8(content)
+                .unwrap()
+                .replace("<sheetData/>", &format!("<sheetData>{rows}</sheetData>"))
+                .replace("ref=\"A1\"", "ref=\"A1:A3\"")
+                .into_bytes();
+        }
+        writer
+            .start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(&content).unwrap();
+    }
+    writer.finish().unwrap();
+    let prepare = |policy| preview(std::slice::from_ref(&input), &output, policy, &[]).unwrap();
+    let plan = prepare(Default::default());
+    assert_eq!(plan.preview.files_scanned, 1, "{:?}", plan.preview.warnings);
+    let mut keys = Vec::new();
+    for name in ["Name", "Address"] {
+        let col = plan
+            .preview
+            .detected_columns
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap();
+        assert_eq!(col.entity_counts.values().sum::<u64>(), 2);
+        assert_eq!(
+            plan.preview
+                .sample_diffs
+                .iter()
+                .filter(|d| d.column_key.as_ref() == Some(&col.column_key))
+                .count(),
+            2
+        );
+        keys.push(col.column_key.clone());
+    }
+    assert_ne!(keys[0], keys[1]);
+    let table = file_preview(
+        &input,
+        std::slice::from_ref(&input),
+        &[],
+        Some(&input.join("a.xlsx")),
+        None,
+        Some("Sheet3"),
+        1,
+        1,
+    );
+    assert_eq!(table["columns"], serde_json::json!(["Address"]));
+    assert_eq!(table["total_rows"], 2);
+    assert_eq!(table["rows"], serde_json::json!([["9 West Road"]]));
+    let policy = |action| PiiScrubPolicy {
+        column_actions: BTreeMap::from([(keys[0].clone(), action)]),
+        ..Default::default()
+    };
+    let rejected = prepare(policy(Action::Drop));
+    assert_eq!(rejected.preview.files_skipped, 1);
+    assert!(rejected
+        .preview
+        .warnings
+        .iter()
+        .any(|w| w.contains("column deletion")));
+    assert_eq!(
+        rejected
+            .run("test".into(), &AtomicBool::new(false), &mut |_| {})
+            .status,
+        "failed"
+    );
+    assert!(run(prepare(policy(Action::Keep))).office_metadata_stripped);
+    let bytes = fs::read(output.join("dataset-000001.xlsx")).unwrap();
+    let text = vz_core::office::inspect("a.xlsx", &bytes).unwrap().text();
+    assert!(text.contains("Jane Doe") && text.contains("John Smith"));
+    assert!(!text.contains("Main Street") && !text.contains("West Road"));
+    assert!(text.contains("[ADDRESS_001]"));
+}
+
+#[test]
+fn pii_scrub_library_and_preview_bounds() {
+    use std::os::unix::fs::symlink;
+    let (dir, input, output) = fixture();
+    let data = dir.path().canonicalize().unwrap().join("library");
+    let index = data.join("phase0-index");
+    let path = input.join("table.csv");
+    let content = format!("Name;Amount\n{}", "X;1\n".repeat(301));
+    fs::write(&path, &content).unwrap();
+    let show = |p: &Path| {
+        file_preview(
+            &data,
+            std::slice::from_ref(&input),
+            &[],
+            Some(p),
+            None,
+            None,
+            2,
+            1000,
+        )
+    };
+    let table = show(&path);
+    assert_eq!(table["total_rows"], 301);
+    assert_eq!(table["rows"].as_array().unwrap().len(), 200);
+    assert_eq!(table["columns"], serde_json::json!(["Name", "Amount"]));
+    fs::create_dir(&output).unwrap();
+    fs::write(output.join("private.txt"), "secret").unwrap();
+    symlink(&output, input.join("alias")).unwrap();
+    assert_eq!(show(&input.join("alias/private.txt"))["kind"], "none");
+    assert_eq!(show(&input.join("../output/private.txt"))["kind"], "none");
+    assert_eq!(show(&output.join("private.txt"))["kind"], "none");
+    fs::write(input.join("long.txt"), "é".repeat(60_000)).unwrap();
+    let text = file_preview(
+        &data,
+        std::slice::from_ref(&input),
+        &[],
+        Some(&input.join("long.txt")),
+        None,
+        None,
+        0,
+        100_000,
+    );
+    assert_eq!(text["text"].as_str().unwrap().chars().count(), 50_000);
+    assert_eq!(text["truncated"], true);
+    fs::create_dir_all(index.join("generations/abc")).unwrap();
+    fs::write(data.join("index-selection.lock"), "").unwrap();
+    fs::write(index.join("writer.lock"), "").unwrap();
+    let db = rusqlite::Connection::open(index.join("state.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE documents(doc_id TEXT, path TEXT, size INTEGER, mtime TEXT, sha256 TEXT, generation TEXT)").unwrap();
+    db.execute(
+        "INSERT INTO documents VALUES('id',?1,?2,'',?3,'abc')",
+        rusqlite::params![
+            path.to_str().unwrap(),
+            content.len(),
+            sha256(content.as_bytes())
+        ],
+    )
+    .unwrap();
+    drop(db);
+    let doc = vz_core::pipeline::Document {
+        doc_id: "id".into(),
+        path: path.to_str().unwrap().into(),
+        bytes: content.len() as u64,
+        sha256: sha256(content.as_bytes()),
+        pages: 1,
+        kind: "csv".into(),
+        needs_ocr_pages: vec![],
+        chunks: vec![],
+    };
+    fs::write(
+        index.join("generations/abc/document.json"),
+        serde_json::to_vec(&doc).unwrap(),
+    )
+    .unwrap();
+    let files = library_files(&data, 0, 10).unwrap();
+    assert_eq!(files["total"], 1);
+    assert_eq!(files["files"][0]["name"], "table.csv");
+    assert_eq!(files["files"][0]["status"], "indexed");
+    assert_eq!(
+        library_files(&data, 1, 1).unwrap()["files"],
+        serde_json::json!([])
+    );
+    let indexed = || file_preview(&data, &[], &[], None, Some("id"), None, 0, 1);
+    assert_eq!(indexed()["kind"], "table");
+    fs::write(path, "changed").unwrap();
+    assert_eq!(indexed()["kind"], "none");
+}
+
+#[test]
+fn pii_scrub_readback_checks_raw_values_even_without_a_hint() {
+    let (_dir, input, output) = fixture();
+    fs::write(input.join("names.csv"), "Name,Details\nJane Doe,Jane Doe\n").unwrap();
+    let prepare = |policy| preview(std::slice::from_ref(&input), &output, policy, &[]).unwrap();
+    let result =
+        prepare(Default::default()).run("test".into(), &AtomicBool::new(false), &mut |_| {});
+    assert_eq!(result.status, "failed");
+    assert!(result.remaining_leaks_count > 0);
+    assert!(!output.exists());
+    assert!(!serde_json::to_string(&result).unwrap().contains("Jane Doe"));
+    run(prepare(PiiScrubPolicy {
+        column_actions: BTreeMap::from([("Details".into(), Action::Keep)]),
+        ..Default::default()
+    }));
+}
+
+#[test]
+fn pii_scrub_access_errors_are_actionable_and_sanitized() {
+    let (_dir, input, output) = fixture();
+    let denied = access_error(
+        &std::io::Error::new(std::io::ErrorKind::PermissionDenied, "sensitive path").into(),
+    );
+    assert!(
+        denied.contains("permission_denied")
+            && denied.contains("System Settings > Privacy & Security > Files and Folders")
+    );
+    assert!(!denied.contains("sensitive path"));
+    assert_eq!(
+        access_error(&resolve_source(&input.join("missing"), &[]).unwrap_err()),
+        "not_found"
+    );
+    assert_eq!(
+        access_error(&resolve_source(&input, std::slice::from_ref(&input)).unwrap_err()),
+        "private_storage"
+    );
+    let reject = |target: &Path| {
+        access_error(
+            &preview(
+                std::slice::from_ref(&input),
+                target,
+                Default::default(),
+                &[],
+            )
+            .err()
+            .unwrap(),
+        )
+    };
+    assert_eq!(reject(&input), "output_overlap");
+    fs::create_dir(&output).unwrap();
+    fs::write(output.join("unrelated"), "content").unwrap();
+    assert_eq!(reject(&output), "output_not_empty");
+    std::os::unix::fs::symlink(input.join("missing"), input.join("link")).unwrap();
+    let error =
+        open_preview_source(&input.join("link"), std::slice::from_ref(&input), &[]).unwrap_err();
+    assert_eq!(access_error(&error), "symlink_skipped");
+}

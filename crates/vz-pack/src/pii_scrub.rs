@@ -2,14 +2,16 @@
 mod detect;
 mod formats;
 mod job;
+mod library;
+pub use library::{file_preview, library_files};
 mod scope;
 #[cfg(test)]
 mod tests;
 
 use anyhow::{ensure, Result};
 use detect::{Detector, Kind};
-pub use scope::resolve_source;
-use scope::{Scope, Source};
+pub use scope::{access_error, resolve_source};
+use scope::{open_preview_source, Scope, Source};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -75,6 +77,7 @@ pub struct DetectedColumn {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SampleDiff {
+    pub column_key: Option<String>,
     pub file_label: String,
     pub location: String,
     pub entity_kind: String,
@@ -143,7 +146,9 @@ struct Pass<'a> {
     preview: PiiScrubPreview,
     dropped: u64,
     kept: BTreeSet<usize>,
+    hints: BTreeMap<usize, Kind>,
     verify: bool,
+    leaks: u64,
     samples: usize,
 }
 
@@ -164,7 +169,9 @@ impl<'a> Pass<'a> {
             preview: Default::default(),
             dropped: 0,
             kept: BTreeSet::new(),
+            hints: BTreeMap::new(),
             verify: false,
+            leaks: 0,
             samples,
         }
     }
@@ -179,6 +186,10 @@ impl<'a> Pass<'a> {
         let preview = &mut self.preview;
         self.detector
             .replace(value, hint, self.verify, |kind, before, after| {
+                if self.verify {
+                    self.leaks += 1;
+                    return;
+                }
                 *preview.entity_counts.entry(kind.into()).or_default() += 1;
                 if let Some(i) = column {
                     *preview.detected_columns[i]
@@ -188,6 +199,7 @@ impl<'a> Pass<'a> {
                 }
                 if preview.sample_diffs.len() < self.samples {
                     preview.sample_diffs.push(SampleDiff {
+                        column_key: column.map(|i| preview.detected_columns[i].column_key.clone()),
                         file_label: self.label.into(),
                         location: location.into(),
                         entity_kind: kind.into(),
@@ -198,7 +210,11 @@ impl<'a> Pass<'a> {
             })
     }
 
-    fn column(&mut self, name: &str, index: usize) -> Action {
+    fn hint(&self, index: usize) -> Option<Kind> {
+        self.hints.get(&(index - self.dropped as usize)).copied()
+    }
+
+    fn column(&mut self, name: &str, index: usize, identity: &str) -> Action {
         if self.verify {
             return if self.kept.contains(&index) {
                 Action::Keep
@@ -206,7 +222,7 @@ impl<'a> Pass<'a> {
                 Action::Replace
             };
         }
-        let key = format!("{}:{index}", self.label);
+        let key = format!("{}:{identity}", self.label);
         let action = self
             .policy
             .column_actions
@@ -231,7 +247,11 @@ impl<'a> Pass<'a> {
                     index + 1
                 ));
             }
-            Action::Replace => {}
+            Action::Replace => {
+                if let Some(hint) = detect::column_hint(name) {
+                    self.hints.insert(index - self.dropped as usize, hint);
+                }
+            }
         }
         action
     }
@@ -248,7 +268,15 @@ impl<'a> Pass<'a> {
     }
 }
 
-fn skipped(kind: &str) -> String {
+fn skipped(kind: &str, error: Option<&anyhow::Error>) -> String {
+    if let Some(error) = error {
+        if let Some(message) = formats::warning(error) {
+            return message.into();
+        }
+        if error.downcast_ref::<std::io::Error>().is_some() {
+            return access_error(error);
+        }
+    }
     if matches!(kind, "docx" | "pptx" | "xlsx") {
         format!("Office {kind} skipped because safe rebuild or inspection failed.")
     } else {
@@ -289,7 +317,7 @@ pub fn preview(
     for source in &scope.sources {
         if !formats::supported(&source.kind) {
             preview.files_skipped += 1;
-            preview.warnings.push(skipped(&source.kind));
+            preview.warnings.push(skipped(&source.kind, None));
             continue;
         }
         ensure!(
@@ -303,9 +331,9 @@ pub fn preview(
             &cancel,
             500 - preview.sample_diffs.len(),
         );
-        if source.read().and_then(|data| pass.process(data)).is_err() {
+        if let Err(error) = source.read().and_then(|data| pass.process(data)) {
             preview.files_skipped += 1;
-            preview.warnings.push(skipped(&source.kind));
+            preview.warnings.push(skipped(&source.kind, Some(&error)));
             continue;
         }
         pass.merge(&mut preview);

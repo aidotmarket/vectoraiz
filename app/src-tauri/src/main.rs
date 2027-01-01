@@ -94,6 +94,8 @@ mod tests {
             "pii_scrub_run",
             "pii_scrub_cancel",
             "pii_scrub_receipt",
+            "library_files",
+            "file_preview",
             "app_status",
             "app_disclosure",
             "app_connect_claude",
