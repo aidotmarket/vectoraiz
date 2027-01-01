@@ -2707,7 +2707,15 @@ it("opens Auto-Scrub PII from the six-link sidebar and exposes the available est
   fireEvent.click(nav.getByRole("link", { name: "Clean data" }));
   expect(screen.getByRole("heading", { name: "Auto-Scrub PII" })).toBeVisible();
   expect(screen.getByRole("button", { name: "Scan & Preview" })).toBeDisabled();
-  fireEvent.click(await screen.findByRole("tab", { name: "Estate inventory" }));
+  const scrub = await screen.findByRole("tab", { name: "Auto-Scrub PII" });
+  const estate = screen.getByRole("tab", { name: "Estate inventory" });
+  expect(screen.getByRole("tabpanel", { name: "Auto-Scrub PII" })).toHaveAttribute("id", scrub.getAttribute("aria-controls"));
+  fireEvent.keyDown(scrub, { key: "End" });
+  expect(estate).toHaveFocus();
+  expect(screen.getByRole("tabpanel", { name: "Estate inventory" })).toHaveAttribute("id", estate.getAttribute("aria-controls"));
+  fireEvent.keyDown(estate, { key: "Home" });
+  expect(scrub).toHaveFocus();
+  fireEvent.keyDown(scrub, { key: "ArrowLeft" });
   expect(screen.getByRole("button", { name: "Start inventory" })).toBeVisible();
 });
 
@@ -2752,7 +2760,24 @@ it("resolves dropped sources locally and reports rejected paths with access guid
   expect(piiInvoke).toHaveBeenCalledWith("pii_resolve_paths", { paths: ["/data.csv", "/blocked"] });
 });
 
-it("reports live export progress and failed readback for the selected job only", async () => {
+it.each([
+  [new Error("scrub_busy"), "A scan or export is already running."],
+  ["preview_failed", "Could not scan the selected sources."],
+  [new Error("Access denied"), "Access denied"],
+] as const)("formats preview errors %s", async (cause, expected) => {
+  const picker = mockScrubPicker();
+  piiInvoke.mockImplementation(async (command, args) => {
+    if (command === "pii_scrub_preview") throw cause;
+    return picker(command, args);
+  });
+  await selectScrubSources();
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent(expected);
+  expect(alert).not.toHaveTextContent("Error:");
+});
+
+it.each(["event", "delayed", "missing", "cancel returned false", "unmount", "timeout"])(
+  "handles export progress and receipt reconciliation with %s", async (scenario) => {
   const picker = mockScrubPicker();
   piiInvoke.mockImplementation(async (command, args) => {
     if (command === "pii_scrub_preview") return {
@@ -2760,13 +2785,23 @@ it("reports live export progress and failed readback for the selected job only",
       entity_counts: {}, detected_columns: [], sample_diffs: [],
     };
     if (command === "pii_scrub_run") return { job_id: "active" };
-    if (command === "pii_scrub_receipt") return {
-      status: "failed", zero_leak_readback_passed: false, remaining_leaks_count: 2,
-      files_processed: 0, files_skipped: 0, columns_dropped_count: 0, office_metadata_stripped: false,
-      tokens_replaced_by_kind: { PERSON: 3 }, error: "readback_failed",
-    };
+    if (command === "pii_scrub_cancel") return false;
+    if (command === "pii_scrub_receipt") {
+      if (scenario === "timeout" || (scenario === "delayed" && !completed)) return null;
+      if (scenario === "missing" || scenario === "cancel returned false") return {
+        status: "done", zero_leak_readback_passed: true, remaining_leaks_count: 0,
+        files_processed: 2, files_skipped: 0, columns_dropped_count: 0, office_metadata_stripped: false,
+        tokens_replaced_by_kind: { PERSON: 3 }, error: null,
+      };
+      return {
+        status: "failed", zero_leak_readback_passed: false, remaining_leaks_count: 2,
+        files_processed: 0, files_skipped: 0, columns_dropped_count: 0, office_metadata_stripped: false,
+        tokens_replaced_by_kind: { PERSON: 3 }, error: "readback_failed",
+      };
+    }
     return picker(command, args);
   });
+  let completed = false;
   await selectScrubSources();
   const run = screen.getByRole("button", { name: "Run Clean Export" });
   await waitFor(() => expect(run).toBeEnabled());
@@ -2779,11 +2814,39 @@ it("reports live export progress and failed readback for the selected job only",
   emit("unrelated", "done");
   expect(piiInvoke).not.toHaveBeenCalledWith("pii_scrub_receipt", expect.anything());
   emit("active", "verifying");
-  expect(screen.getByRole("progressbar")).toHaveAttribute("value", "1");
+  expect(screen.getByRole("progressbar", { name: "Export progress" })).toHaveAttribute("value", "1");
   expect(screen.getByText("verifying · 1 / 2 files · 3 replacements")).toBeVisible();
-  emit("active", "failed");
-  expect(await screen.findByText("Failed — 2 leaks remaining")).toBeVisible();
-  expect(screen.queryByText("Zero-Leak Verified")).toBeNull();
+  if (scenario === "unmount") {
+    cleanup();
+    expect(scrubEvents.size).toBe(0);
+    expect(piiInvoke).toHaveBeenCalledWith("pii_scrub_cancel", { jobId: "active" });
+    return;
+  }
+  if (scenario === "timeout") {
+    vi.useFakeTimers();
+    try {
+      emit("active", "failed");
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(screen.getByText("Export receipt unavailable.")).toBeVisible();
+    expect(scrubEvents.size).toBe(0);
+    return;
+  }
+  if (scenario === "delayed") {
+    await waitFor(() => expect(piiInvoke).toHaveBeenCalledWith("pii_scrub_receipt", { jobId: "active" }));
+    expect(cancel).toBeEnabled();
+  }
+  completed = true;
+  if (scenario === "cancel returned false") fireEvent.click(cancel);
+  if (scenario === "event" || scenario === "delayed") emit("active", "failed");
+  if (scenario === "missing" || scenario === "cancel returned false") {
+    expect(await screen.findByText("Zero-Leak Verified")).toBeVisible();
+  } else {
+    expect(await screen.findByText("Failed — 2 leaks remaining")).toBeVisible();
+    expect(screen.queryByText("Zero-Leak Verified")).toBeNull();
+  }
   expect(scrubEvents.size).toBe(0);
 });
 
@@ -2828,7 +2891,10 @@ it("filters samples, requires a fresh policy and copies only the receipt even fo
     if (command === "pii_scrub_preview") return {
       preview_id: args.policy.column_actions["file:1"] ? "fresh" : "old",
       files_scanned: 1, files_skipped: 0, warnings: [], entity_counts: { EMAIL: 1, TERM: 1 },
-      detected_columns: [{ name: "Contact", column_key: "file:1", file_kind: "csv", entity_counts: { EMAIL: 1 }, default_action: "replace" }],
+      detected_columns: [
+        { name: "Contact", column_key: "file:1", file_kind: "csv", entity_counts: { EMAIL: 1 }, default_action: "replace" },
+        { name: "", column_key: "file:2", file_kind: "csv", entity_counts: {}, default_action: "replace" },
+      ],
       sample_diffs: [
         { column_key: "file:1", file_label: "file", location: "A1", entity_kind: "EMAIL", before: "a@example.org", after: "[EMAIL_001]" },
         { column_key: null, file_label: "file", location: "B1", entity_kind: "TERM", before: "maria", after: "[TERM_001]" },
@@ -2846,6 +2912,7 @@ it("filters samples, requires a fresh policy and copies only the receipt even fo
   await selectScrubSources();
   const run = await screen.findByRole("button", { name: "Run Clean Export" });
   fireEvent.click(await screen.findByRole("button", { name: "Contact" }));
+  expect(screen.getByRole("combobox", { name: "Action for column (file:2)" })).toBeVisible();
   expect(screen.queryByText("maria")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Show all" }));
   expect(screen.getByText("maria")).toBeVisible();
@@ -2887,7 +2954,14 @@ it("pages through indexed files and previews sheets, rows, truncated text and un
   at("Library");
   fireEvent.click(await screen.findByRole("button", { name: "book.xlsx" }));
   const dialog = within(screen.getByRole("dialog", { name: "File Preview" }));
-  fireEvent.click(await dialog.findByRole("tab", { name: "Second" }));
+  const first = await dialog.findByRole("tab", { name: "First" });
+  const second = dialog.getByRole("tab", { name: "Second" });
+  fireEvent.keyDown(first, { key: "ArrowRight" });
+  expect(second).toHaveFocus();
+  expect(dialog.getByRole("tabpanel", { name: "Second" })).toHaveAttribute("id", second.getAttribute("aria-controls"));
+  fireEvent.keyDown(second, { key: "Home" });
+  expect(first).toHaveFocus();
+  fireEvent.keyDown(first, { key: "End" });
   fireEvent.click(await dialog.findByRole("button", { name: "Next rows" }));
   expect(await dialog.findByText("200")).toBeVisible();
   expect(invoke).toHaveBeenCalledWith("file_preview", { fileId: "book.xlsx", sheet: "Second", offset: 200, limit: 50000 });

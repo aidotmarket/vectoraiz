@@ -590,14 +590,19 @@ fn cards(
                 } else {
                     1
                 };
-                // An incidental Luhn prefix can straddle two complete phones.
+                // A phone has at most 15 digits. Look back for a first phone
+                // containing this start, then require the card to cross into
+                // a complete second phone without extending past it.
                 if priority != 0
-                    && phones[i].iter().any(|&next| {
-                        next < groups.len()
-                            && groups[next].start() < end
-                            && phones[next]
-                                .iter()
-                                .any(|&after| groups[after - 1].end() >= end)
+                    && phones[i.saturating_sub(14)..=i].iter().any(|ends| {
+                        ends.iter().any(|&next| {
+                            next > i
+                                && next < groups.len()
+                                && groups[next].start() < end
+                                && phones[next]
+                                    .last()
+                                    .is_some_and(|&after| groups[after - 1].end() >= end)
+                        })
                     })
                 {
                     continue;
@@ -672,7 +677,7 @@ fn phone_candidates(
 ) -> Vec<Vec<usize>> {
     static LABEL: LazyLock<Regex> = LazyLock::new(|| {
         regex(
-            r"(?i)(?:tel(?:ephone)?|phone(?:[ _-]+number)?|mobile|telefoon|mobiel|tél|fax)\s*[:=]?\s*$",
+            r"(?i)(?:tel(?:ephone|efon)?|phone(?:[ _-]+number)?|mobile|telefoon|mobiel|tél|fax)\s*[:=]?\s*$",
         )
     });
     let mut phones = vec![Vec::new(); groups.len()];
@@ -708,8 +713,13 @@ fn phone_candidates(
                 && (!matches!(separator, " " | "-" | "/" | "." | "")
                     || group.as_str().starts_with('+')
                     || excluded.boundaries.contains(&group.start())
-                    || excluded.dates.contains_key(&group.start())
-                    || (separator == "/" && digits < 7 && group.as_str().len() >= 5))
+                    || (separator == "/"
+                        && digits < 7
+                        && group.as_str().len() >= 5
+                        && !labelled
+                        && !prefixed
+                        && !first.as_str().starts_with('0')
+                        && (digits <= 2 || sizes.len() > 1)))
             {
                 break;
             }
@@ -759,7 +769,11 @@ fn phone_candidates(
             }
             let value = &text[start..end];
             if !labelled && !prefixed {
-                let date = overlaps(&excluded.dates, start, end);
+                let date = excluded
+                    .dates
+                    .range(..=start)
+                    .next_back()
+                    .is_some_and(|(_, &to)| end <= to);
                 let coordinates = value.split_once(' ').is_some_and(|(a, b)| {
                     !b.contains(' ') && a.matches('.').count() == 1 && b.matches('.').count() == 1
                 });
@@ -780,7 +794,9 @@ fn phone_candidates(
             // Stop at a complete local number before adjacent quantities.
             // Keep the last group of a local number even with a phone label
             // that permits a shorter prefix.
-            if (parts == [3, 4] && sizes.get(2) == Some(&4))
+            if (parts == [3, 4]
+                && sizes.get(2) == Some(&4)
+                && !sizes[1..].starts_with(&[4, 4, 4, 4]))
                 || (parts == [2, 2, 2, 2] && sizes.get(4) == Some(&2))
             {
                 continue;
@@ -788,7 +804,13 @@ fn phone_candidates(
             if labelled || prefixed || grouped {
                 phones[i].push(i + count);
                 follows_phone[i + count] = true;
-                if matches!(parts, [3, 3, 4] | [3, 4, 4] | [5, 6] | [2, 2, 2, 2, 2]) {
+                // A following date can delimit a complete phone. A date
+                // inside the phone cannot truncate an otherwise valid span.
+                if matches!(parts, [3, 3, 4] | [3, 4, 4] | [5, 6] | [2, 2, 2, 2, 2])
+                    || groups
+                        .get(i + count)
+                        .is_some_and(|next| excluded.dates.contains_key(&next.start()))
+                {
                     break;
                 }
             }

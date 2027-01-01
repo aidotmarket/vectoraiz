@@ -360,6 +360,71 @@ fn pii_scrub_office_rebuilds_all_three_formats() {
     }
 }
 
+const PHONE_CASES: &[(&str, &str)] = &[
+    ("030/12345678", "[PHONE]"),
+    ("0171/1234567", "[PHONE]"),
+    ("089/1234567", "[PHONE]"),
+    ("0221/9876543", "[PHONE]"),
+    ("030/123456", "[PHONE]"),
+    ("0664/1234567", "[PHONE]"),
+    ("Tel: 030/12345678", "Tel: [PHONE]"),
+    ("Telefon: 030/12345678", "Telefon: [PHONE]"),
+    ("+49 30/12345678", "[PHONE]"),
+    (
+        "Rückruf unter 030/12345678 erbeten",
+        "Rückruf unter [PHONE] erbeten",
+    ),
+    ("0475/123456", "[PHONE]"),
+    ("06/12345678", "[PHONE]"),
+    ("0031/612345678", "[PHONE]"),
+    ("415/5550182", "[PHONE]"),
+    ("12/07911 123456", "12/[PHONE]"),
+    ("415-555-0182 410-555-0199", "[PHONE] [PHONE]"),
+    ("415 555 0182 410 555 0199", "[PHONE] [PHONE]"),
+    ("415.555.0182 410.555.0199", "[PHONE] [PHONE]"),
+    ("415-555-0182-410-555-0199", "[PHONE]-[PHONE]"),
+    ("0475/12.24.56", "[PHONE]"),
+    ("0486/05.17.93", "[PHONE]"),
+    ("0475.12.24.56", "[PHONE]"),
+    ("0475-12-24-56", "[PHONE]"),
+    ("0512-12-24-56", "[PHONE]"),
+    ("0800-10-20-30", "[PHONE]"),
+    ("0900-1-2-3456", "[PHONE]"),
+    ("GSM 0486/05.17.93", "GSM [PHONE]"),
+    ("0475/12.24.56 of 0486/05.17.93", "[PHONE] of [PHONE]"),
+    ("415 555 0182/05.01.2024", "[PHONE]/05.01.2024"),
+    ("020 7946 0958/12/27", "[PHONE]/12/27"),
+    ("415-555-0182/06.12.34.56.78", "[PHONE]/[PHONE]"),
+    ("Tel: 555-0182 4111 1111 1111 1111", "Tel: [PHONE] [CARD]"),
+    ("06.12.34.56.78/0031 6 12345678", "[PHONE]/[PHONE]"),
+    ("Tel: 089 1234 5678 07911 123456", "Tel: [PHONE] [PHONE]"),
+    ("4111.1111.1111.1111", "[CARD]"),
+    ("Card: 4111 1111 1111 1111", "Card: [CARD]"),
+];
+
+#[test]
+fn pii_scrub_phone_detection_and_readback() {
+    let policy = PiiScrubPolicy {
+        mode: Mode::CategoryTags,
+        ..Default::default()
+    };
+    let mut detector = Detector::new(&policy).unwrap();
+    for &(input, expected) in PHONE_CASES {
+        let actual = detector.replace(input, None, false, |_, _, _| {});
+        assert_eq!(actual, expected, "{input}");
+        assert!(detector.matches(input), "{input}");
+        assert!(!detector.matches(expected), "{expected}");
+    }
+    let (_dir, input, output) = fixture();
+    let (original, expected): (Vec<_>, Vec<_>) = PHONE_CASES.iter().copied().unzip();
+    fs::write(input.join("numbers.txt"), original.join("\n")).unwrap();
+    run(preview(&[input], &output, policy, &[]).unwrap());
+    assert_eq!(
+        fs::read_to_string(output.join("dataset-000001.txt")).unwrap(),
+        expected.join("\n")
+    );
+}
+
 #[test]
 fn pii_scrub_adjacent_numbers_and_boundaries() {
     let mut detector = Detector::new(&PiiScrubPolicy {
@@ -377,7 +442,6 @@ fn pii_scrub_adjacent_numbers_and_boundaries() {
         ("020 7946 0958/07911 123456", "[PHONE]/[PHONE]"),
         ("415.555.0182/415.555.0199", "[PHONE]/[PHONE]"),
         ("415-555-0182-415-555-0199", "[PHONE]-[PHONE]"),
-        ("12/07911 123456", "12/[PHONE]"),
         ("020 7946 0958 12345", "[PHONE] 12345"),
         ("Tel: 415 555 0182 2024-05-01", "Tel: [PHONE] 2024-05-01"),
         ("020 7946 0958 2024-05-01", "[PHONE] 2024-05-01"),

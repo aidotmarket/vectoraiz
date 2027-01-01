@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Dialog } from "../components/ui/Dialog";
+import { TabList } from "../components/ui/Tabs";
 import { filePreview, libraryFiles, type FilePreview, type LibraryFile, type LibraryPage } from "../lib/native";
 import { Folder, CheckCircle2, RefreshCw, Database } from "lucide-react";
 import { ImportZone } from "../components/ImportZone";
@@ -151,19 +152,38 @@ const rowLimit = 200;
 
 function PreviewDialog({ file, close }: { file: LibraryFile; close: () => void }) {
   const [sheet, setSheet] = useState<string>();
+  const [sheets, setSheets] = useState<string[]>([]);
   const [offset, setOffset] = useState(0);
   const [preview, setPreview] = useState<FilePreview>();
   useEffect(() => {
     let current = true;
     setPreview(undefined);
     void filePreview({ fileId: file.file_id, sheet, offset, limit: 50_000 }).then((result) => {
-      if (current) setPreview(result);
+      if (current) {
+        setSheets(result.kind === "table" ? result.sheets : []);
+        setPreview(result);
+      }
     }).catch(() => {
-      if (current) setPreview({ kind: "none", reason: "Preview unavailable" });
+      if (current) {
+        setSheets([]);
+        setPreview({ kind: "none", reason: "Preview unavailable" });
+      }
     });
     return () => { current = false; };
   }, [file.file_id, sheet, offset]);
 
+  const table = preview?.kind === "table" && <>
+    <div className="table-scroll max-h-[55vh]">
+      <table aria-label="File contents">
+        <thead><tr>{preview.columns.map((name, i) => <th scope="col" key={i}>{name}</th>)}</tr></thead>
+        <tbody>{preview.rows.map((row, i) => (
+          <tr key={i}>{row.map((cell, j) => <td key={j} className="whitespace-pre-wrap">{cell}</td>)}</tr>
+        ))}</tbody>
+      </table>
+    </div>
+    <Pagination offset={offset} size={rowLimit} total={preview.total_rows} label="rows" change={setOffset} />
+  </>;
+  const selected = sheet ?? sheets[0];
   return (
     <Dialog label="File Preview" onCancel={close}>
       <div className="actions justify-between">
@@ -176,23 +196,17 @@ function PreviewDialog({ file, close }: { file: LibraryFile; close: () => void }
         {preview.truncated && <p className="chip warning">Preview truncated</p>}
         <pre className="overflow-auto whitespace-pre-wrap">{preview.text}</pre>
       </>}
-      {preview?.kind === "table" && <>
-        {preview.sheets.length > 1 && <div role="tablist" aria-label="Sheets" className="tabs max-w-full overflow-x-auto">
-          {preview.sheets.map((name) => (
-            <button key={name} role="tab" aria-selected={name === (sheet ?? preview.sheets[0])}
-              onClick={() => { setSheet(name); setOffset(0); }}>{name}</button>
-          ))}
-        </div>}
-        <div className="table-scroll max-h-[55vh]">
-          <table aria-label="File contents">
-            <thead><tr>{preview.columns.map((name, i) => <th scope="col" key={i}>{name}</th>)}</tr></thead>
-            <tbody>{preview.rows.map((row, i) => (
-              <tr key={i}>{row.map((cell, j) => <td key={j} className="whitespace-pre-wrap">{cell}</td>)}</tr>
-            ))}</tbody>
-          </table>
-        </div>
-        <Pagination offset={offset} size={rowLimit} total={preview.total_rows} label="rows" change={setOffset} />
-      </>}
+      {sheets.length > 1 ? <>
+        <TabList label="Sheets" items={sheets} active={selected}
+          className="tabs max-w-full overflow-x-auto" idFor={(_, i) => `sheet-${i}`}
+          select={(name) => { setSheet(name); setOffset(0); }} />
+        {sheets.map((name, i) => (
+          <div key={name} role="tabpanel" id={`panel-sheet-${i}`}
+            aria-labelledby={`tab-sheet-${i}`} hidden={name !== selected}>
+            {name === selected && table}
+          </div>
+        ))}
+      </> : table}
     </Dialog>
   );
 }

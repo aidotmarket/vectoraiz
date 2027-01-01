@@ -1930,7 +1930,7 @@ fn read_package_bounded(
     if let Some(bytes) = parts.get("xl/sharedStrings.xml") {
         let strings = parse(bytes, "xl/sharedStrings.xml")?;
         let costs: Vec<_> = strings.children.iter().map(shared_string_bytes).collect();
-        let mut budget = remaining.unwrap_or(512 * 1024 * 1024).saturating_sub(total);
+        let mut budget = shared_string_budget(input, total, limit);
         for (part, bytes) in &parts {
             if part.starts_with("xl/worksheets/") && part.ends_with(".xml") {
                 charge_shared_cells(&parse(bytes, part)?, &costs, &mut budget)?;
@@ -1938,6 +1938,13 @@ fn read_package_bounded(
         }
     }
     Ok((parts, total))
+}
+
+fn shared_string_budget(input: &[u8], expanded: u64, limit: Option<u64>) -> u64 {
+    limit
+        .map(|limit| limit.saturating_sub(input.len() as u64))
+        .unwrap_or(512 * 1024 * 1024)
+        .saturating_sub(expanded)
 }
 
 fn shared_string_bytes(node: &Node) -> u64 {
@@ -2228,12 +2235,24 @@ fn expected_type(path: &str, root: &Node, ext: &str) -> Result<&'static str> {
         _ => bail!("unsupported/mismatched Office content type at {path}"),
     })
 }
-fn shared_strings(trees: &mut BTreeMap<String, Node>, report: &mut Report) -> Result<()> {
+fn shared_strings(
+    trees: &mut BTreeMap<String, Node>,
+    report: &mut Report,
+    mut budget: u64,
+) -> Result<()> {
     let table = trees.remove("xl/sharedStrings.xml");
     let strings = table
         .as_ref()
         .map(|n| n.children.as_slice())
         .unwrap_or_default();
+    // Cleansing can remove or flatten children and change which item an
+    // index selects. Charge the actual table across all sheets before cloning.
+    let costs: Vec<_> = strings.iter().map(shared_string_bytes).collect();
+    for (part, root) in trees.iter() {
+        if part.starts_with("xl/worksheets/") {
+            charge_shared_cells(root, &costs, &mut budget)?;
+        }
+    }
     fn cells(n: &mut Node, strings: &[Node]) -> Result<()> {
         if n.ns == S && n.local == "c" && n.attr("t") == Some("s") {
             let index = shared_index(n)?;
@@ -2246,6 +2265,7 @@ fn shared_strings(trees: &mut BTreeMap<String, Node>, report: &mut Report) -> Re
             n.attrs
                 .insert((String::new(), "t".into()), "inlineStr".into());
             n.children = vec![inline];
+            return Ok(());
         }
         for c in &mut n.children {
             cells(c, strings)?;
@@ -2686,7 +2706,11 @@ pub fn rebuild_bounded(
         trees.insert(part.clone(), root);
     }
     if ext == "xlsx" {
-        shared_strings(&mut trees, &mut report)?;
+        shared_strings(
+            &mut trees,
+            &mut report,
+            shared_string_budget(input, expanded, limit),
+        )?;
         report.warnings.push(
             "Excel values only: static cached snapshot; caches are not verified current".into(),
         );
@@ -3156,6 +3180,46 @@ mod media_tests {
         ] {
             assert_eq!(error.to_string(), OFFICE_MEMORY_LIMIT);
         }
+    }
+
+    #[test]
+    fn cleansed_shared_string_indices_are_charged_before_expansion() {
+        let table = "xl/sharedStrings.xml";
+        let sheet = "xl/worksheets/sheet1.xml";
+        let xml = format!(
+            r#"<sst xmlns="{S}" xmlns:mc="{MC}" xmlns:ext="http://schemas.microsoft.com/office/test" mc:Ignorable="ext"><ext:small/><si><t>{}</t></si></sst>"#,
+            "x".repeat(32_768)
+        );
+        let cells = r#"<c t="s"><v>0</v></c>"#.repeat(16_385);
+        let worksheet = format!(
+            r#"<worksheet xmlns="{S}"><sheetData><row>{cells}</row></sheetData></worksheet>"#
+        );
+        let mut trees = BTreeMap::from([
+            (table.to_owned(), parse(xml.as_bytes(), table).unwrap()),
+            (
+                sheet.to_owned(),
+                parse(worksheet.as_bytes(), sheet).unwrap(),
+            ),
+        ]);
+        let limit = 512 * 1024 * 1024;
+        let costs: Vec<_> = trees[table]
+            .children
+            .iter()
+            .map(shared_string_bytes)
+            .collect();
+        let mut raw_budget = limit;
+        charge_shared_cells(&trees[sheet], &costs, &mut raw_budget).unwrap();
+        let mut report = Report::default();
+        for (part, root) in &mut trees {
+            cleanse(root, part, &mut report).unwrap();
+        }
+        assert_eq!(trees[table].children[0].local, "si");
+        let error = shared_strings(&mut trees, &mut report, limit).unwrap_err();
+        assert_eq!(error.to_string(), OFFICE_MEMORY_LIMIT);
+        assert_eq!(
+            trees[sheet].children[0].children[0].children[0].attr("t"),
+            Some("s")
+        );
     }
 
     #[test]

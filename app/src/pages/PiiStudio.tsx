@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ShieldCheck, Upload } from "lucide-react";
 import { EstateInventory } from "../components/EstateInventory";
+import { TabList } from "../components/ui/Tabs";
 import {
   onDrop, onPreviewStarted, onScrubProgress, pickPaths, resolvePaths,
   piiScrubCancel, piiScrubPreview, piiScrubReceipt, piiScrubRun,
@@ -23,7 +24,10 @@ function terms(value: string) {
 }
 
 function message(error: unknown) {
-  switch (String(error)) {
+  const reason = error instanceof Error ? error.message : String(error);
+  switch (reason) {
+    case "scrub_busy": return "A scan or export is already running. Wait for it to finish and try again.";
+    case "preview_failed": return "Could not scan the selected sources. Check file access and try again.";
     case "output_not_empty": return "Choose an empty output folder.";
     case "output_overlap": return "Choose an output folder outside your sources.";
     case "invalid_source_selection": return "Check your sources for overlapping folders or files.";
@@ -37,7 +41,7 @@ function message(error: unknown) {
     case "symlink_skipped": return "Symbolic link skipped. Choose the original file or folder.";
     case "not_found": return "File or folder missing. Check the location and try again.";
     case "access_unavailable": return "Check file access in macOS System Settings → Privacy & Security → Files and Folders.";
-    default: return String(error);
+    default: return reason;
   }
 }
 
@@ -78,7 +82,7 @@ function Preview({ preview, policy, change }: {
                   onClick={() => setFilter(column.column_key)}>{column.name || "Unnamed column"}</button></td>
                 <td>{column.column_key} · {column.file_kind}</td>
                 <td><Counts counts={column.entity_counts} /></td>
-                <td><select aria-label={`Action for ${column.name} (${column.column_key})`}
+                <td><select aria-label={`Action for ${column.name.trim() || "column"} (${column.column_key})`}
                   value={policy.column_actions[column.column_key] ?? column.default_action}
                   onChange={(event) => change(column.column_key, event.target.value as ColumnAction)}>
                   <option value="replace">Replace</option>
@@ -158,6 +162,58 @@ function Receipt({ receipt }: { receipt: ScrubProvenanceReceipt }) {
   );
 }
 
+function watchReceipt(jobId: string) {
+  let timer: ReturnType<typeof setTimeout>;
+  let deadline: ReturnType<typeof setTimeout>;
+  let checking = false;
+  let terminal = false;
+  let disposed = false;
+  let finish!: (receipt?: ScrubProvenanceReceipt) => void;
+  let fail!: (cause: unknown) => void;
+  const result = new Promise<ScrubProvenanceReceipt | undefined>((resolve, reject) => {
+    finish = resolve;
+    fail = reject;
+  });
+
+  async function poll() {
+    checking = true;
+    try {
+      const receipt = await piiScrubReceipt(jobId);
+      if (disposed) return;
+      if (receipt) finish(receipt);
+      else timer = setTimeout(poll, terminal ? 250 : 2000);
+    } catch (cause) {
+      fail(cause);
+    } finally {
+      checking = false;
+    }
+  }
+
+  // Live progress extends the wait for large exports. Once the worker
+  // finishes, allow a short grace period for the receipt to become visible.
+  function progress(done: boolean) {
+    if (terminal) return;
+    terminal = done;
+    clearTimeout(deadline);
+    deadline = setTimeout(() => fail(new Error("Export receipt unavailable.")), done ? 10_000 : 300_000);
+    if (done && !checking) {
+      clearTimeout(timer);
+      void poll();
+    }
+  }
+  progress(false);
+  timer = setTimeout(poll, 500);
+  return {
+    result, progress,
+    dispose() {
+      disposed = true;
+      clearTimeout(timer);
+      clearTimeout(deadline);
+      finish();
+    },
+  };
+}
+
 export function PiiStudio({ cleanAvailable }: { cleanAvailable: boolean }) {
   const [estate, setEstate] = useState(false);
   const [sources, setSources] = useState<string[]>([]);
@@ -175,11 +231,14 @@ export function PiiStudio({ cleanAvailable }: { cleanAvailable: boolean }) {
   const [progress, setProgress] = useState<ScrubProgress>();
   const active = useRef<string | undefined>(undefined);
   const mounted = useRef(true);
+  const dispose = useRef<(() => void) | undefined>(undefined);
+  const receiptWatch = useRef<ReturnType<typeof watchReceipt> | undefined>(undefined);
 
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      dispose.current?.();
       if (active.current) void piiScrubCancel(active.current).catch(() => {});
     };
   }, []);
@@ -244,6 +303,12 @@ export function PiiStudio({ cleanAvailable }: { cleanAvailable: boolean }) {
     setProgress(undefined);
     setReceipt(undefined);
     let unlisten: (() => void) | undefined;
+    dispose.current = () => {
+      unlisten?.();
+      unlisten = undefined;
+      receiptWatch.current?.dispose();
+      receiptWatch.current = undefined;
+    };
     try {
       if (!exporting) {
         setPreview(undefined);
@@ -256,8 +321,6 @@ export function PiiStudio({ cleanAvailable }: { cleanAvailable: boolean }) {
       if (!preview || stale) return;
       // The worker can finish before the run command returns its job ID.
       const pending: ScrubProgress[] = [];
-      let finish!: () => void;
-      const completed = new Promise<void>((resolve) => { finish = resolve; });
       function receive(event: ScrubProgress) {
         if (!active.current) {
           pending.push(event);
@@ -265,23 +328,25 @@ export function PiiStudio({ cleanAvailable }: { cleanAvailable: boolean }) {
         }
         if (event.job_id !== active.current) return;
         setProgress(event);
-        if (["done", "cancelled", "failed"].includes(event.phase)) finish();
+        receiptWatch.current?.progress(["done", "cancelled", "failed"].includes(event.phase));
       }
       unlisten = await onScrubProgress(receive);
       if (!mounted.current) return;
       const job = await piiScrubRun(preview.preview_id, policy);
       started(job);
+      if (!mounted.current) return;
       setStale(true);
+      receiptWatch.current = watchReceipt(job.job_id);
       pending.forEach(receive);
-      await completed;
-      const result = await piiScrubReceipt(job.job_id);
-      if (!result) throw new Error("Export receipt unavailable.");
-      setReceipt(result);
+      pending.length = 0;
+      const result = await receiptWatch.current.result;
+      if (result) setReceipt(result);
     } catch (cause) {
       setError(message(cause));
       if (exporting) setStale(true);
     } finally {
-      unlisten?.();
+      dispose.current?.();
+      dispose.current = undefined;
       active.current = undefined;
       setJobId(undefined);
       setBusy(undefined);
@@ -290,11 +355,17 @@ export function PiiStudio({ cleanAvailable }: { cleanAvailable: boolean }) {
 
   return (
     <section className="view stack" aria-label="Clean data">
-      {cleanAvailable && <div role="tablist" aria-label="Clean data" className="tabs">
-        <button role="tab" disabled={!!busy} aria-selected={!estate} onClick={() => setEstate(false)}>Auto-Scrub PII</button>
-        <button role="tab" disabled={!!busy} aria-selected={estate} onClick={() => setEstate(true)}>Estate inventory</button>
-      </div>}
-      {estate ? <EstateInventory /> : <>
+      {cleanAvailable && <>
+        <TabList label="Clean data" items={["Auto-Scrub PII", "Estate inventory"]}
+          active={estate ? "Estate inventory" : "Auto-Scrub PII"} disabled={!!busy}
+          idFor={(_, i) => i ? "estate" : "scrub"} select={(tab) => setEstate(tab === "Estate inventory")} />
+        <div role="tabpanel" id="panel-estate" aria-labelledby="tab-estate" hidden={!estate}>
+          {estate && <EstateInventory />}
+        </div>
+      </>}
+      <div className={estate ? "hidden" : "stack"} role={cleanAvailable ? "tabpanel" : undefined}
+        id={cleanAvailable ? "panel-scrub" : undefined}
+        aria-labelledby={cleanAvailable ? "tab-scrub" : undefined} hidden={estate}>
         <header>
           <h2 className="page-heading">Auto-Scrub PII</h2>
           <p className="muted">Your original files are never modified. vectorAIz writes a clean copy to your chosen output folder.</p>
@@ -370,7 +441,7 @@ export function PiiStudio({ cleanAvailable }: { cleanAvailable: boolean }) {
         {busy === "scanning" && <p role="status">Scanning sources…</p>}
         {progress && <div role="status" className="stack">
           <p>{progress.phase} · {progress.files_done} / {progress.files_total} files · {progress.replacements_done} replacements</p>
-          <progress className="w-full" max={progress.files_total || 1} value={progress.files_done} />
+          <progress aria-label="Export progress" className="w-full" max={progress.files_total || 1} value={progress.files_done} />
         </div>}
         {preview && <fieldset className="min-w-0" disabled={!!busy}>
           <Preview key={preview.preview_id} preview={preview} policy={policy}
@@ -383,12 +454,14 @@ export function PiiStudio({ cleanAvailable }: { cleanAvailable: boolean }) {
           <button className="button" disabled={!!busy || !preview?.files_scanned || stale} onClick={() => process(true)}>Run Clean Export</button>
           {(busy === "scanning" || busy === "exporting") &&
             <button className="button" disabled={!jobId} onClick={() => {
-              if (jobId) void piiScrubCancel(jobId).catch((cause) => setError(message(cause)));
+              if (jobId) void piiScrubCancel(jobId).then((cancelled) => {
+                if (!cancelled && active.current === jobId) receiptWatch.current?.progress(true);
+              }).catch((cause) => setError(message(cause)));
             }}>Cancel</button>}
           {preview && stale && !busy && !receipt && <p role="status">Refresh preview before exporting.</p>}
         </div>
         {receipt && <Receipt receipt={receipt} />}
-      </>}
+      </div>
     </section>
   );
 }
