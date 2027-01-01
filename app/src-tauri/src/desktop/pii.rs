@@ -63,6 +63,7 @@ pub(super) struct Resolved {
 pub(super) fn pii_resolve_paths<R: Runtime>(
     app: tauri::AppHandle<R>,
     paths: Vec<PathBuf>,
+    validate_output: Option<bool>,
 ) -> Result<Resolved, String> {
     let private = private_paths(&app)?;
     let mut result = Resolved {
@@ -81,7 +82,54 @@ pub(super) fn pii_resolve_paths<R: Runtime>(
             }
         }
     }
+    if validate_output == Some(true) && result.rejected.is_empty() {
+        let (output, sources) = result.resolved.split_last().ok_or("invalid_output")?;
+        pii_scrub::validate_selection(sources, output, &private)
+            .map_err(|error| pii_scrub::access_error(&error))?;
+    }
     Ok(result)
+}
+
+#[tauri::command]
+pub(super) async fn pii_prepare_ai_handoff<R: Runtime>(
+    app: tauri::AppHandle<R>,
+    selected_sources: Vec<PathBuf>,
+    output_folder: Option<PathBuf>,
+) -> Result<pii_scrub::handoff::Guide, String> {
+    let home = app.path().home_dir().map_err(|_| "ai_guide_unavailable")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        pii_scrub::handoff::prepare(&home, &selected_sources, output_folder.as_deref())
+            .map_err(|_| "ai_guide_unavailable".into())
+    }).await.map_err(|_| "ai_guide_unavailable".to_owned())?
+}
+
+#[tauri::command]
+pub(super) async fn pii_load_ai_handoff<R: Runtime>(
+    app: tauri::AppHandle<R>,
+    pasted_json: Option<String>,
+) -> Result<pii_scrub::handoff::Loaded, String> {
+    let home = app.path().home_dir().map_err(|_| "ai_config_unavailable")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        pii_scrub::handoff::load(&home, pasted_json.as_deref()).map_err(|error| {
+            match error.to_string().as_str() {
+                code @ ("invalid_ai_config" | "ai_config_too_large" | "unsafe_ai_config") => code.to_owned(),
+                _ => "ai_config_unavailable".into(),
+            }
+        })
+    }).await.map_err(|_| "ai_config_unavailable".to_owned())?
+}
+
+#[tauri::command]
+pub(super) async fn pii_list_sources<R: Runtime>(
+    app: tauri::AppHandle<R>,
+    paths: Vec<PathBuf>,
+) -> Result<pii_scrub::SourceList, String> {
+    let private = private_paths(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        pii_scrub::list_sources(&paths, &private).map_err(|error| pii_scrub::access_error(&error))
+    })
+    .await
+    .map_err(|_| "access_unavailable".to_owned())?
 }
 
 #[derive(Clone, Copy)]
@@ -182,6 +230,7 @@ pub(super) async fn pii_pick_files<R: Runtime>(
 pub(super) async fn pii_scrub_preview<R: Runtime>(
     app: tauri::AppHandle<R>,
     source_roots: Vec<PathBuf>,
+    exclude_files: Option<Vec<PathBuf>>,
     output_dir: PathBuf,
     policy: PiiScrubPolicy,
 ) -> Result<PiiScrubPreview, String> {
@@ -200,7 +249,7 @@ pub(super) async fn pii_scrub_preview<R: Runtime>(
     let _ = app.emit_to("main", "pii-scrub-preview-started", Started { job_id });
     let token = cancel.clone();
     let prepared = tauri::async_runtime::spawn_blocking(move || {
-        pii_scrub::preview_cancellable(&source_roots, &output_dir, policy, &private, &token)
+        pii_scrub::preview_filtered(&source_roots, &output_dir, policy, &private, &token, exclude_files.unwrap_or_default())
     })
     .await;
     let mut jobs = state.0.lock().unwrap();
@@ -424,7 +473,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().canonicalize().unwrap().join("unselected.txt");
         std::fs::write(&file, "fixture").unwrap();
-        let resolved = pii_resolve_paths(handle.clone(), vec![file.clone()]).unwrap();
+        let resolved = pii_resolve_paths(handle.clone(), vec![file.clone()], None).unwrap();
         assert_eq!(resolved.resolved, vec![file.clone()]);
         let show = || {
             tauri::async_runtime::block_on(file_preview(

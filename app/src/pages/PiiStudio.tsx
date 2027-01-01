@@ -1,8 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ShieldCheck, Upload } from "lucide-react";
+import { Upload } from "lucide-react";
+import type { AppState } from "../hooks/useApp";
+import { AiHandoff } from "../components/AiHandoff";
+import { PolicyReference } from "../components/PolicyReference";
+import { SourceList } from "../components/SourceList";
 import { EstateInventory } from "../components/EstateInventory";
 import { TabList } from "../components/ui/Tabs";
 import {
+  piiPrepareAiHandoff, type AiGuide, type AiConfig,
   onDrop, onPreviewStarted, onScrubProgress, pickPaths, resolvePaths,
   piiScrubCancel, piiScrubPreview, piiScrubReceipt, piiScrubRun,
   type ColumnAction, type PiiScrubPolicy, type PiiScrubPreview,
@@ -214,10 +219,14 @@ function watchReceipt(jobId: string) {
   };
 }
 
-export function PiiStudio({ cleanAvailable }: { cleanAvailable: boolean }) {
+export function PiiStudio({ state }: { state: AppState }) {
+  const { cleanAvailable, selectedSources: sources, setSelectedSources: setSources } = state;
   const [estate, setEstate] = useState(false);
-  const [sources, setSources] = useState<string[]>([]);
   const [output, setOutput] = useState("");
+  const [guide, setGuide] = useState<AiGuide>();
+  const [loaded, setLoaded] = useState(false);
+  const lastApplied = useRef("");
+  const scan = useRef<HTMLButtonElement>(null);
   const [policy, setPolicy] = useState(defaults);
   const [blocklist, setBlocklist] = useState("");
   const [allowlist, setAllowlist] = useState("");
@@ -243,8 +252,40 @@ export function PiiStudio({ cleanAvailable }: { cleanAvailable: boolean }) {
     };
   }, []);
 
+  async function prepareGuide() {
+    setBusy("picking");
+    setError("");
+    try {
+      setGuide(await piiPrepareAiHandoff(state.sources.checkedSources, output || null));
+    } catch {
+      setError("Could not write the guide in ~/.vectoraiz. Check folder access.");
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
+  function applyConfig(config: AiConfig) {
+    setSources(config.selected_sources);
+    setOutput(config.output_folder);
+    setPolicy(config.policy);
+    setBlocklist(config.policy.blocklist_terms.join("\n"));
+    setAllowlist(config.policy.allowlist_terms.join("\n"));
+    setGuide(undefined);
+    setError("");
+    setLoaded(true);
+    setPreview(undefined);
+  }
+
+  useEffect(() => {
+    if (loaded) {
+      scan.current?.focus();
+      scan.current?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [loaded]);
+
   const choose = useCallback(async (kind: "folder" | "files" | "output", dropped?: string[]) => {
     setDragging(false);
+    setLoaded(false);
     setBusy("picking");
     setError("");
     try {
@@ -256,7 +297,7 @@ export function PiiStudio({ cleanAvailable }: { cleanAvailable: boolean }) {
         const { resolved, rejected } = await resolvePaths(paths);
         setError(rejected.map(({ path, reason }) => `${path} — ${message(reason)}`).join("\n"));
         if (!resolved.length) return;
-        setSources((previous) => [...new Set([...previous, ...resolved])]);
+        setSources([...sources, ...resolved]);
         setPolicy((current) => ({ ...current, column_actions: {} }));
       }
       setPreview(undefined);
@@ -267,10 +308,10 @@ export function PiiStudio({ cleanAvailable }: { cleanAvailable: boolean }) {
     } finally {
       setBusy(undefined);
     }
-  }, []);
+  }, [setSources, sources]);
 
   useEffect(() => {
-    if (estate || busy || !("__TAURI_INTERNALS__" in window)) return;
+    if (estate || busy || guide || !("__TAURI_INTERNALS__" in window)) return;
     let disposed = false;
     const subscription = onDrop((event) => {
       if (disposed) return;
@@ -282,9 +323,16 @@ export function PiiStudio({ cleanAvailable }: { cleanAvailable: boolean }) {
       disposed = true;
       void subscription.then((unlisten) => unlisten()).catch(() => {});
     };
-  }, [busy, choose, estate]);
+  }, [busy, choose, estate, guide]);
+
+  useEffect(() => {
+    setPreview(undefined);
+    setReceipt(undefined);
+    setProgress(undefined);
+  }, [state.sources.unchecked]);
 
   function update(changes: Partial<PiiScrubPolicy>) {
+    setLoaded(false);
     setPolicy({ ...policy, ...changes });
     setProgress(undefined);
     setStale(true);
@@ -298,6 +346,7 @@ export function PiiStudio({ cleanAvailable }: { cleanAvailable: boolean }) {
   }
 
   async function process(exporting: boolean) {
+    setLoaded(false);
     setBusy(exporting ? "exporting" : "scanning");
     setError("");
     setProgress(undefined);
@@ -314,7 +363,7 @@ export function PiiStudio({ cleanAvailable }: { cleanAvailable: boolean }) {
         setPreview(undefined);
         unlisten = await onPreviewStarted(started);
         if (!mounted.current) return;
-        setPreview(await piiScrubPreview(sources, output, policy));
+        setPreview(await piiScrubPreview(state.sources.checkedSources, output, policy, state.sources.excludeFiles));
         setStale(false);
         return;
       }
@@ -367,7 +416,11 @@ export function PiiStudio({ cleanAvailable }: { cleanAvailable: boolean }) {
         id={cleanAvailable ? "panel-scrub" : undefined}
         aria-labelledby={cleanAvailable ? "tab-scrub" : undefined} hidden={estate}>
         <header>
-          <h2 className="page-heading">Auto-Scrub PII</h2>
+          <div className="actions justify-between">
+            <h2 className="page-heading">Auto-Scrub PII</h2>
+            <button className="button primary" disabled={!!busy} onClick={prepareGuide}>Work with my AI</button>
+          </div>
+          {guide && <AiHandoff guide={guide} lastApplied={lastApplied} apply={applyConfig} close={() => setGuide(undefined)} />}
           <p className="muted">Your original files are never modified. vectorAIz writes a clean copy to your chosen output folder.</p>
         </header>
         <fieldset className="card stack" disabled={!!busy}>
@@ -380,6 +433,7 @@ export function PiiStudio({ cleanAvailable }: { cleanAvailable: boolean }) {
               <button className="button" onClick={() => choose("files")}>Choose Files…</button>
             </div>
           </div>
+          <SourceList sources={state.sources} />
           {sources.map((path) => <div className="actions justify-between" key={path}>
             <span className="break-all">{path}</span>
             <button className="button" aria-label={`Remove ${path}`} onClick={() => {
@@ -395,47 +449,66 @@ export function PiiStudio({ cleanAvailable }: { cleanAvailable: boolean }) {
           </div>
         </fieldset>
         <fieldset className="card stack" disabled={!!busy}>
-          <h2><ShieldCheck />Replacement policy</h2>
-          <div className="grid gap-3 lg:grid-cols-2">
-            <label className="choice">
-              <span className="actions"><input type="radio" name="mode" checked={policy.mode === "relational_tokens"}
-                onChange={() => update({ mode: "relational_tokens" })} />Consistent Relational Tokens</span>
-              <small>[PERSON_001], [EMAIL_001] keep cross-sheet joins intact.</small>
-            </label>
-            <label className="choice">
-              <span className="actions"><input type="radio" name="mode" checked={policy.mode === "category_tags"}
-                onChange={() => update({ mode: "category_tags" })} />Category Tags</span>
-              <small>[PERSON], [EMAIL] replace each value with its category.</small>
-            </label>
-            <label>Corporate Blocklist
-              <textarea rows={3} placeholder="maria, supplier.example, wh2"
-                value={blocklist} onChange={(event) => {
-                  setBlocklist(event.target.value);
-                  update({ blocklist_terms: terms(event.target.value) });
-                }} />
-              <small>Separate staff names, supplier domains and warehouse IDs with commas or new lines. Matches inside maria_wh2 too.</small>
-            </label>
-            <label>Protected Allowlist
-              <textarea rows={3} placeholder="Nina Ricci, Melissa"
-                value={allowlist} onChange={(event) => {
-                  setAllowlist(event.target.value);
-                  update({ allowlist_terms: terms(event.target.value) });
-                }} />
-              <small>List brands, products or ingredients to preserve, separated by commas or new lines.</small>
-            </label>
-          </div>
-          <div className="actions">
-            <label className="toggle"><input type="checkbox" checked={policy.strip_office_metadata}
-              onChange={(event) => update({ strip_office_metadata: event.target.checked })} />Strip Office metadata &amp; comments</label>
-            <label className="toggle"><input type="checkbox" checked={policy.neutralize_filenames}
-              onChange={(event) => update({ neutralize_filenames: event.target.checked })} />Neutralize identifying filenames</label>
-            <label>Locale
-              <select value={policy.locale ?? ""} onChange={(event) => update({ locale: (event.target.value || null) as PiiScrubPolicy["locale"] })}>
-                <option value="">Auto</option>
-                {["en-US", "en-GB", "de-DE", "fr-FR", "nl-NL"].map((locale) => <option key={locale}>{locale}</option>)}
-              </select>
-            </label>
-          </div>
+          <PolicyReference>{(info) => <>
+            <div className="grid gap-3 lg:grid-cols-2">
+              <div className="choice">
+                <div className="actions">
+                  <label className="toggle"><input type="radio" name="mode" checked={policy.mode === "relational_tokens"}
+                    onChange={() => update({ mode: "relational_tokens" })} />Consistent Relational Tokens</label>
+                  {info("relational")}
+                </div>
+                <small>[PERSON_001], [EMAIL_001] keep cross-sheet joins intact.</small>
+              </div>
+              <div className="choice">
+                <div className="actions">
+                  <label className="toggle"><input type="radio" name="mode" checked={policy.mode === "category_tags"}
+                    onChange={() => update({ mode: "category_tags" })} />Category Tags</label>
+                  {info("category")}
+                </div>
+                <small>[PERSON], [EMAIL] replace each value with its category.</small>
+              </div>
+              <div className="policy-terms">
+                <div className="actions"><label htmlFor="blocklist">Corporate Blocklist</label>{info("block")}</div>
+                <textarea id="blocklist" rows={3} placeholder="maria, supplier.example, wh2"
+                  value={blocklist} onChange={(event) => {
+                    setBlocklist(event.target.value);
+                    update({ blocklist_terms: terms(event.target.value) });
+                  }} />
+                <small>Separate staff names, supplier domains and warehouse IDs with commas or new lines. Matches inside maria_wh2 too.</small>
+              </div>
+              <div className="policy-terms">
+                <div className="actions"><label htmlFor="allowlist">Protected Allowlist</label>{info("allow")}</div>
+                <textarea id="allowlist" rows={3} placeholder="Nina Ricci, Melissa"
+                  value={allowlist} onChange={(event) => {
+                    setAllowlist(event.target.value);
+                    update({ allowlist_terms: terms(event.target.value) });
+                  }} />
+                <small>List brands, products or ingredients to preserve, separated by commas or new lines.</small>
+              </div>
+            </div>
+            <div className="actions">
+              <div className="actions">
+                <label className="toggle"><input type="checkbox" checked={policy.strip_office_metadata}
+                  onChange={(event) => update({ strip_office_metadata: event.target.checked })} />Strip Office metadata &amp; comments</label>
+                {info("metadata")}
+              </div>
+              <div className="actions">
+                <label className="toggle"><input type="checkbox" checked={policy.neutralize_filenames}
+                  onChange={(event) => update({ neutralize_filenames: event.target.checked })} />Neutralize identifying filenames</label>
+                {info("filenames")}
+              </div>
+              <div className="actions">
+                <label htmlFor="locale">Locale</label>{info("locale")}
+                <select id="locale" value={policy.locale ?? ""} onChange={(event) => update({ locale: (event.target.value || null) as PiiScrubPolicy["locale"] })}>
+                  <option value="">Auto</option>
+                  {["en-US", "en-GB", "de-DE", "fr-FR", "nl-NL"].map((locale) => <option key={locale}>{locale}</option>)}
+                </select>
+              </div>
+            </div>
+            {Object.keys(policy.column_actions).length > 0 && !preview && <p className="muted">
+              {Object.keys(policy.column_actions).length} column overrides will apply during preview.
+            </p>}
+          </>}</PolicyReference>
         </fieldset>
         {error && <p role="alert" className="whitespace-pre-wrap">{error}</p>}
         {busy === "scanning" && <p role="status">Scanning sources…</p>}
@@ -448,7 +521,8 @@ export function PiiStudio({ cleanAvailable }: { cleanAvailable: boolean }) {
             change={(key, action) => update({ column_actions: { ...policy.column_actions, [key]: action } })} />
         </fieldset>}
         <div className="actions">
-          <button className="button primary" disabled={!!busy || !sources.length || !output} onClick={() => process(false)}>
+          {loaded && <p role="status" className="ai-loaded">Loaded configuration from your AI</p>}
+          <button ref={scan} className="button primary" disabled={!!busy || !sources.length || state.sources.count === 0 || !output} onClick={() => process(false)}>
             {preview && stale ? "Refresh preview" : "Scan & Preview"}
           </button>
           <button className="button" disabled={!!busy || !preview?.files_scanned || stale} onClick={() => process(true)}>Run Clean Export</button>

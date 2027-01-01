@@ -1,0 +1,35 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["selected_sources", "output_folder", "policy"],
+  "properties": {
+    "selected_sources": {
+      "type": "array", "minItems": 1, "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^/"}
+    },
+    "output_folder": {"type": "string", "pattern": "^/"},
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "column_actions", "blocklist_terms", "allowlist_terms", "strip_office_metadata", "neutralize_filenames", "locale"],
+      "properties": {
+        "mode": {"enum": ["relational_tokens", "category_tags"]},
+        "column_actions": {
+          "type": "object", "propertyNames": {"pattern": "\\S"},
+          "additionalProperties": {"enum": ["replace", "drop", "keep"]}
+        },
+        "blocklist_terms": {"$ref": "#/$defs/terms"},
+        "allowlist_terms": {"$ref": "#/$defs/terms"},
+        "strip_office_metadata": {"type": "boolean"},
+        "neutralize_filenames": {"type": "boolean"},
+        "locale": {"enum": [null, "en-US", "en-GB", "de-DE", "fr-FR", "nl-NL"]}
+      }
+    }
+  },
+  "$defs": {
+    "terms": {
+      "type": "array", "maxItems": 1024,
+      "items": {"type": "string", "maxLength": 1024, "pattern": "^[^,\\r\\n]*\\S[^,\\r\\n]*$"}
+    }
+  }
+}

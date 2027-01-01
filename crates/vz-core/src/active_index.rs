@@ -1036,6 +1036,8 @@ pub(crate) struct ScanOptions<'a> {
     pub explicit: Option<&'a crate::storage::State>,
     pub flat: bool,
     pub control: Option<&'a ScanControl>,
+    pub include_files: Option<Vec<PathBuf>>,
+    pub exclude_files: Vec<PathBuf>,
 }
 
 /// Scan reads only committed published content and writes only private retry work.
@@ -1052,6 +1054,8 @@ pub(crate) async fn scan_candidate(
         explicit,
         flat,
         control,
+        include_files,
+        exclude_files,
     } = options;
     use crate::{
         index::{ScanRow, ScanWorkspace},
@@ -1163,7 +1167,7 @@ pub(crate) async fn scan_candidate(
         workspace.initialize()?;
     }
     let outcome = {
-        let run = crate::index::scan(&mut workspace, &identity, root, engines, assets, progress);
+        let run = crate::index::scan(&mut workspace, &identity, root, engines, assets, progress, include_files, exclude_files);
         let mut run = Box::pin(run);
         futures::future::poll_fn(|cx| {
             if cancelled() {
@@ -1520,6 +1524,7 @@ pub async fn reindex(
 }
 
 /// Desktop cancellation and publication serialize on the same mutex.
+#[allow(clippy::too_many_arguments)]
 pub async fn reindex_controlled(
     data: &Path,
     folder: &Path,
@@ -1527,6 +1532,8 @@ pub async fn reindex_controlled(
     assets: &Path,
     progress: impl FnMut(&crate::index::Progress),
     control: &ScanControl,
+    include_files: Option<Vec<PathBuf>>,
+    exclude_files: Vec<PathBuf>,
 ) -> Result<crate::index::Progress> {
     fs::create_dir_all(data)?;
     let _selection = selection_fence(data, true)?;
@@ -1539,6 +1546,8 @@ pub async fn reindex_controlled(
         || control.is_cancelled(),
         ScanOptions {
             control: Some(control),
+            include_files,
+            exclude_files,
             ..Default::default()
         },
     )
@@ -1666,7 +1675,7 @@ mod tests {
                 &engines,
                 &source.path().join("no-assets"),
                 |_| {},
-                &control,
+                &control, None, vec![],
             )
             .await;
             CANCEL_HOOK.with(|hook| *hook.borrow_mut() = None);

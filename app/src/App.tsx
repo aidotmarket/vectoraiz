@@ -344,7 +344,7 @@ export default function App() {
         {view === "Home" && <Home state={state} />}
         {view === "Library" && <Library state={state} />}
         {view === "Ask" && <Ask state={state} />}
-        {view === "Clean data" && <PiiStudio cleanAvailable={state.cleanAvailable} />}
+        {view === "Clean data" && <PiiStudio state={state} />}
         <section className="view" hidden={view !== "AI apps"} aria-label="AI apps">
           <AiApps
             chooserOpen={chooserVisible}

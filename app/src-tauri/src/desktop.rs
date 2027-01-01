@@ -406,6 +406,9 @@ fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R>
         pii_pick_files,
         pii_pick_output_folder,
         pii_resolve_paths,
+        pii_list_sources,
+        pii_prepare_ai_handoff,
+        pii_load_ai_handoff,
         pii_scrub_preview,
         pii_scrub_run,
         pii_scrub_cancel,
@@ -823,6 +826,8 @@ async fn pipeline_index<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     operations: tauri::State<'_, models::Operations>,
     folder: String,
+    include_files: Option<Vec<std::path::PathBuf>>,
+    exclude_files: Option<Vec<std::path::PathBuf>>,
     progress: tauri::ipc::Channel<vz_core::index::Progress>,
 ) -> Result<serde_json::Value, tauri::ipc::InvokeError> {
     let _timer = vz_core::engine::PhaseTimer::new("pipeline_index_total");
@@ -873,6 +878,8 @@ async fn pipeline_index<R: tauri::Runtime>(
                         let _ = progress.send(desktop_pipeline::display_progress(value));
                     },
                     &scan_control,
+                    include_files,
+                    exclude_files.unwrap_or_default(),
                 ))?;
             Ok(serde_json::to_value(result)?)
         };

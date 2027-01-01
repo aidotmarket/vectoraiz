@@ -21,6 +21,7 @@ import {
 import type { AppClient } from "../AiApps";
 import type { Tab } from "../components/ui/Tabs";
 import { usePicker } from "./usePicker";
+import { useSources } from "./useSources";
 import { useUpdates } from "./useUpdates";
 import { useModels } from "./useModels";
 import { usePublishing } from "./usePublishing";
@@ -108,7 +109,11 @@ export function useApp() {
   const [stopping, setStopping] = useState(false);
   const [indexing, setIndexing] = useState(false);
   const [selfTestRunning, setSelfTestRunning] = useState(false);
-  const [folder, setFolder] = useState("");
+  const sources = useSources();
+  const { selectedSources, setSelectedSources } = sources;
+  const [savedFolder, setSavedFolder] = useState("");
+  const folder = selectedSources.length ? sources.indexFolder : savedFolder;
+  const [pendingIndex, setPendingIndex] = useState<string[]>();
   const [replaceFolder, setReplaceFolder] = useState(false);
   const [query, setQuery] = useState("");
   const [progress, setProgress] = useState("");
@@ -143,7 +148,7 @@ export function useApp() {
     tab,
     askState,
     setAskState,
-    setFolder,
+    setFolder: setSavedFolder,
     refreshCloud,
     setCloudMessage,
   });
@@ -191,7 +196,19 @@ export function useApp() {
     }
   }
 
+  async function downloadAndIndex() {
+    const status = await acquireModels("download");
+    if (status?.ready) setPendingIndex(selectedSources);
+  }
+
+  useEffect(() => {
+    if (!pendingIndex) return;
+    setPendingIndex(undefined);
+    if (pendingIndex === selectedSources && !pipelineDisabled) requestIndexFolder();
+  }, [pendingIndex]);
+
   function requestIndexFolder() {
+    if (pipelineDisabled || !folder.trim() || (selectedSources.length && !sources.count)) return;
     if (
       models?.last_indexed_folder &&
       readableFolder(models.last_indexed_folder).path !== readableFolder(folder).path
@@ -228,10 +245,13 @@ export function useApp() {
       }
     };
     try {
-      const result = await invoke<Progress>("pipeline_index", { folder, progress: channel });
+      const result = await invoke<Progress>("pipeline_index", {
+        folder, progress: channel, includeFiles: sources.includeFiles, excludeFiles: sources.excludeFiles,
+      });
       active = false;
       if (typeof result?.path === "string") setIndexProgress(formatIndexProgress(result));
       const next = await refreshModels();
+      setSavedFolder(folder);
       setIndexedCount(
         result?.failed === 0 &&
           Number.isInteger(result.completed) &&
@@ -569,14 +589,21 @@ export function useApp() {
   }, [view, listingPreview]);
   const chooserVisible = !!models?.ready && !!(cloud && !cloud.default);
   const selectFolder = useCallback((path: string) => {
-    setFolder(path);
+    setSelectedSources([]);
+    setSavedFolder(path);
     setIndexError("");
     setIndexProgress("");
-  }, []);
+  }, [setSelectedSources]);
+  const selectSources = useCallback((paths: string[]) => {
+    setSelectedSources(paths);
+    setIndexError("");
+    setIndexProgress("");
+  }, [setSelectedSources]);
   const picker = usePicker(
     selectFolder,
     view === "Home" || view === "Library",
-    running || installing || replaceFolder,
+    running || installing || replaceFolder || modelState.modelBusy,
+    selectSources,
   );
   return {
     ...updates,
@@ -609,7 +636,11 @@ export function useApp() {
     indexing,
     selfTestRunning,
     folder,
-    setFolder,
+    setFolder: selectFolder,
+    sources,
+    selectedSources,
+    setSelectedSources: selectSources,
+    downloadAndIndex,
     replaceFolder,
     setReplaceFolder,
     query,

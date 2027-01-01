@@ -126,6 +126,78 @@ pub fn resolve_source(path: &Path, private: &[PathBuf]) -> Result<PathBuf> {
     Ok(path)
 }
 
+#[derive(Default, Serialize)]
+pub struct SourceList {
+    total_files: u64,
+    total_bytes: u64,
+    truncated: bool,
+    files: Vec<ListedFile>,
+}
+
+#[derive(Serialize)]
+struct ListedFile {
+    path: PathBuf,
+    relative_path: PathBuf,
+    name: String,
+    kind: String,
+    size_bytes: u64,
+}
+
+/// Metadata only. Check every component of each discovered path without
+/// re-canonicalizing descendants or opening their contents for a preview.
+pub fn list_sources(paths: &[PathBuf], private: &[PathBuf]) -> Result<SourceList> {
+    let mut roots = paths.iter().map(|path| resolve_source(path, private)).collect::<Result<Vec<_>>>()?;
+    roots.sort();
+    roots.dedup();
+    let mut list = SourceList::default();
+    let mut previous: Option<&Path> = None;
+    for root in &roots {
+        if previous.is_some_and(|parent| root.starts_with(parent)) {
+            continue;
+        }
+        previous = Some(root);
+        let mut walk = walkdir::WalkDir::new(root)
+            .follow_links(false)
+            .follow_root_links(false)
+            .sort_by_file_name()
+            .into_iter();
+        while let Some(entry) = walk.next() {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type().is_dir() {
+                if excluded(path, private)? {
+                    walk.skip_current_dir();
+                } else {
+                    open_inventory_source(path, true, None)?;
+                }
+                continue;
+            }
+            if !entry.file_type().is_file() || path.to_str().is_none() {
+                continue;
+            }
+            let metadata = open_inventory_source(path, false, None)?.metadata()?;
+            if !metadata.is_file() {
+                continue;
+            }
+            list.total_files += 1;
+            list.total_bytes = list.total_bytes.checked_add(metadata.len()).context("File size overflow")?;
+            if list.files.len() == 500 {
+                list.truncated = true;
+                continue;
+            }
+            let name = path_string(Path::new(entry.file_name()))?;
+            list.files.push(ListedFile {
+                path: path.to_owned(),
+                relative_path: if root == path { PathBuf::from(&name) } else { path.strip_prefix(root)?.to_owned() },
+                name,
+                kind: path.extension().and_then(|ext| ext.to_str()).unwrap_or("file").to_ascii_lowercase(),
+                size_bytes: metadata.len(),
+            });
+        }
+    }
+    Ok(list)
+}
+
 pub(super) struct HashReader<'a> {
     pub file: fs::File,
     pub cancel: &'a AtomicBool,
@@ -188,6 +260,7 @@ pub(super) struct Scope {
     pub output: PathBuf,
     private: Vec<PathBuf>,
     pub sources: Vec<Source>,
+    pub excluded_files: BTreeSet<PathBuf>,
     pub skipped: u64,
     pub warnings: Vec<String>,
 }
@@ -204,6 +277,7 @@ impl Scope {
             output: output_path(output)?,
             private: private.to_vec(),
             sources: vec![],
+            excluded_files: BTreeSet::new(),
             skipped: 0,
             warnings: vec![],
         })
@@ -293,7 +367,7 @@ impl Scope {
                     self.skipped += 1;
                     continue;
                 }
-                if !seen.insert(path.to_owned()) {
+                if self.excluded_files.contains(path) || !seen.insert(path.to_owned()) {
                     continue;
                 }
                 let kind = path

@@ -32,9 +32,12 @@ export function Home({ state }: { state: AppState }) {
   } = state;
   const folder = models?.last_indexed_folder;
   const known = indexedCount?.folder === folder ? indexedCount : undefined;
+  const { sources, picker } = state;
+  const pending = sources.selectedSources.length > 0;
+  const selection = pending && (!known || sources.indexFolder !== known.folder || sources.subset);
   const stats = [
-    { label: "Folder", Icon: FolderOpen, value: folder ? readableFolder(folder).name : "None yet" },
-    { label: "Files", Icon: Files, value: known?.count.toLocaleString() },
+    { label: "Folder", Icon: FolderOpen, value: selection ? readableFolder(sources.indexFolder).name || "Multiple folders" : folder ? readableFolder(folder).name : "None yet" },
+    { label: "Files", Icon: Files, value: selection ? (sources.count === undefined ? "Listing…" : sources.count.toLocaleString() + " selected") : known?.count.toLocaleString() },
     { label: "Passages", Icon: TextQuote },
     {
       label: "Last indexed",
@@ -65,7 +68,11 @@ export function Home({ state }: { state: AppState }) {
       label: "Index a folder",
       Icon: Database,
       done: !!folder && !models?.needs_reindex && !indexing,
-      action: () => navigate("Library", "#pick-folder"),
+      action: () => {
+        if (picker.busy || picker.fallback || state.running || state.modelBusy)
+          document.getElementById("pick-folder")?.focus();
+        else void picker.choose("folder");
+      },
       hint: indexing
         ? "Indexing…"
         : models?.needs_reindex
@@ -117,7 +124,7 @@ export function Home({ state }: { state: AppState }) {
               <Icon />
             </h3>
             <div className="stat-value" title={value}>
-              {!models && !modelError ? (
+              {!models && !modelError && !pending ? (
                 <span className="skeleton" />
               ) : (
                 (value ?? (

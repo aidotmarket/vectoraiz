@@ -42,6 +42,7 @@ pub(crate) fn begin_index(
 /// The desktop indexing command delegates source availability to the scanner:
 /// missing current selections must revoke, while a missing different source must
 /// preserve the published selection.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn index_command(
     data: &Path,
     folder: &Path,
@@ -49,8 +50,10 @@ pub(crate) async fn index_command(
     assets: &Path,
     progress: impl FnMut(&vz_core::index::Progress),
     control: &vz_core::active_index::ScanControl,
+    include_files: Option<Vec<std::path::PathBuf>>,
+    exclude_files: Vec<std::path::PathBuf>,
 ) -> anyhow::Result<vz_core::index::Progress> {
-    vz_core::active_index::reindex_controlled(data, folder, engines, assets, progress, control)
+    vz_core::active_index::reindex_controlled(data, folder, engines, assets, progress, control, include_files, exclude_files)
         .await
 }
 
@@ -155,7 +158,7 @@ mod tests {
                 cancel: _cancel,
                 control,
             } = begin_index(operations, folder.to_str().unwrap()).map_err(anyhow::Error::msg)?;
-            index_command(data, folder, engines, assets, |_| {}, &control).await?;
+            index_command(data, folder, engines, assets, |_| {}, &control, None, vec![]).await?;
             Ok(())
         }
         command(&operations, data.path(), &a, &engines, &assets)
@@ -191,7 +194,7 @@ mod tests {
         assert!(operations.request_cancel());
         assert!(control.is_cancelled());
         assert!(
-            index_command(data.path(), &a, &engines, &assets, |_| {}, &control)
+            index_command(data.path(), &a, &engines, &assets, |_| {}, &control, None, vec![])
                 .await
                 .is_err()
         );

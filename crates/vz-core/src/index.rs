@@ -290,7 +290,7 @@ pub async fn index(
         crate::active_index::ScanOptions {
             explicit: Some(state),
             flat: true,
-            control: None,
+            ..Default::default()
         },
     )
     .await;
@@ -323,6 +323,7 @@ pub(crate) struct ScanOutcome {
     pub seal_updates: Vec<(String, Seal)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn scan(
     state: &mut ScanWorkspace,
     folder: &Path,
@@ -330,6 +331,8 @@ pub(crate) async fn scan(
     engines: &Engines,
     assets: &Path,
     mut progress: impl FnMut(&Progress),
+    include_files: Option<Vec<PathBuf>>,
+    exclude_files: Vec<PathBuf>,
 ) -> Result<ScanOutcome> {
     let folder = folder.to_owned();
     if !folder.is_dir() {
@@ -339,6 +342,15 @@ pub(crate) async fn scan(
             error: Some(anyhow::anyhow!("source missing")),
             ..Default::default()
         });
+    }
+    let mut included = include_files.map(|paths| paths.into_iter().collect::<HashSet<_>>());
+    let excluded: HashSet<_> = exclude_files.into_iter().collect();
+    if let Some(paths) = &included {
+        anyhow::ensure!(!paths.is_empty(), "No files selected");
+        for path in paths {
+            anyhow::ensure!(path.starts_with(&folder), "File outside selected folder");
+            crate::estate_inventory::open_inventory_source(path, false, None)?;
+        }
     }
     let mut files = Vec::new();
     let mut stats = Progress::default();
@@ -371,6 +383,8 @@ pub(crate) async fn scan(
             }
         };
         if entry.file_type().is_file()
+            && !excluded.contains(entry.path())
+            && included.as_mut().is_none_or(|paths| paths.remove(entry.path()))
             && entry
                 .path()
                 .extension()
@@ -392,6 +406,10 @@ pub(crate) async fn scan(
         {
             files.push(entry.into_path());
         }
+    }
+    anyhow::ensure!(included.as_ref().is_none_or(|paths| paths.is_empty()), "Selected files unavailable");
+    if included.is_some() || !excluded.is_empty() {
+        anyhow::ensure!(!files.is_empty(), "No supported files selected");
     }
     files.sort();
     stats.total = files.len() + stats.failed;

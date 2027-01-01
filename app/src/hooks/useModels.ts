@@ -238,6 +238,7 @@ export function useModels({
           source === "import" ? "Models imported and verified." : "Models downloaded and verified.",
         );
       }
+      return status;
     } catch (cause) {
       await refreshAfterModelError(cause);
     } finally {

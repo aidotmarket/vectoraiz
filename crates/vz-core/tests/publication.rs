@@ -210,7 +210,7 @@ async fn t5_t7_cancel_reuses_only_confirmed_successes_and_empty_cancel_has_no_hi
                 assert!(cancel.cancel());
             }
         },
-        &control,
+        &control, None, vec![],
     )
     .await
     .unwrap_err();
@@ -233,7 +233,7 @@ async fn t5_t7_cancel_reuses_only_confirmed_successes_and_empty_cancel_has_no_hi
         &engines,
         &assets,
         |_| {},
-        &control,
+        &control, None, vec![],
     )
     .await
     .unwrap_err();
@@ -1127,4 +1127,28 @@ async fn unsupported_checksum_valid_wal_stops_before_cleanup() {
     assert_eq!(fs::read(&wal).unwrap(), header);
     assert_eq!(fs::read(root.join("state.sqlite")).unwrap(), main);
     assert!(orphan.join("bytes").exists());
+}
+
+#[tokio::test]
+async fn selected_files_replace_only_the_requested_scope() {
+    let (engines, assets) = fixture();
+    let data = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let a = source.path().join("a.txt");
+    let b = source.path().join("b.txt");
+    fs::write(&a, "Selected document.").unwrap();
+    fs::write(&b, "Other document.").unwrap();
+    for (include, exclude, expected) in [
+        (None, vec![], 2),
+        (Some(vec![a.clone()]), vec![], 1),
+        (None, vec![b], 1),
+    ] {
+        let result = active_index::reindex_controlled(data.path(), source.path(), &engines, &assets, |_| {}, &ScanControl::default(), include, exclude).await.unwrap();
+        assert_eq!(result.total, expected);
+        let docs = documents(data.path());
+        assert_eq!(docs.len(), expected);
+        if expected == 1 {
+            assert!(docs[0].path.ends_with("a.txt"));
+        }
+    }
 }

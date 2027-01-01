@@ -1,6 +1,7 @@
 //! Copy-only, offline export. Seller terms, preview samples and keys stay in memory.
 mod detect;
 mod formats;
+pub mod handoff;
 mod job;
 mod library;
 pub use library::{file_preview, library_files};
@@ -10,7 +11,7 @@ mod tests;
 
 use anyhow::{ensure, Result};
 use detect::{Detector, Kind};
-pub use scope::{access_error, resolve_source};
+pub use scope::{access_error, list_sources, resolve_source, SourceList};
 use scope::{open_preview_source, Scope, Source};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -47,6 +48,7 @@ pub struct PiiScrubPolicy {
     pub allowlist_terms: Vec<String>,
     pub strip_office_metadata: bool,
     pub neutralize_filenames: bool,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub locale: Option<Locale>,
 }
 
@@ -319,6 +321,14 @@ pub struct Prepared {
     pub preview: PiiScrubPreview,
 }
 
+pub fn validate_selection(roots: &[PathBuf], output: &Path, private: &[PathBuf]) -> Result<()> {
+    let scope = Scope::new(roots, output, private)?;
+    for (i, root) in scope.roots.iter().enumerate() {
+        ensure!(!scope.roots[..i].iter().any(|other| other.starts_with(root) || root.starts_with(other)), "invalid_source_selection");
+    }
+    scope.validate_output()
+}
+
 pub fn preview(
     roots: &[PathBuf],
     output: &Path,
@@ -335,8 +345,20 @@ pub fn preview_cancellable(
     private: &[PathBuf],
     cancel: &AtomicBool,
 ) -> Result<Prepared> {
+    preview_filtered(roots, output, policy, private, cancel, vec![])
+}
+
+pub fn preview_filtered(
+    roots: &[PathBuf],
+    output: &Path,
+    policy: PiiScrubPolicy,
+    private: &[PathBuf],
+    cancel: &AtomicBool,
+    excluded_files: Vec<PathBuf>,
+) -> Result<Prepared> {
     check(cancel)?;
     let mut scope = Scope::new(roots, output, private)?;
+    scope.excluded_files = excluded_files.into_iter().collect();
     scope.discover(&policy, cancel)?;
     let mut preview = PiiScrubPreview {
         preview_id: uuid::Uuid::new_v4().to_string(),

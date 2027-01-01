@@ -6,13 +6,17 @@ const accessHelp = "Access refused. Check System Settings → Privacy & Security
 const folderOnly =
   "Choose one folder. vectorAIz can index one folder at a time, including the files inside it.";
 
-export function usePicker(onChoose: (path: string) => void, acceptDrops: boolean, disabled: boolean) {
+export function usePicker(
+  onChoose: (path: string) => void,
+  acceptDrops: boolean,
+  disabled: boolean,
+  onSources?: (paths: string[]) => void,
+) {
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [fallback, setFallback] = useState(false);
   const [manual, setManual] = useState(false);
-  const [dropped, setDropped] = useState(false);
   const active = useRef(false);
 
   const choose = useCallback(
@@ -27,15 +31,13 @@ export function usePicker(onChoose: (path: string) => void, acceptDrops: boolean
         const { resolved, rejected } = await resolvePaths(selection);
         if (rejected.length || !resolved.length) {
           setMessage([...rejected.map((item) => `${item.path} — ${item.reason}`), accessHelp].join("\n"));
-        } else if (kind === "files") {
-          setMessage("Choose the folder containing your files. Individual files cannot be indexed separately.");
-        } else if (selection.length !== 1 || resolved.length !== 1) {
+        } else if (!onSources && (kind === "files" || selection.length !== 1 || resolved.length !== 1)) {
           setMessage(folderOnly);
         } else {
           setFallback(false);
-          setDropped(kind === "drop");
           setManual(false);
-          onChoose(resolved[0]);
+          if (onSources) onSources(resolved);
+          else onChoose(resolved[0]);
         }
       } catch (error) {
         const detail = String(error);
@@ -54,7 +56,7 @@ export function usePicker(onChoose: (path: string) => void, acceptDrops: boolean
         active.current = false;
       }
     },
-    [onChoose, disabled],
+    [onChoose, onSources, disabled],
   );
 
   useEffect(() => {
@@ -75,5 +77,5 @@ export function usePicker(onChoose: (path: string) => void, acceptDrops: boolean
     };
   }, [acceptDrops, choose, disabled]);
 
-  return { choose, dragging, busy, message, fallback, manual, setManual, dropped };
+  return { choose, dragging, busy, message, fallback, manual, setManual };
 }

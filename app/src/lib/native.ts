@@ -48,6 +48,9 @@ type Command =
   | "pii_pick_files"
   | "pii_pick_output_folder"
   | "pii_resolve_paths"
+  | "pii_list_sources"
+  | "pii_prepare_ai_handoff"
+  | "pii_load_ai_handoff"
   | "pii_scrub_preview"
   | "pii_scrub_run"
   | "pii_scrub_cancel"
@@ -85,8 +88,10 @@ type Rejection = { path: string; reason: string };
 type Resolution = { resolved: string[]; rejected: Rejection[] };
 
 // Apollo's first picker build returns bare paths. Also accept the named fields.
-export async function resolvePaths(paths: string[]): Promise<Resolution> {
-  const result = await piiResolvePaths(paths);
+export async function resolvePaths(paths: string[], validateOutput = false): Promise<Resolution> {
+  const result = validateOutput
+    ? await invoke<ResolvedPaths>("pii_resolve_paths", { paths, validateOutput })
+    : await piiResolvePaths(paths);
   if (!Array.isArray(result?.resolved) || !Array.isArray(result.rejected))
     throw new Error("Folder choice is not available in this version");
   return {
@@ -114,6 +119,23 @@ export async function pickPaths(kind: "folder" | "output" | "files") {
 export function onDrop(handler: (event: DragDropEvent) => void) {
   return getCurrentWebview().onDragDropEvent((event) => handler(event.payload));
 }
+
+export type SourceList = {
+  total_files: number;
+  total_bytes: number;
+  truncated: boolean;
+  files: { path: string; relative_path: string; name: string; kind: string; size_bytes: number }[];
+};
+
+export type AiGuide = { guide_path: string; config_path: string; prompt: string; guide_markdown: string };
+export type AiConfig = { selected_sources: string[]; output_folder: string; policy: PiiScrubPolicy };
+type AiLoad = { found: false } | { found: true; modified_ms?: number; config: AiConfig };
+
+export const piiListSources = (paths: string[]) => invoke<SourceList>("pii_list_sources", { paths });
+export const piiPrepareAiHandoff = (selectedSources: string[], outputFolder: string | null) =>
+  invoke<AiGuide>("pii_prepare_ai_handoff", { selectedSources, outputFolder });
+export const piiLoadAiHandoff = (pastedJson?: string) =>
+  invoke<AiLoad>("pii_load_ai_handoff", pastedJson === undefined ? undefined : { pastedJson });
 
 export type ColumnAction = "replace" | "drop" | "keep";
 export type PiiScrubPolicy = {
@@ -177,8 +199,8 @@ export type ScrubProvenanceReceipt = {
   error: string | null;
 };
 
-export const piiScrubPreview = (sourceRoots: string[], outputDir: string, policy: PiiScrubPolicy) =>
-  invoke<PiiScrubPreview>("pii_scrub_preview", { sourceRoots, outputDir, policy });
+export const piiScrubPreview = (sourceRoots: string[], outputDir: string, policy: PiiScrubPolicy, excludeFiles?: string[]) =>
+  invoke<PiiScrubPreview>("pii_scrub_preview", { sourceRoots, outputDir, policy, excludeFiles });
 export const piiScrubRun = (previewId: string, policy: PiiScrubPolicy | null) =>
   invoke<Started>("pii_scrub_run", { previewId, policy });
 export const piiScrubCancel = (jobId: string) => invoke<boolean>("pii_scrub_cancel", { jobId });
