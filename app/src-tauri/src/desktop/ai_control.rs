@@ -775,11 +775,14 @@ struct Sources {
     output_folder: Option<PathBuf>,
 }
 
+type ResolvedSources = (Vec<PathBuf>, Option<PathBuf>);
+type ControlError = (u16, &'static str);
+
 fn resolve_sources(
     private: &[PathBuf],
     mut sources: Vec<PathBuf>,
     output: Option<PathBuf>,
-) -> Result<(Vec<PathBuf>, Option<PathBuf>), (u16, &'static str)> {
+) -> Result<ResolvedSources, ControlError> {
     let invalid = (400, "invalid_source_selection");
     if sources.is_empty() || sources.len() > 1024 {
         return Err(invalid);
