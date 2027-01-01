@@ -17,11 +17,7 @@ use std::{
 };
 
 pub const VERSION: u32 = 1;
-const DOCUMENT_BYTES: u64 = 512_000_000;
-const CSV_BYTES: usize = 16 * 1024 * 1024;
 const CSV_CELL_BYTES: usize = 1024 * 1024;
-const CSV_CELLS: usize = 250_000;
-const RESULT_BYTES: u64 = 96 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -136,7 +132,7 @@ pub enum Event {
     },
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Unit {
     pub location: String,
     pub value: String,
@@ -193,15 +189,8 @@ impl ExtractionJob {
     pub fn extract(self, message: Option<Vec<u8>>) -> Result<()> {
         let result = match self.input {
             ExtractionInput::Document { path, format } => {
-                let max = if format == "csv" {
-                    CSV_BYTES as u64
-                } else {
-                    DOCUMENT_BYTES
-                };
-                let input = File::open(path)?;
-                let extraction = match read_bounded(input, max) {
-                    Ok(Some(input)) => document_projection(&format, &input, self.pdfium.as_deref()),
-                    Ok(None) => Extraction::with_status(Status::Limit),
+                let extraction = match fs::read(path) {
+                    Ok(input) => document_projection(&format, &input, self.pdfium.as_deref()),
                     Err(_) => Extraction::with_status(Status::Unreadable),
                 };
                 ExtractionResult::Document { extraction }
@@ -220,35 +209,10 @@ impl ExtractionJob {
                 }
             }
         };
-        let mut output = BoundedWriter {
-            file: crate::private_fs::create_file(&self.output)?,
-            remaining: RESULT_BYTES,
-        };
+        let mut output = crate::private_fs::create_file(&self.output)?;
         serde_json::to_writer(&mut output, &result)?;
         output.flush()?;
         Ok(())
-    }
-}
-
-struct BoundedWriter {
-    file: File,
-    remaining: u64,
-}
-
-impl Write for BoundedWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() as u64 > self.remaining {
-            return Err(io::Error::other(
-                "Inventory projection output limit exceeded",
-            ));
-        }
-        let written = self.file.write(bytes)?;
-        self.remaining -= written as u64;
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
     }
 }
 
@@ -353,7 +317,6 @@ pub(crate) fn document_projection(format: &str, input: &[u8], pdfium: Option<&Pa
 /// UTF-8 comma CSV with quoted newlines, doubled quotes and stable positions.
 /// A short record is retained as entered; no padding or formula rewriting.
 fn csv(input: &[u8]) -> Result<Extraction> {
-    ensure!(input.len() <= CSV_BYTES, "ESTATE_CSV_LIMIT");
     let input = std::str::from_utf8(input)?
         .trim_start_matches('\u{feff}')
         .as_bytes();
@@ -416,7 +379,6 @@ fn csv(input: &[u8]) -> Result<Extraction> {
 }
 
 fn csv_cell(result: &mut Extraction, row: usize, col: usize, value: String) -> Result<()> {
-    ensure!(result.units.len() < CSV_CELLS, "ESTATE_CSV_LIMIT");
     result.add(format!("csv/row/{row}/cell/{col}"), value);
     Ok(())
 }
@@ -472,10 +434,6 @@ impl Projector {
         crate::worker::run_estate(&self.worker, job, message, check)?;
         check()?;
         let file = File::open(output)?;
-        ensure!(
-            file.metadata()?.len() <= RESULT_BYTES,
-            "Inventory projection output limit exceeded"
-        );
         Ok(serde_json::from_reader(BufReader::new(file))?)
     }
 
@@ -490,29 +448,17 @@ impl Projector {
         if status != Status::Extracted {
             return Ok(Extraction::with_status(status));
         }
-        let max = if format == "csv" {
-            CSV_BYTES as u64
-        } else {
-            DOCUMENT_BYTES
-        };
-        if source.metadata()?.len() > max {
-            return Ok(Extraction::with_status(Status::Limit));
-        }
+        crate::private_fs::require_space(&self.scratch, source.metadata()?.len())?;
         let staging = tempfile::tempdir_in(&self.scratch)?;
         let path = staging.path().join("source");
         {
             let mut output = crate::private_fs::create_file(&path)?;
             let mut buffer = [0; 64 * 1024];
-            let mut copied = 0u64;
             loop {
                 check()?;
                 let count = source.read(&mut buffer)?;
                 if count == 0 {
                     break;
-                }
-                copied += count as u64;
-                if copied > max {
-                    return Ok(Extraction::with_status(Status::Limit));
                 }
                 output.write_all(&buffer[..count])?;
             }
@@ -1736,10 +1682,10 @@ mod tests {
             document_projection("csv", &oversized, None).status,
             Status::Limit
         );
-        let oversized = vec![b','; CSV_CELLS + 1];
+        let oversized = vec![b','; 250_001];
         assert_eq!(
             document_projection("csv", &oversized, None).status,
-            Status::Limit
+            Status::Extracted
         );
     }
 

@@ -317,10 +317,8 @@ pub(crate) fn commit(
 pub(crate) fn check_selection(inputs: &EstateReviewInputs) -> Result<()> {
     let ids = &inputs.selection.item_ids;
     ensure!(
-        !ids.is_empty()
-            && ids.len() <= crate::estate_pack::MAX_ITEMS
-            && ids.iter().all(|id| *id > 0),
-        "Choose eligible inventory items within the review limit"
+        !ids.is_empty() && ids.iter().all(|id| *id > 0),
+        "Choose eligible inventory items"
     );
     if let SampleChoice::Standalone { item_id, .. } = inputs.sample_choice {
         ensure!(ids.contains(&item_id), ListingError::StaleGeneration);

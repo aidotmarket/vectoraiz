@@ -40,9 +40,6 @@ const XM: &str = "http://schemas.microsoft.com/office/excel/2006/main";
 const MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 const P14: &str = "http://schemas.microsoft.com/office/powerpoint/2010/main";
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
-pub const MAX_BYTES: u64 = 512 * 1024 * 1024;
-pub const MAX_VALUES: usize = 5_000_000;
-pub const MAX_PARTS: usize = 10_000;
 pub use chart_sources::ChartSources;
 
 pub const ALLOWLIST_VERSION: u32 = 5;
@@ -97,11 +94,6 @@ impl Report {
         content: bool,
         warning: bool,
     ) -> Result<()> {
-        ensure!(
-            self.inventory.len() < MAX_VALUES,
-            "OFFICE_INVENTORY_LIMIT_EXCEEDED at {location}: {} / {MAX_VALUES}",
-            self.inventory.len() + 1
-        );
         self.inventory.push(Value {
             location,
             kind: kind.into(),
@@ -217,7 +209,6 @@ fn parse_with_report(bytes: &[u8], part: &str, report: &mut Report) -> Result<No
     let mut locations: Vec<String> = vec![];
     let mut sibling_counts = vec![BTreeMap::<(String, String), usize>::new()];
     let mut root = None;
-    let mut count = 0;
     fn attach(n: Node, stack: &mut [Node], root: &mut Option<Node>) -> Result<()> {
         if let Some(parent) = stack.last_mut() {
             parent.children.push(n);
@@ -230,10 +221,9 @@ fn parse_with_report(bytes: &[u8], part: &str, report: &mut Report) -> Result<No
         let ev = reader.read_event()?;
         match ev {
             Event::Start(ref e) | Event::Empty(ref e) => {
-                count += 1;
                 ensure!(
-                    count <= MAX_VALUES && stack.len() < 128,
-                    "OFFICE_XML_LIMIT_EXCEEDED at {part}: {count} nodes / {} depth",
+                    stack.len() < 128,
+                    "OFFICE_XML_LIMIT_EXCEEDED at {part}: {} depth",
                     stack.len()
                 );
                 let (ns, local) = reader.resolve_element(e.name());
@@ -943,8 +933,8 @@ fn inspect_formulas(root: &Node, part: &str, report: &mut Report) -> Result<()> 
                 ensure!(
                     b.0 >= a.0
                         && b.1 >= a.1
-                        && (b.0 - a.0 + 1) * (b.1 - a.1 + 1) <= MAX_VALUES as i64,
-                    "array formula range exceeds Office inventory limit at {part}"
+                        && (b.0 - a.0 + 1) * (b.1 - a.1 + 1) <= cached.len() as i64,
+                    "array formula range exceeds cached cells at {part}"
                 );
                 for row in a.1..=b.1 {
                     for col in a.0..=b.0 {
@@ -1869,18 +1859,9 @@ fn read_package(input: &[u8]) -> Result<(BTreeMap<String, Vec<u8>>, u64)> {
             "truncated Office ZIP directory entry"
         );
         entries += 1;
-        ensure!(
-            entries <= MAX_PARTS,
-            "OFFICE_PART_LIMIT_EXCEEDED: {entries} / {MAX_PARTS}"
-        );
     }
     ensure!(entries == zip.len(), "duplicate Office ZIP member names");
 
-    ensure!(
-        zip.len() <= MAX_PARTS,
-        "OFFICE_PART_LIMIT_EXCEEDED: {} / {MAX_PARTS}",
-        zip.len()
-    );
     let mut parts = BTreeMap::new();
     let mut seen = BTreeSet::new();
     let mut total = 0u64;
@@ -1901,16 +1882,14 @@ fn read_package(input: &[u8]) -> Result<(BTreeMap<String, Vec<u8>>, u64)> {
             continue;
         }
         ensure!(
-            part.size() <= MAX_BYTES,
-            "OFFICE_DOCUMENT_BYTES_EXCEEDED at {name}: {} / {MAX_BYTES}",
-            part.size()
-        );
-        ensure!(
             part.size() <= part.compressed_size().saturating_mul(100),
             "Office expansion ratio exceeds 100:1 at {name}"
         );
         let mut bytes = Vec::new();
-        part.by_ref().take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        let declared = part.size();
+        part.by_ref()
+            .take(declared.saturating_add(1))
+            .read_to_end(&mut bytes)?;
         ensure!(
             bytes.len() as u64 == part.size(),
             "Office declared/actual size mismatch at {name}"
@@ -1918,10 +1897,6 @@ fn read_package(input: &[u8]) -> Result<(BTreeMap<String, Vec<u8>>, u64)> {
         total = total
             .checked_add(bytes.len() as u64)
             .context("Office size overflow")?;
-        ensure!(
-            total <= MAX_BYTES,
-            "OFFICE_DOCUMENT_BYTES_EXCEEDED at {name}: {total} / {MAX_BYTES}"
-        );
         parts.insert(name, bytes);
     }
     Ok((parts, total))
@@ -2076,7 +2051,7 @@ fn filter_media(input: &[u8], name: &str) -> Result<(Vec<u8>, Vec<Removal>)> {
     };
     let mut reader = image::ImageReader::with_format(Cursor::new(&output), format);
     let mut limits = image::Limits::default();
-    limits.max_alloc = Some(256 * 1024 * 1024);
+    limits.max_alloc = None;
     reader.limits(limits);
     reader
         .decode()
@@ -2460,6 +2435,7 @@ pub fn edit_with_chart_sources(
         zip.start_file(
             part,
             zip::write::SimpleFileOptions::default()
+                .large_file(bytes.len() as u64 >= u32::MAX as u64)
                 .compression_method(zip::CompressionMethod::Stored),
         )?;
         zip.write_all(&bytes)?;
@@ -2982,6 +2958,7 @@ fn rebuild_inner(
         zip.start_file(
             part,
             zip::write::SimpleFileOptions::default()
+                .large_file(bytes.len() as u64 >= u32::MAX as u64)
                 .compression_method(zip::CompressionMethod::Stored),
         )?;
         zip.write_all(bytes)?;

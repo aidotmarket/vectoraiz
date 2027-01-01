@@ -352,6 +352,15 @@ fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R>
         .manage(PendingUpdate::default())
         .manage(EstateJobs::default())
         .manage(PiiJobs::default())
+        .on_window_event(|window, event| {
+            use tauri::Manager;
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                let roots = paths.iter().filter_map(|path| {
+                    vz_core::estate_inventory::canonicalize_user_root(path).ok()
+                }).collect::<Vec<_>>();
+                window.state::<PiiJobs>().remember(&roots);
+            }
+        })
         .plugin(tauri_plugin_updater::Builder::new().build());
     #[cfg(feature = "smoke-test")]
     let builder = builder.on_page_load(|webview, payload| {

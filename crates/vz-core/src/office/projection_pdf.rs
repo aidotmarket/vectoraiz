@@ -5,6 +5,8 @@ use super::*;
 use lopdf::{Document, Object};
 use pdfium_render::prelude::*;
 use std::io::Read;
+// Bound repeated PDF stream decoding and recursive form expansion.
+const DOCUMENT_BYTES: u64 = 512_000_000;
 static PDFIUM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub(super) fn extract(
@@ -50,11 +52,6 @@ pub(super) fn extract(
             .text()
             .with_context(|| format!("PROJECTION_PDF_PAGE_UNREADABLE at {at}"))?;
         let chars = text.chars();
-        ensure!(
-            chars.len() <= MAX_VALUES,
-            "PROJECTION_INVENTORY_LIMIT_EXCEEDED at {at}: {} / {MAX_VALUES}",
-            chars.len()
-        );
         let mut segments: Vec<(bool, bool, String)> = Vec::new();
         for j in 0..chars.len() {
             let character = chars.get(j)?;
@@ -151,11 +148,6 @@ fn metadata_document(
     out: &mut Projection,
 ) -> Result<(Document, usize, BTreeSet<usize>)> {
     ensure!(
-        input.len() as u64 <= PART_BYTES,
-        "PROJECTION_PART_BYTES_EXCEEDED at pdf: {} / {PART_BYTES}",
-        input.len()
-    );
-    ensure!(
         input.starts_with(b"%PDF-"),
         "PROJECTION_PDF_MALFORMED: header"
     );
@@ -225,11 +217,6 @@ fn metadata_document(
     }
     let doc = loaded.context("PROJECTION_PDF_MALFORMED: metadata graph")?;
     ensure!(!doc.is_encrypted(), "PROJECTION_PDF_ENCRYPTED");
-    ensure!(
-        doc.objects.len() <= 10_000,
-        "PROJECTION_PART_COUNT_EXCEEDED at pdf: {} / 10000",
-        doc.objects.len()
-    );
     // lopdf skips malformed objects; require every live xref object instead.
     let mut referenced = BTreeSet::new();
     for object in doc
@@ -320,11 +307,6 @@ fn metadata_document(
                 stream.content.len() as u64
             };
             out.expanded_bytes += decoded;
-            ensure!(
-                out.expanded_bytes <= DOCUMENT_BYTES,
-                "PROJECTION_DOCUMENT_BYTES_EXCEEDED at {at}: {} / {DOCUMENT_BYTES}",
-                out.expanded_bytes
-            );
         }
     }
     ensure!(
@@ -470,12 +452,6 @@ fn decoded_size(stream: &lopdf::Stream, at: &str) -> Result<u64> {
     for (index, filter) in filters.iter().enumerate() {
         match *filter {
             b"ASCII85Decode" if index == 0 => {
-                // ASCII85 'z' expands one byte into four; bound the worst case
-                // before calling the library's non-streaming decoder.
-                ensure!(
-                    (encoded.len() as u64).saturating_mul(4) <= PART_BYTES,
-                    "PROJECTION_PART_BYTES_EXCEEDED at {at}: ASCII85"
-                );
                 let ascii = lopdf::Stream::new(
                     lopdf::dictionary! {"Filter" => "ASCII85Decode"},
                     encoded.to_vec(),
@@ -514,12 +490,14 @@ fn decoded_size(stream: &lopdf::Stream, at: &str) -> Result<u64> {
                         );
                     }
                 }
-                let mut decoder = flate2::read::ZlibDecoder::new(encoded).take(PART_BYTES + 1);
+                let max = (stream.content.len() as u64).saturating_mul(crate::parsers::MAX_RATIO);
+                let mut decoder =
+                    flate2::read::ZlibDecoder::new(encoded).take(max.saturating_add(1));
                 let decoded = std::io::copy(&mut decoder, &mut std::io::sink())
                     .with_context(|| format!("PROJECTION_PDF_MALFORMED at {at}: FlateDecode"))?;
                 ensure!(
-                    decoded <= PART_BYTES,
-                    "PROJECTION_PART_BYTES_EXCEEDED at {at}: {decoded} / {PART_BYTES}"
+                    decoded <= max,
+                    "PROJECTION_EXPANSION_RATIO_EXCEEDED at {at}: decoded PDF stream (100:1)"
                 );
                 return Ok(decoded);
             }
@@ -533,10 +511,6 @@ fn decoded_size(stream: &lopdf::Stream, at: &str) -> Result<u64> {
     } else {
         intermediate.len()
     } as u64;
-    ensure!(
-        decoded <= PART_BYTES,
-        "PROJECTION_PART_BYTES_EXCEEDED at {at}: {decoded} / {PART_BYTES}"
-    );
     Ok(decoded)
 }
 
@@ -945,7 +919,6 @@ fn guarded_content(
                     .receipts
                     .get(&id)
                     .context("PROJECTION_PDF_STREAM_UNACCOUNTED")?;
-                ensure!(size <= PART_BYTES, "PROJECTION_PART_BYTES_EXCEEDED");
                 if !validation.consumed.insert(id) {
                     validation.expanded_bytes = validation.expanded_bytes.saturating_add(size);
                 }
@@ -1812,10 +1785,6 @@ fn guard_object_stream(
                     state.0 += size;
                     state.3 += stream.content.len() as u64;
                     ensure!(
-                        state.0 <= DOCUMENT_BYTES,
-                        "PROJECTION_DOCUMENT_BYTES_EXCEEDED: structural streams"
-                    );
-                    ensure!(
                         state.0 <= state.1.saturating_mul(100),
                         "PROJECTION_EXPANSION_RATIO_EXCEEDED: structural streams (100:1)"
                     );
@@ -1945,10 +1914,6 @@ fn preflight_structural_streams(input: &[u8]) -> Result<(u64, u64)> {
             let stream = lopdf::Stream::new(dict.clone(), input[pos..end].to_vec());
             encoded += stream.content.len() as u64;
             expanded += decoded_size(&stream, "pdf/xref-preflight")?;
-            ensure!(
-                expanded <= DOCUMENT_BYTES,
-                "PROJECTION_DOCUMENT_BYTES_EXCEEDED: xref streams"
-            );
             ensure!(
                 expanded <= (input.len() as u64).saturating_mul(100),
                 "PROJECTION_EXPANSION_RATIO_EXCEEDED: xref streams (100:1)"

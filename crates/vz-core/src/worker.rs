@@ -108,30 +108,35 @@ fn run_estate_scan_supervised(
         )),
         "Estate scanner requires the offline Apple Silicon worker"
     );
-    let request = EstateScanRequest { estate_scan: job };
-    let mut frame = Vec::new();
-    write_frame(&mut frame, &request)?;
-    let (output, peak): (WorkerResult, _) = supervise(
-        command(worker),
-        Supervision {
-            memory_bytes: MEMORY_BYTES,
-            watchdog_bytes: MEMORY_BYTES,
-            office_label: Some("estate scan"),
-            projection: true,
-            estate_scan: true,
-        },
-        move |writer| Ok(writer.write_all(&frame)?),
-        Duration::from_secs(120),
-        true,
-        check,
-        group_sample,
-    )?;
-    match output {
-        WorkerResult::Complete(output) => request.estate_scan.checked_result(output, peak),
-        WorkerResult::RuntimeUnavailable => bail!("ESTATE_SCAN_RUNTIME_UNAVAILABLE"),
-        WorkerResult::MemoryLimit => bail!("ESTATE_SCAN_MEMORY_LIMIT"),
-        WorkerResult::InvalidOutput => bail!("ESTATE_SCAN_INVALID_OUTPUT"),
-    }
+    let mut batches = job.batches();
+    job.finish_results(|| {
+        let batch = batches.next().context("Incomplete scanner output")?;
+        check()?;
+        let request = EstateScanRequest { estate_scan: batch };
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &request)?;
+        let (output, peak): (WorkerResult, _) = supervise(
+            command(worker),
+            Supervision {
+                memory_bytes: MEMORY_BYTES,
+                watchdog_bytes: MEMORY_BYTES,
+                office_label: Some("estate scan"),
+                projection: true,
+                estate_scan: true,
+            },
+            move |writer| Ok(writer.write_all(&frame)?),
+            Duration::from_secs(120),
+            true,
+            &check,
+            &group_sample,
+        )?;
+        match output {
+            WorkerResult::Complete(output) => Ok((request.estate_scan.decode_batch(output)?, peak)),
+            WorkerResult::RuntimeUnavailable => bail!("ESTATE_SCAN_RUNTIME_UNAVAILABLE"),
+            WorkerResult::MemoryLimit => bail!("ESTATE_SCAN_MEMORY_LIMIT"),
+            WorkerResult::InvalidOutput => bail!("ESTATE_SCAN_INVALID_OUTPUT"),
+        }
+    })
 }
 
 pub fn read_estate_message(reader: impl Read) -> Result<Vec<u8>> {

@@ -221,13 +221,10 @@ impl State {
             .transpose()
     }
 
-    /// Read the latest job only for current unindexed candidates. Historical
-    /// folders and already indexed paths never consume the review candidate cap.
     pub fn review_failure_reasons(
         root: &Path,
         candidates: &[PathBuf],
     ) -> Result<std::collections::BTreeMap<PathBuf, String>> {
-        anyhow::ensure!(candidates.len() <= 50_000, "review job path limit");
         let db = Self::review_connection(root)?;
         let mut statement =
             db.prepare("SELECT status,reason FROM jobs WHERE path=?1 ORDER BY id DESC LIMIT 1")?;
@@ -250,15 +247,11 @@ impl State {
     /// Read committed visibility without recovery, lock upgrade or SQLite writes.
     /// The caller must hold the selected index writer fence.
     pub fn review_documents(root: &Path) -> Result<Vec<Document>> {
-        use std::io::Read;
         let db = Self::review_connection(root)?;
         let mut statement = db.prepare("SELECT generation FROM documents ORDER BY doc_id")?;
         let generations = statement
             .query_map([], |r| r.get::<_, String>(0))?
-            .take(50_001)
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        anyhow::ensure!(generations.len() <= 50_000, "review document limit");
-        let mut total = 0usize;
         generations
             .into_iter()
             .map(|generation| {
@@ -272,22 +265,9 @@ impl State {
                 let directory = root.join("generations").join(generation);
                 check_lance_directory(&directory.join("lance"))?;
                 let path = directory.join("document.json");
-                anyhow::ensure!(
-                    std::fs::metadata(&path)?.len() <= 64 * 1024 * 1024,
-                    "review document size limit"
-                );
-                let mut bytes = Vec::new();
-                std::fs::File::open(path)?
-                    .take(64 * 1024 * 1024 + 1)
-                    .read_to_end(&mut bytes)?;
-                total = total
-                    .checked_add(bytes.len())
-                    .context("review document size overflow")?;
-                anyhow::ensure!(
-                    total <= 64 * 1024 * 1024,
-                    "total review document size limit"
-                );
-                Ok(serde_json::from_slice(&bytes)?)
+                Ok(serde_json::from_reader(std::io::BufReader::new(
+                    std::fs::File::open(path)?,
+                ))?)
             })
             .collect()
     }
@@ -1343,13 +1323,13 @@ mod tests {
     }
 
     #[test]
-    fn current_unindexed_candidates_have_a_hard_path_limit() {
+    fn current_unindexed_candidates_can_exceed_fifty_thousand() {
         let root = tempfile::tempdir().unwrap();
         drop(State::open(root.path()).unwrap());
-        let error =
+        let reasons =
             State::review_failure_reasons(root.path(), &vec![PathBuf::from("current"); 50_001])
-                .unwrap_err();
-        assert!(error.to_string().contains("review job path limit"));
+                .unwrap();
+        assert!(reasons.is_empty());
     }
 
     #[test]

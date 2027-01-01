@@ -2,8 +2,6 @@
 //! Private node locations and omission records must never enter the payload.
 use super::*;
 pub const VERSION: u32 = 2;
-const PART_BYTES: u64 = 256_000_000;
-const DOCUMENT_BYTES: u64 = 512_000_000;
 #[path = "projection_html.rs"]
 mod html;
 #[path = "projection_pdf.rs"]
@@ -68,7 +66,6 @@ impl Projection {
         }
     }
     fn drop_at(&mut self, category: &str, location: &str) -> Result<()> {
-        self.limit()?;
         *self
             .drops
             .get_mut(category)
@@ -76,15 +73,7 @@ impl Projection {
         self.omissions.push((location.into(), category.into()));
         Ok(())
     }
-    fn limit(&self) -> Result<()> {
-        ensure!(
-            self.nodes.len() + self.omissions.len() < MAX_VALUES,
-            "PROJECTION_INVENTORY_LIMIT_EXCEEDED: 5000000"
-        );
-        Ok(())
-    }
     fn add(&mut self, location: &str, kind: &str, text: String, hidden: bool) -> Result<()> {
-        self.limit()?;
         if !text.is_empty() {
             self.nodes.push(ProjectionNode {
                 location: location.into(),
@@ -156,11 +145,6 @@ fn extract_profile(
     library: Option<&std::path::Path>,
     estate: bool,
 ) -> Result<(Projection, bool)> {
-    ensure!(
-        input.len() as u64 <= DOCUMENT_BYTES,
-        "PROJECTION_INPUT_BYTES_EXCEEDED: {} / {DOCUMENT_BYTES}",
-        input.len()
-    );
     let mut out = Projection::new();
     let mut needs_ocr = false;
     if ["html", "htm"].contains(&kind) {
@@ -185,30 +169,7 @@ fn extract_profile(
             "PROJECTION_FORMAT_UNSUPPORTED: {kind}; exclude this document"
         );
         // Reuse only bounded container/XML decoding, never the originals serializer.
-        // Preflight tighter ingestion limits before allocating any expanded part.
-        let mut zip = zip::ZipArchive::new(Cursor::new(input))?;
-        let mut declared = 0u64;
-        for i in 0..zip.len() {
-            let p = zip.by_index(i)?;
-            declared = declared
-                .checked_add(p.size())
-                .context("projection size overflow")?;
-            ensure!(
-                declared <= DOCUMENT_BYTES,
-                "PROJECTION_DOCUMENT_BYTES_EXCEEDED: {declared} / {DOCUMENT_BYTES}"
-            );
-            ensure!(
-                p.size() <= PART_BYTES,
-                "PROJECTION_PART_BYTES_EXCEEDED at {}: {} / {PART_BYTES}",
-                p.name(),
-                p.size()
-            );
-        }
         let (parts, expanded) = read_package(input)?;
-        ensure!(
-            expanded <= DOCUMENT_BYTES,
-            "PROJECTION_DOCUMENT_BYTES_EXCEEDED: {expanded} / {DOCUMENT_BYTES}"
-        );
         out.expanded_bytes = expanded;
         out.parts = parts.len();
         let main = match kind {

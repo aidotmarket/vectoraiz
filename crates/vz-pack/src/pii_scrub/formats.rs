@@ -10,6 +10,7 @@ use parquet::arrow::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::{Read, Seek, Write},
     sync::Arc,
 };
 use vz_core::{office, pipeline::sha256};
@@ -34,7 +35,6 @@ pub fn supported(kind: &str) -> bool {
 impl Pass<'_> {
     pub fn process(&mut self, data: Vec<u8>) -> Result<Vec<u8>> {
         match self.kind {
-            "csv" => self.csv(&data),
             "parquet" => self.parquet(data),
             "docx" | "xlsx" | "pptx" => self.office(&data),
             "eml" => self.mail(&data),
@@ -56,13 +56,16 @@ impl Pass<'_> {
                 let decoded = if self.kind == "txt" {
                     text.to_owned()
                 } else {
-                    decode_entities(text)
+                    markdown_text(text)
                 };
                 let clean = self.text(&decoded, "body", None, None);
                 Ok(if self.kind == "txt" {
                     clean
                 } else {
-                    clean.replace('&', "&amp;")
+                    clean
+                        .replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;")
                 }
                 .into_bytes())
             }
@@ -93,8 +96,7 @@ impl Pass<'_> {
         Ok(columns)
     }
 
-    fn csv(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-        let delimiter = delimiter(data)?;
+    pub fn csv(&mut self, data: impl Read, delimiter: u8, output: impl Write) -> Result<()> {
         let mut reader = csv::ReaderBuilder::new()
             .delimiter(delimiter)
             .from_reader(data);
@@ -106,11 +108,14 @@ impl Pass<'_> {
         let columns = self.columns(&names)?;
         let mut writer = csv::WriterBuilder::new()
             .delimiter(delimiter)
-            .from_writer(Vec::new());
+            .from_writer(output);
         writer.write_record(columns.iter().map(|col| &col.heading))?;
         for (row, record) in reader.records().enumerate() {
             check(self.cancel)?;
-            let record = record?;
+            let record = record.map_err(|error| match error.kind() {
+                csv::ErrorKind::UnequalLengths { .. } => anyhow::anyhow!(MALFORMED),
+                _ => error.into(),
+            })?;
             let values = columns
                 .iter()
                 .map(|col| {
@@ -130,7 +135,7 @@ impl Pass<'_> {
             writer.write_record(values)?;
         }
         writer.flush()?;
-        Ok(writer.into_inner()?)
+        Ok(())
     }
 
     fn parquet(&mut self, data: Vec<u8>) -> Result<Vec<u8>> {
@@ -356,9 +361,9 @@ impl Pass<'_> {
                 continue;
             };
             ensure!(
-                !item.location.contains("/media/")
-                    && !item.location.ends_with("/@hidden")
-                    && !(item.location.ends_with("}hidden") && matches!(value, "1" | "true")),
+                !(item.location.contains("/media/")
+                    || item.location.ends_with("/@hidden")
+                    || item.location.ends_with("}hidden") && matches!(value, "1" | "true")),
                 "Unsupported Office carrier"
             );
             if grouped.contains(&i) || value.is_empty() {
@@ -466,61 +471,58 @@ impl Pass<'_> {
 }
 
 const XLSX_DROP: &str = "Office XLSX skipped because column deletion is unsupported.";
+const MALFORMED: &str = "CSV skipped because a record width differs from the header.";
 const AMBIGUOUS: &str = "CSV skipped because the delimiter is ambiguous.";
 
 pub(super) fn warning(error: &anyhow::Error) -> Option<&'static str> {
-    [XLSX_DROP, AMBIGUOUS]
+    [XLSX_DROP, AMBIGUOUS, MALFORMED]
         .into_iter()
         .find(|msg| error.to_string() == *msg)
 }
 
-pub(super) fn delimiter(data: &[u8]) -> Result<u8> {
+pub(super) fn delimiter(mut data: impl Read + Seek) -> Result<u8> {
     let mut matched = Vec::new();
     for separator in [b',', b';', b'\t'] {
+        data.rewind()?;
         let mut reader = csv::ReaderBuilder::new()
             .delimiter(separator)
-            .from_reader(data);
-        if reader.headers().is_ok_and(|header| header.len() > 1)
-            && reader.records().take(20).all(|row| row.is_ok())
-        {
+            .from_reader(&mut data);
+        if reader.headers()?.len() > 1 {
             matched.push(separator);
         }
     }
     ensure!(matched.len() <= 1, AMBIGUOUS);
-    if matched.is_empty() {
-        let header = data.split(|&b| b == b'\n').next().unwrap_or_default();
-        let separators = [b',', b';', b'\t']
-            .into_iter()
-            .filter(|b| header.contains(b))
-            .count();
-        ensure!(separators < 2, AMBIGUOUS);
-    }
+    data.rewind()?;
     Ok(matched.first().copied().unwrap_or(b','))
 }
 
-fn decode_entities(text: &str) -> String {
-    static ENTITY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[a-zA-Z]+);").unwrap()
-    });
-    ENTITY
-        .replace_all(text, |caps: &regex::Captures| {
-            let entity = &caps[0];
-            let name = &entity[1..entity.len() - 1];
-            match name {
-                "commat" => "@".into(),
-                "period" => ".".into(),
-                "nbsp" => " ".into(),
-                "colon" => ":".into(),
-                "sol" => "/".into(),
-                "plus" => "+".into(),
-                "hyphen" => "-".into(),
-                "lowbar" => "_".into(),
-                _ => quick_xml::escape::unescape(entity)
-                    .map(|s| s.into_owned())
-                    .unwrap_or_else(|_| entity.into()),
+fn markdown_text(text: &str) -> String {
+    use pulldown_cmark::{Event, Options, Parser, TagEnd};
+    // Parse escapes and entities once. Join adjacent visible runs so inline
+    // emphasis, links and code spans cannot split a single identifier.
+    let mut plain = String::new();
+    let mut boundary = false;
+    for event in Parser::new_ext(text, Options::ENABLE_STRIKETHROUGH) {
+        match event {
+            Event::Text(value) | Event::Code(value) | Event::Html(value) => {
+                if boundary && !plain.is_empty() && !plain.ends_with('\n') {
+                    plain.push('\n');
+                }
+                boundary = false;
+                plain.push_str(&value);
             }
-        })
-        .into_owned()
+            Event::SoftBreak | Event::HardBreak => plain.push('\n'),
+            Event::End(
+                TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::CodeBlock,
+            )
+            | Event::Rule => boundary = true,
+            _ => {}
+        }
+    }
+    if text.ends_with('\n') && !plain.ends_with('\n') {
+        plain.push('\n');
+    }
+    plain
 }
 
 pub(super) fn visible(html: &str) -> String {

@@ -149,6 +149,7 @@ struct Pass<'a> {
     hints: BTreeMap<usize, Kind>,
     verify: bool,
     leaks: u64,
+    leak_column: Option<usize>,
     samples: usize,
 }
 
@@ -172,8 +173,28 @@ impl<'a> Pass<'a> {
             hints: BTreeMap::new(),
             verify: false,
             leaks: 0,
+            leak_column: None,
             samples,
         }
+    }
+
+    fn process_source(&mut self, source: &Source, mut output: impl std::io::Write) -> Result<()> {
+        if self.kind == "csv" {
+            let mut file = source.open()?;
+            use sha2::Digest;
+            let separator = formats::delimiter(&mut file)?;
+            let mut reader = scope::HashReader {
+                file,
+                cancel: self.cancel,
+                hash: sha2::Sha256::new(),
+            };
+            self.csv(&mut reader, separator, &mut output)?;
+            source.verify(&format!("{:x}", reader.hash.finalize()))?;
+        } else {
+            let bytes = self.process(source.read(self.cancel)?)?;
+            output.write_all(&bytes)?;
+        }
+        Ok(())
     }
 
     fn text(
@@ -188,6 +209,7 @@ impl<'a> Pass<'a> {
             .replace(value, hint, self.verify, |kind, before, after| {
                 if self.verify {
                     self.leaks += 1;
+                    self.leak_column = self.leak_column.or(column);
                     return;
                 }
                 *preview.entity_counts.entry(kind.into()).or_default() += 1;
@@ -288,6 +310,7 @@ pub struct Prepared {
     scope: Scope,
     policy: PiiScrubPolicy,
     manifest: String,
+    required_bytes: u64,
     pub preview: PiiScrubPreview,
 }
 
@@ -297,9 +320,19 @@ pub fn preview(
     policy: PiiScrubPolicy,
     private: &[PathBuf],
 ) -> Result<Prepared> {
-    let cancel = AtomicBool::new(false);
+    preview_cancellable(roots, output, policy, private, &AtomicBool::new(false))
+}
+
+pub fn preview_cancellable(
+    roots: &[PathBuf],
+    output: &Path,
+    policy: PiiScrubPolicy,
+    private: &[PathBuf],
+    cancel: &AtomicBool,
+) -> Result<Prepared> {
+    check(cancel)?;
     let mut scope = Scope::new(roots, output, private)?;
-    scope.discover(&policy, &cancel)?;
+    scope.discover(&policy, cancel)?;
     let mut preview = PiiScrubPreview {
         preview_id: uuid::Uuid::new_v4().to_string(),
         resolved_source_roots: scope
@@ -312,38 +345,41 @@ pub fn preview(
         warnings: scope.warnings.clone(),
         ..Default::default()
     };
-    let mut detector = Detector::new(&policy)?;
+    let mut detector = Detector::new(&policy).map_err(|_| anyhow::anyhow!("invalid_policy"))?;
     let mut labels = BTreeSet::new();
+    let mut required_bytes = 0u64;
     for source in &scope.sources {
-        if !formats::supported(&source.kind) {
-            preview.files_skipped += 1;
-            preview.warnings.push(skipped(&source.kind, None));
-            continue;
-        }
+        check(cancel)?;
         ensure!(
             labels.insert(source.label.to_lowercase()),
-            "Duplicate output names. Enable filename neutralization."
+            "duplicate_output_names"
         );
         let mut pass = Pass::new(
             &mut detector,
             &policy,
             source,
-            &cancel,
+            cancel,
             500 - preview.sample_diffs.len(),
         );
-        if let Err(error) = source.read().and_then(|data| pass.process(data)) {
+        let mut output = job::Output::new(std::io::sink());
+        if let Err(error) = pass.process_source(source, &mut output) {
             preview.files_skipped += 1;
             preview.warnings.push(skipped(&source.kind, Some(&error)));
             continue;
         }
+        required_bytes = required_bytes
+            .checked_add(output.size)
+            .ok_or_else(|| anyhow::anyhow!("insufficient_disk_space"))?;
         pass.merge(&mut preview);
         preview.files_scanned += 1;
     }
+    check(cancel)?;
     let manifest = scope.manifest()?;
     Ok(Prepared {
         scope,
         policy,
         manifest,
+        required_bytes,
         preview,
     })
 }

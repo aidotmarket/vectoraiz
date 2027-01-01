@@ -324,7 +324,22 @@ fn pii_scrub_office_rebuilds_all_three_formats() {
         )
         .unwrap()
         .0;
-        fs::write(input.join(name), planted).unwrap();
+        fs::write(input.join(&name), planted).unwrap();
+        let preview = file_preview(
+            &input,
+            std::slice::from_ref(&input),
+            &[],
+            Some(&input.join(name)),
+            None,
+            None,
+            0,
+            100,
+        );
+        assert_eq!(
+            preview["kind"],
+            if kind == "xlsx" { "table" } else { "text" },
+            "{kind}"
+        );
     }
     let plan = preview(&[input], &output, Default::default(), &[]).unwrap();
     assert_eq!(plan.preview.files_scanned, 3, "{:?}", plan.preview.warnings);
@@ -379,6 +394,7 @@ fn pii_scrub_adjacent_numbers_and_boundaries() {
         "12345678.90",
         "1 234 567",
         "std::io::Read",
+        "a::b",
         "4111 1111 1111 1112",
         "123456783",
     ] {
@@ -598,7 +614,10 @@ fn pii_scrub_numeric_parquet_keeps_measurements_and_nulls() {
         ),
         (
             "weight",
-            Arc::new(Float64Array::from(vec![Some(3.1415926535), None])),
+            Arc::new(Float64Array::from(vec![
+                Some("3.1415926535".parse::<f64>().unwrap()),
+                None,
+            ])),
         ),
         (
             "keep",
@@ -883,6 +902,10 @@ fn pii_scrub_readback_checks_raw_values_even_without_a_hint() {
     assert!(result.remaining_leaks_count > 0);
     assert!(!output.exists());
     assert!(!serde_json::to_string(&result).unwrap().contains("Jane Doe"));
+    assert_eq!(
+        result.error.as_deref(),
+        Some("readback_failed: dataset-000001, column 2")
+    );
     run(prepare(PiiScrubPolicy {
         column_actions: BTreeMap::from([("Details".into(), Action::Keep)]),
         ..Default::default()
@@ -928,4 +951,204 @@ fn pii_scrub_access_errors_are_actionable_and_sanitized() {
     let error =
         open_preview_source(&input.join("link"), std::slice::from_ref(&input), &[]).unwrap_err();
     assert_eq!(access_error(&error), "symlink_skipped");
+}
+
+#[test]
+fn pii_scrub_council_numeric_cases() {
+    let mut detector = Detector::new(&PiiScrubPolicy {
+        mode: Mode::CategoryTags,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut replace = |value: &str| detector.replace(value, None, false, |_, _, _| {});
+    for prefix in [
+        "12/27 ",
+        "CVV 123 ",
+        "Qty 2 ",
+        "1 2 3 4 5 6 ",
+        "415 555 ",
+        "123 45 ",
+    ] {
+        let input = format!("{prefix}4111 1111 1111 1111");
+        assert!(replace(&input).ends_with("[CARD]"), "{input}");
+    }
+    for value in ["12-4111-1111-1111-1111", "(4111111111111111)"] {
+        assert!(replace(value).ends_with("[CARD]"), "{value}");
+    }
+    for value in [
+        "415.555.0182",
+        "Phone: 415.555.0182",
+        "Tel: 01.23.45.67.89",
+        "+1 415.555.0182",
+        "06-12345678",
+        "Telefoon: 06-12345678",
+        "020-1234567",
+        "020 7946 0958",
+        "07911 123456",
+        "030 901820",
+        "phone number: 4155550182",
+        "+12345678.90",
+        "(12345678.90)",
+    ] {
+        assert!(replace(value).ends_with("[PHONE]"), "{value}");
+    }
+    for label in [
+        "tel",
+        "telephone",
+        "phone",
+        "phone number",
+        "mobile",
+        "telefoon",
+        "mobiel",
+        "tél",
+        "fax",
+    ] {
+        assert_eq!(
+            replace(&format!("{label}: 12345678.90")),
+            format!("{label}: [PHONE]")
+        );
+    }
+}
+
+#[test]
+fn pii_scrub_readback_word_boundaries() {
+    let mut detector = Detector::new(&Default::default()).unwrap();
+    for raw in [
+        "Mark", "May", "1011", "Li", "none", "-", "/", "Jane Doe", "Robert",
+    ] {
+        detector.replace(raw, Some(detect::PERSON), false, |_, _, _| {});
+    }
+    detector.prepare_readback().unwrap();
+    for value in [
+        "Marketing",
+        "report for May",
+        "9101142",
+        "Library",
+        "none of the above",
+        "A/B",
+        "A-B",
+        "Robertson",
+    ] {
+        assert!(!detector.matches(value), "{value}");
+    }
+    for value in ["Mark", "Li", "Jane Doe", "report for Robert"] {
+        assert!(detector.matches(value), "{value}");
+    }
+}
+
+#[test]
+fn pii_scrub_escaped_markdown_and_malformed_csv() {
+    let (_dir, input, output) = fixture();
+    fs::write(
+        input.join("a.md"),
+        r"jane\@example.org ja**ne**@example.org ja[ne](https://example.org)@example.org &lt;script&gt; &amp;",
+    )
+    .unwrap();
+    for (name, sep) in [("b.csv", ';'), ("c.csv", '\t')] {
+        fs::write(input.join(name), format!("Name{sep}Amount\nJane Doe\n")).unwrap();
+    }
+    let plan = preview(&[input], &output, Default::default(), &[]).unwrap();
+    assert_eq!(plan.preview.files_skipped, 2);
+    assert!(plan
+        .preview
+        .warnings
+        .iter()
+        .any(|w| w.contains("record width")));
+    run(plan);
+    assert_eq!(
+        fs::read_to_string(output.join("dataset-000001.md")).unwrap(),
+        "[EMAIL_001] [EMAIL_001] [EMAIL_001] &lt;script&gt; &amp;"
+    );
+}
+
+#[test]
+fn pii_scrub_streamed_preview_and_multipart_body() {
+    let (_dir, input, _) = fixture();
+    let show = |name: &str| {
+        file_preview(
+            &input,
+            std::slice::from_ref(&input),
+            &[],
+            Some(&input.join(name)),
+            None,
+            None,
+            0,
+            200,
+        )
+    };
+    let path = input.join("huge.txt");
+    fs::write(&path, "first").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_len(80 * 1024 * 1024)
+        .unwrap();
+    assert!(show("huge.txt")["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("first"));
+    fs::write(input.join("wide.csv"), format!("{}x\n", ",".repeat(9999))).unwrap();
+    assert_eq!(show("wide.csv")["kind"], "none");
+    fs::write(
+        input.join("dense.csv"),
+        format!("Name,Text\nA,{}\n", "x".repeat(90_000)),
+    )
+    .unwrap();
+    let dense = show("dense.csv");
+    assert_eq!(dense["kind"], "table");
+    assert!(dense.to_string().chars().count() <= 50_000);
+    fs::write(input.join("mail.eml"), "Content-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\nContent-Type: text/plain\r\n\r\nHello\r\n--a\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=x\r\n\r\nPrivate\r\n--a--\r\n").unwrap();
+    assert_eq!(show("mail.eml")["text"], "Hello");
+}
+
+#[test]
+fn pii_scrub_preview_cancellation_and_error_codes() {
+    let (_dir, input, output) = fixture();
+    let cancelled = preview_cancellable(
+        std::slice::from_ref(&input),
+        &output,
+        Default::default(),
+        &[],
+        &AtomicBool::new(true),
+    );
+    assert_eq!(access_error(&cancelled.err().unwrap()), "cancelled");
+    for folder in ["a", "b"] {
+        fs::create_dir(input.join(folder)).unwrap();
+        fs::write(input.join(folder).join("file.txt"), "test").unwrap();
+    }
+    let duplicates = preview(
+        &[input],
+        &output,
+        PiiScrubPolicy {
+            neutralize_filenames: false,
+            ..Default::default()
+        },
+        &[],
+    );
+    assert_eq!(
+        access_error(&duplicates.err().unwrap()),
+        "duplicate_output_names"
+    );
+    assert_eq!(
+        access_error(
+            &vz_core::private_fs::require_space(output.parent().unwrap(), u64::MAX).unwrap_err()
+        ),
+        "insufficient_disk_space"
+    );
+}
+
+#[test]
+fn pii_scrub_preflight_fails_before_creating_output() {
+    let (_dir, input, output) = fixture();
+    fs::write(input.join("names.csv"), "Name,Text\nJane Doe,ok\n").unwrap();
+    let mut plan = preview(&[input], &output, Default::default(), &[]).unwrap();
+    assert_eq!(
+        plan.required_bytes,
+        "Name,Text\n[PERSON_001],ok\n".len() as u64
+    );
+    plan.required_bytes = u64::MAX;
+    let receipt = plan.run("test".into(), &AtomicBool::new(false), &mut |_| {});
+    assert_eq!(receipt.error.as_deref(), Some("insufficient_disk_space"));
+    assert!(!output.exists());
 }

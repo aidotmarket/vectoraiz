@@ -4,9 +4,7 @@ use std::{fs::File, io::Read};
 
 fn read_bytes(zip: &mut zip::ZipArchive<File>, part: &str) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    zip.by_name(part)?
-        .take(crate::parsers::MAX_PART)
-        .read_to_end(&mut bytes)?;
+    zip.by_name(part)?.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 fn read(zip: &mut zip::ZipArchive<File>, part: &str) -> Result<Node> {

@@ -81,7 +81,6 @@ pub(super) fn pii_resolve_paths<R: Runtime>(
             }
         }
     }
-    app.state::<PiiJobs>().remember(&result.resolved);
     Ok(result)
 }
 
@@ -162,8 +161,12 @@ pub(super) async fn pii_pick_folder<R: Runtime>(
 }
 
 #[tauri::command]
-pub(super) async fn pii_pick_output_folder() -> Result<Option<PathBuf>, String> {
-    Ok(selection(Picker::Output).await?.into_iter().next())
+pub(super) async fn pii_pick_output_folder<R: Runtime>(
+    app: tauri::AppHandle<R>,
+) -> Result<Option<PathBuf>, String> {
+    let roots = selection(Picker::Output).await?;
+    app.state::<PiiJobs>().remember(&roots);
+    Ok(roots.into_iter().next())
 }
 
 #[tauri::command]
@@ -183,26 +186,37 @@ pub(super) async fn pii_scrub_preview<R: Runtime>(
     policy: PiiScrubPolicy,
 ) -> Result<PiiScrubPreview, String> {
     let private = private_paths(&app)?;
-    let prepared = tauri::async_runtime::spawn_blocking(move || {
-        pii_scrub::preview(&source_roots, &output_dir, policy, &private)
-    })
-    .await
-    .map_err(|_| "Preview failed")?
-    .map_err(|error| pii_scrub::access_error(&error))?;
-    let result = prepared.preview.clone();
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let cancel = Arc::new(AtomicBool::new(false));
     let state = app.state::<PiiJobs>();
-    state.remember(
-        &result
-            .resolved_source_roots
-            .iter()
-            .map(PathBuf::from)
-            .collect::<Vec<_>>(),
-    );
-    state.0.lock().unwrap().preview = Some(prepared);
+    {
+        let mut jobs = state.0.lock().unwrap();
+        if jobs.active.is_some() {
+            return Err("scrub_busy".into());
+        }
+        jobs.preview = None;
+        jobs.active = Some((job_id.clone(), cancel.clone()));
+    }
+    let _ = app.emit_to("main", "pii-scrub-preview-started", Started { job_id });
+    let token = cancel.clone();
+    let prepared = tauri::async_runtime::spawn_blocking(move || {
+        pii_scrub::preview_cancellable(&source_roots, &output_dir, policy, &private, &token)
+    })
+    .await;
+    let mut jobs = state.0.lock().unwrap();
+    jobs.active = None;
+    if cancel.load(Ordering::Acquire) {
+        return Err("cancelled".into());
+    }
+    let prepared = prepared
+        .map_err(|_| "preview_failed")?
+        .map_err(|error| pii_scrub::access_error(&error))?;
+    let result = prepared.preview.clone();
+    jobs.preview = Some(prepared);
     Ok(result)
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 pub(super) struct Started {
     job_id: String,
 }
@@ -364,6 +378,34 @@ pub(super) async fn file_preview<R: Runtime>(
 mod tests {
     use super::*;
     use tauri::Listener;
+
+    #[test]
+    fn pii_scrub_worker_resolution_does_not_authorize_preview() {
+        let app = tauri::test::mock_builder()
+            .manage(PiiJobs::default())
+            .build(crate::test_context())
+            .unwrap();
+        let handle = app.handle().clone();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().canonicalize().unwrap().join("unselected.txt");
+        std::fs::write(&file, "fixture").unwrap();
+        let resolved = pii_resolve_paths(handle.clone(), vec![file.clone()]).unwrap();
+        assert_eq!(resolved.resolved, vec![file.clone()]);
+        let show = || {
+            tauri::async_runtime::block_on(file_preview(
+                handle.clone(),
+                Some(file.clone()),
+                None,
+                None,
+                0,
+                100,
+            ))
+            .unwrap()
+        };
+        assert_eq!(show()["kind"], "none");
+        app.state::<PiiJobs>().remember(&resolved.resolved);
+        assert_eq!(show()["text"], "fixture");
+    }
 
     #[test]
     fn pii_scrub_worker_panic_publishes_failure_and_releases_job() {

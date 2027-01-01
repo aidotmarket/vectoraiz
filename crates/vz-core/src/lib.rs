@@ -97,4 +97,4 @@ pub mod credentials;
 
 pub mod office;
 
-pub(crate) mod private_fs;
+pub mod private_fs;

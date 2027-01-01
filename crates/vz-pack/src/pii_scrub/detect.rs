@@ -82,7 +82,7 @@ pub fn column_hint(name: &str) -> Option<Kind> {
     } else if name.contains("phone")
         || name.contains("mobile")
         || name.contains("telephone")
-        || matches!(name, "tel" | "gsm")
+        || matches!(name, "tel" | "gsm" | "telefoon" | "mobiel" | "tél" | "fax")
     {
         Some(PHONE)
     } else if name.contains("iban") {
@@ -347,6 +347,8 @@ impl Detector {
                 reserve(&mut protected, m.range(), None);
             }
         }
+        let groups = GROUP.find_iter(text).collect::<Vec<_>>();
+        cards(text, &groups, &mut protected);
         for captures in SSN.captures_iter(text) {
             let m = captures.get(1).unwrap();
             if national(m.as_str(), true) {
@@ -362,6 +364,10 @@ impl Detector {
                         let boundary = |c: char| c.is_alphanumeric() || matches!(c, '_' | ':');
                         !text[..m.start()].chars().next_back().is_some_and(boundary)
                             && !text[m.end()..].chars().next().is_some_and(boundary)
+                            && (value.matches(':').count() != 2
+                                || value.bytes().any(|b| b.is_ascii_digit())
+                                || value.starts_with("::")
+                                || value.ends_with("::"))
                             && value.parse::<std::net::IpAddr>().is_ok()
                     }
                     ID => national(
@@ -373,14 +379,14 @@ impl Detector {
                 if valid {
                     let range = m.start()..m.start() + value.len();
                     if matches!(*kind, PERSON | ADDRESS | EMAIL) {
-                        label_spans(text, &mut protected, range, *kind);
+                        label_spans(text, &mut protected, range, kind);
                     } else {
                         reserve(&mut protected, range, Some(*kind));
                     }
                 }
             }
         }
-        numbers(text, hint, &mut protected);
+        numbers(text, hint, &groups, &mut protected);
         let mut blocks = Vec::new();
         for pattern in &self.block {
             blocks.extend(pattern.find_iter(text).map(|m| m.range()));
@@ -412,6 +418,9 @@ impl Detector {
             for gap in gaps {
                 let part = &text[gap.clone()];
                 let trimmed = part.trim();
+                if !trimmed.chars().any(char::is_alphanumeric) {
+                    continue;
+                }
                 let start = gap.start + part.len() - part.trim_start().len();
                 reserve(&mut protected, start..start + trimmed.len(), Some(kind));
             }
@@ -434,8 +443,23 @@ impl Detector {
                 );
             }
             if let Some(raw) = &self.readback {
-                for m in raw.find_iter(text) {
-                    reserve(&mut protected, m.range(), Some(TERM));
+                let trimmed = text.trim();
+                if self.originals.contains(trimmed) {
+                    let start = text.len() - text.trim_start().len();
+                    reserve(&mut protected, start..start + trimmed.len(), Some(TERM));
+                }
+                let word = |c: char| c.is_alphanumeric() || c == '_';
+                for m in raw.find_overlapping_iter(text) {
+                    if text[m.range()]
+                        .chars()
+                        .filter(|c| c.is_alphanumeric())
+                        .count()
+                        >= 5
+                        && !text[..m.start()].chars().next_back().is_some_and(word)
+                        && !text[m.end()..].chars().next().is_some_and(word)
+                    {
+                        reserve(&mut protected, m.range(), Some(TERM));
+                    }
                 }
             }
         }
@@ -447,7 +471,9 @@ impl Detector {
             let after = if readback {
                 String::new()
             } else {
-                self.originals.insert(original.to_owned());
+                if original.chars().any(char::is_alphanumeric) {
+                    self.originals.insert(original.to_owned());
+                }
                 self.replacement(kind, original)
             };
             found(kind, original, &after);
@@ -460,17 +486,69 @@ impl Detector {
     }
 }
 
-fn numbers(text: &str, hint: Option<Kind>, spans: &mut BTreeMap<usize, (usize, Option<Kind>)>) {
+static GROUP: LazyLock<Regex> = LazyLock::new(|| regex(r"\+?\(?[0-9]+\)?"));
+
+fn cards(
+    text: &str,
+    groups: &[regex::Match<'_>],
+    spans: &mut BTreeMap<usize, (usize, Option<Kind>)>,
+) {
+    // Prefer a complete four-group card over a coincidental Luhn match
+    // including adjacent quantities, expiry dates or other identifiers.
+    let mut candidates = Vec::new();
+    for (i, first) in groups.iter().enumerate() {
+        let start = first.start();
+        let mut end = start;
+        let mut digits = 0;
+        let mut fours = true;
+        for group in &groups[i..] {
+            if end != start
+                && (!matches!(&text[end..group.start()], " " | "-" | ".")
+                    || group.as_str().starts_with(['+', '('])
+                    || text[..end].ends_with(')'))
+            {
+                break;
+            }
+            let size = group.as_str().bytes().filter(u8::is_ascii_digit).count();
+            digits += size;
+            if digits > 19 {
+                break;
+            }
+            fours &= size == 4;
+            end = group.end();
+            if digits >= 13 && card(&text[start..end]) {
+                let priority = if digits == 16 && (fours || end == first.end()) {
+                    0
+                } else {
+                    1
+                };
+                candidates.push((priority, start, end));
+            }
+        }
+    }
+    candidates.sort_unstable();
+    for (_, start, end) in candidates {
+        reserve(spans, start..end, Some(CARD));
+    }
+}
+
+fn numbers(
+    text: &str,
+    hint: Option<Kind>,
+    groups: &[regex::Match<'_>],
+    spans: &mut BTreeMap<usize, (usize, Option<Kind>)>,
+) {
     static IBAN_START: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)\b[A-Z]{2}[0-9]{2}"));
     static IBAN_BODY: LazyLock<Regex> =
         LazyLock::new(|| regex(r"(?i)^[A-Z]{2}[0-9]{2}(?:[ -]?[A-Z0-9]){11,30}"));
-    static GROUP: LazyLock<Regex> = LazyLock::new(|| regex(r"\+?\(?[0-9]+\)?"));
-    static LABEL: LazyLock<Regex> =
-        LazyLock::new(|| regex(r"(?i)(?:tel(?:ephone)?|phone|mobile)\s*[:=]?\s*$"));
+    static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+        regex(
+            r"(?i)(?:tel(?:ephone)?|phone(?:[ _-]+number)?|mobile|telefoon|mobiel|tél|fax)\s*[:=]?\s*$",
+        )
+    });
     static DATE: LazyLock<Regex> = LazyLock::new(|| {
         regex(r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[ T][0-9]{2}:[0-9]{2}(?::[0-9]{2})?)?\b")
     });
-    static DECIMAL: LazyLock<Regex> = LazyLock::new(|| regex(r"[0-9]+\.[0-9]+"));
     for start in IBAN_START.find_iter(text) {
         let tail = &text[start.start()..];
         if let Some(m) = IBAN_BODY.find(tail) {
@@ -487,10 +565,10 @@ fn numbers(text: &str, hint: Option<Kind>, spans: &mut BTreeMap<usize, (usize, O
         }
     }
     let mut excluded = BTreeMap::new();
-    for m in DATE.find_iter(text).chain(DECIMAL.find_iter(text)) {
+    for m in DATE.find_iter(text) {
         excluded.insert(m.start(), m.end());
     }
-    let groups: Vec<_> = GROUP.find_iter(text).collect();
+    let mut invalid_card_end = 0;
     for (i, first) in groups.iter().enumerate() {
         let start = first.start();
         let mut digits = 0;
@@ -516,15 +594,6 @@ fn numbers(text: &str, hint: Option<Kind>, spans: &mut BTreeMap<usize, (usize, O
                 candidates.push((end, digits, sizes.len()));
             }
         }
-        if let Some(&(end, _, _)) = candidates.iter().rev().find(|&&(end, n, count)| {
-            n >= 13
-                && !(count > 1 && sizes[0] == 5 && sizes[1..count].iter().all(|&s| s == 4))
-                && !text[start..end].contains(['+', '(', ')', '/', '.'])
-                && card(&text[start..end])
-        }) {
-            reserve(spans, start..end, Some(CARD));
-            continue;
-        }
         if matches!(hint, Some(CARD | ID | SSN_COLUMN | IBAN)) {
             continue;
         }
@@ -532,6 +601,20 @@ fn numbers(text: &str, hint: Option<Kind>, spans: &mut BTreeMap<usize, (usize, O
         let offset = prefix.char_indices().rev().nth(63).map_or(0, |(i, _)| i);
         let labelled = hint == Some(PHONE) || LABEL.is_match(&prefix[offset..]);
         let prefixed = first.as_str().starts_with(['+', '(']);
+        if !labelled && !prefixed {
+            if start < invalid_card_end {
+                continue;
+            }
+            if sizes.starts_with(&[4, 4, 4, 4]) {
+                invalid_card_end = groups[i + 3].end();
+                continue;
+            }
+            // Adjacent domestic numbers can be separated by the same space
+            // used within each number. Preserve a repeated grouping.
+            if sizes.starts_with(&[2, 2, 2, 2, 2]) {
+                candidates.retain(|&(_, _, count)| count <= 5);
+            }
+        }
         for &(end, n, count) in candidates.iter().rev() {
             if n > 15
                 || excluded
@@ -542,23 +625,17 @@ fn numbers(text: &str, hint: Option<Kind>, spans: &mut BTreeMap<usize, (usize, O
                 continue;
             }
             let parts = &sizes[..count];
-            let grouped = matches!(
-                parts,
-                [3, 3, 4]
-                    | [1, 3, 3, 4]
-                    | [2, 2, 2, 2, 2]
-                    | [2, 4, 4]
-                    | [3, 3, 3]
-                    | [3, 2, 2, 2]
-                    | [4, 3, 3]
-            ) || (n >= 13
-                && count >= 3
-                && parts.iter().all(|&size| size <= 4)
-                && !parts.iter().all(|&size| size == 4)
-                && !parts.starts_with(&[3, 3, 4])
-                && !parts.starts_with(&[2, 2, 2, 2, 2]));
-            if labelled || prefixed || grouped {
-                reserve(spans, start..end, Some(PHONE));
+            let single_decimal = count == 2 && text[start..end].contains('.');
+            let grouped = count >= 2
+                && !single_decimal
+                && ((9..=12).contains(&n)
+                    || (n >= 13
+                        && count >= 3
+                        && parts.iter().all(|&size| size <= 4)
+                        && !parts.iter().all(|&size| size == 4)
+                        && !parts.starts_with(&[3, 3, 4])
+                        && !parts.starts_with(&[2, 2, 2, 2, 2])));
+            if (labelled || prefixed || grouped) && reserve(spans, start..end, Some(PHONE)) {
                 break;
             }
         }
@@ -584,9 +661,7 @@ fn label_spans(
     }
     for gap in gaps {
         let part = text[gap.clone()].trim();
-        if !part.is_empty()
-            && (part.chars().any(char::is_alphanumeric) || !matches!(kind, PERSON | ADDRESS))
-        {
+        if part.chars().any(char::is_alphanumeric) {
             let from = gap.start + text[gap.clone()].len() - text[gap].trim_start().len();
             reserve(spans, from..from + part.len(), Some(kind));
         }
@@ -597,7 +672,7 @@ fn reserve(
     spans: &mut BTreeMap<usize, (usize, Option<Kind>)>,
     range: Range<usize>,
     kind: Option<Kind>,
-) {
+) -> bool {
     if !range.is_empty()
         && spans
             .range(..range.end)
@@ -605,5 +680,7 @@ fn reserve(
             .is_none_or(|(_, (end, _))| *end <= range.start)
     {
         spans.insert(range.start, (range.end, kind));
+        return true;
     }
+    false
 }

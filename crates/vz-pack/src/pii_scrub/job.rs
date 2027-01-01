@@ -1,5 +1,6 @@
 use super::*;
 use rustix::fs::{self as at, AtFlags, Mode as Permissions, OFlags};
+use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{Read, Seek, Write},
@@ -10,6 +11,35 @@ use vz_core::estate_inventory::open_inventory_source;
 fn identity(file: &File) -> Result<(u64, u64)> {
     let meta = file.metadata()?;
     Ok((meta.dev(), meta.ino()))
+}
+
+pub(super) struct Output<W> {
+    writer: W,
+    hash: Sha256,
+    pub size: u64,
+}
+
+impl<W> Output<W> {
+    pub fn new(writer: W) -> Self {
+        Self {
+            writer,
+            hash: Sha256::new(),
+            size: 0,
+        }
+    }
+}
+
+impl<W: Write> Write for Output<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let n = self.writer.write(bytes)?;
+        self.hash.update(&bytes[..n]);
+        self.size += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
+    }
 }
 
 struct Directory {
@@ -72,13 +102,12 @@ impl Directory {
         Ok(())
     }
 
-    fn stage(
+    fn stage<'a>(
         &mut self,
         index: usize,
-        data: &[u8],
-        kept: BTreeSet<usize>,
-        hints: BTreeMap<usize, Kind>,
-    ) -> Result<()> {
+        source: &Source,
+        mut pass: Pass<'a>,
+    ) -> Result<Option<Pass<'a>>> {
         self.check()?;
         let temp = format!(".scrub-{}", uuid::Uuid::new_v4());
         let file = at::openat(
@@ -92,14 +121,31 @@ impl Directory {
             file: file.into(),
             temp,
             published: None,
-            kept,
-            hints,
-            hash: sha256(data),
+            kept: BTreeSet::new(),
+            hints: BTreeMap::new(),
+            hash: String::new(),
         });
-        let file = &mut self.files.last_mut().unwrap().file;
-        file.write_all(data)?;
-        file.flush()?;
-        Ok(())
+        let item = self.files.last_mut().unwrap();
+        let mut output = Output::new(&mut item.file);
+        if let Err(error) = pass.process_source(source, &mut output) {
+            if error.downcast_ref::<std::io::Error>().is_some()
+                || access_error(&error) == "insufficient_disk_space"
+            {
+                return Err(error);
+            }
+            ensure!(
+                owns(&self.file, &item.temp, &item.file),
+                "Staged file changed"
+            );
+            at::unlinkat(&self.file, &item.temp, AtFlags::empty())?;
+            self.files.pop();
+            return Ok(None);
+        }
+        output.flush()?;
+        item.hash = format!("{:x}", output.hash.finalize());
+        item.kept = std::mem::take(&mut pass.kept);
+        item.hints = std::mem::take(&mut pass.hints);
+        Ok(Some(pass))
     }
 
     fn publish(&mut self, index: usize, target: &str) -> Result<()> {
@@ -124,12 +170,12 @@ fn owns(dir: &File, name: impl rustix::path::Arg, file: &File) -> bool {
     let Ok(stat) = at::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) else {
         return false;
     };
-    identity(file).is_ok_and(|id| id == (stat.st_dev as u64, stat.st_ino as u64))
+    identity(file).is_ok_and(|id| id == (stat.st_dev as u64, stat.st_ino))
 }
 
 impl Drop for Directory {
     fn drop(&mut self) {
-        if self.committed || identity(&self.file).ok() != Some(self.id) {
+        if self.committed {
             return;
         }
         for item in &self.files {
@@ -161,6 +207,11 @@ impl Prepared {
         if self.policy.neutralize_filenames != policy.neutralize_filenames {
             return Err("Refresh the preview after changing filename settings".into());
         }
+        self.required_bytes = self
+            .scope
+            .sources
+            .iter()
+            .fold(0u64, |total, source| total.saturating_add(source.size));
         self.policy = policy;
         Ok(())
     }
@@ -218,25 +269,26 @@ impl Prepared {
             receipt,
         };
         (job.emit)(&job.progress);
-        let status = if let Err(error) = job.execute() {
-            job.receipt.files_processed = 0;
-            job.receipt.office_metadata_stripped = false;
-            job.receipt.zero_leak_readback_passed = false;
-            if cancel.load(Ordering::Acquire) {
-                "cancelled"
-            } else {
-                let reason = access_error(&error);
-                job.receipt.error = Some(if reason == "access_unavailable" {
+        let status =
+            if let Err(error) = job.execute() {
+                job.receipt.files_processed = 0;
+                job.receipt.office_metadata_stripped = false;
+                job.receipt.zero_leak_readback_passed = false;
+                if cancel.load(Ordering::Acquire) {
+                    "cancelled"
+                } else {
+                    let reason = access_error(&error);
+                    job.receipt.error.get_or_insert_with(|| if reason == "access_unavailable" {
                     "Export failed. Check source changes, output access and readback results."
                         .into()
                 } else {
                     reason
                 });
-                "failed"
-            }
-        } else {
-            "done"
-        };
+                    "failed"
+                }
+            } else {
+                "done"
+            };
         job.receipt.finish(status);
         job.progress.phase = status;
         (job.emit)(&job.progress);
@@ -264,19 +316,19 @@ impl Job<'_> {
             "Sources changed after preview"
         );
         self.receipt.files_skipped = scope.skipped;
+        let volume = if scope.output.exists() {
+            &scope.output
+        } else {
+            scope.output.parent().unwrap()
+        };
+        vz_core::private_fs::require_space(volume, self.plan.required_bytes)?;
         let mut dir = Directory::open(&scope.output)?;
         let mut detector = Detector::new(policy)?;
         self.progress.phase = "scrubbing";
         for (index, source) in scope.sources.iter().enumerate() {
             check(self.cancel)?;
-            let mut pass = Pass::new(&mut detector, policy, source, self.cancel, 0);
-            let result = if formats::supported(&source.kind) {
-                source.read().and_then(|data| pass.process(data))
-            } else {
-                Err(anyhow::anyhow!("Unsupported format"))
-            };
-            if let Ok(data) = result {
-                dir.stage(index, &data, pass.kept, pass.hints)?;
+            let pass = Pass::new(&mut detector, policy, source, self.cancel, 0);
+            if let Some(pass) = dir.stage(index, source, pass)? {
                 self.receipt.office_metadata_stripped |=
                     matches!(source.kind.as_str(), "docx" | "pptx" | "xlsx");
                 self.receipt.columns_dropped_count += pass.dropped;
@@ -306,25 +358,37 @@ impl Job<'_> {
         for item in &mut dir.files {
             check(self.cancel)?;
             let source = &scope.sources[item.index];
-            let mut data = Vec::new();
             item.file.rewind()?;
-            item.file.read_to_end(&mut data)?;
-            let hash = sha256(&data);
+            let (_, hash) = crate::hash_reader(&mut item.file, &|| check(self.cancel))?;
             ensure!(hash == item.hash, "Staged output changed");
+            item.file.rewind()?;
             let mut pass = Pass::new(&mut detector, policy, source, self.cancel, 0);
             pass.verify = true;
             pass.kept.clone_from(&item.kept);
             pass.hints.clone_from(&item.hints);
-            pass.process(data)?;
+            if source.kind == "csv" {
+                let separator = formats::delimiter(&mut item.file)?;
+                pass.csv(&mut item.file, separator, std::io::sink())?;
+            } else {
+                let mut data = Vec::new();
+                item.file.read_to_end(&mut data)?;
+                pass.process(data)?;
+            }
             self.receipt.remaining_leaks_count += pass.leaks;
+            if pass.leaks > 0 {
+                let column = pass
+                    .leak_column
+                    .map_or_else(|| "body".into(), |i| (i + 1).to_string());
+                self.receipt.error = Some(format!(
+                    "readback_failed: dataset-{:06}, column {column}",
+                    item.index + 1
+                ));
+                anyhow::bail!("Readback detected remaining PII");
+            }
             pairs.insert(&source.label, hash);
             self.progress.files_done += 1;
             (self.emit)(&self.progress);
         }
-        ensure!(
-            self.receipt.remaining_leaks_count == 0,
-            "Readback detected remaining PII"
-        );
         let output_hash = canonical_hash(&pairs)?;
         self.progress.phase = "publishing";
         self.progress.files_done = 0;

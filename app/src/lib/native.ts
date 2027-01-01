@@ -44,6 +44,9 @@ type Command =
   | "listing_rebuild"
   | "listing_invalidate"
   | "listing_review"
+  | "pii_pick_output_folder"
+  | "library_files"
+  | "file_preview"
   | "estate_inventory_start"
   | "estate_inventory_cancel"
   | "estate_inventory_page"
@@ -70,7 +73,7 @@ type Resolution = { resolved: string[]; rejected: Rejection[] };
 
 // Apollo's first picker build returns bare paths. Also accept the named fields.
 export async function resolvePaths(paths: string[]): Promise<Resolution> {
-  const result = await tauriInvoke<{ resolved: string[]; rejected: (string | Rejection)[] }>(
+  const result = await tauriInvoke<{ resolved: string[]; rejected: (string | Rejection)[]; rejection_reasons?: string[] }>(
     "pii_resolve_paths",
     { paths },
   );
@@ -78,8 +81,8 @@ export async function resolvePaths(paths: string[]): Promise<Resolution> {
     throw new Error("Folder choice is not available in this version");
   return {
     resolved: result.resolved,
-    rejected: result.rejected.map((item) =>
-      typeof item === "string" ? { path: item, reason: "Access refused" } : item,
+    rejected: result.rejected.map((item, index) =>
+      typeof item === "string" ? { path: item, reason: result.rejection_reasons?.[index] ?? "Access refused" } : item,
     ),
   };
 }

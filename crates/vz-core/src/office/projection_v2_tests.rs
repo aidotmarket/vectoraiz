@@ -1056,11 +1056,7 @@ fn projection_pdf_decode_caps_ignore_labels_and_resource_names() {
             .unwrap()
             .set("Resources", resources);
         let error = super::pdf::metadata(&save_pdf(doc), &mut Projection::new()).unwrap_err();
-        let expected = if mib == 300 {
-            "PROJECTION_PART_BYTES_EXCEEDED"
-        } else {
-            "PROJECTION_EXPANSION_RATIO_EXCEEDED"
-        };
+        let expected = "PROJECTION_EXPANSION_RATIO_EXCEEDED";
         assert!(
             format!("{error:#}").contains(expected),
             "{role}/{name}/{label}: {error:#}"

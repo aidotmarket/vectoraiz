@@ -13,7 +13,7 @@ fn output_path(path: &Path) -> Result<PathBuf> {
     validate_root_path(path)?;
     if path.try_exists()? {
         let path = canonicalize_user_root(path)?;
-        ensure!(path.is_dir(), "Output must be a folder");
+        ensure!(path.is_dir(), "invalid_output");
         return Ok(path);
     }
     ensure!(!path.is_symlink(), "symlink_skipped");
@@ -63,6 +63,11 @@ pub fn access_error(error: &anyhow::Error) -> String {
     }
     let message = error.to_string();
     for code in [
+        "insufficient_disk_space",
+        "duplicate_output_names",
+        "invalid_source_selection",
+        "invalid_output",
+        "invalid_policy",
         "private_storage",
         "output_overlap",
         "output_not_empty",
@@ -74,6 +79,15 @@ pub fn access_error(error: &anyhow::Error) -> String {
         {
             return code.into();
         }
+    }
+    if message == "Cancelled" {
+        return "cancelled".into();
+    }
+    if error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.raw_os_error() == Some(rustix::io::Errno::NOSPC.raw_os_error()))
+    {
+        return "insufficient_disk_space".into();
     }
     match error.downcast_ref::<std::io::Error>().map(|io| io.kind()) {
         Some(ErrorKind::PermissionDenied) => "permission_denied. Check macOS System Settings > Privacy & Security > Files and Folders".into(),
@@ -112,23 +126,60 @@ pub fn resolve_source(path: &Path, private: &[PathBuf]) -> Result<PathBuf> {
     Ok(path)
 }
 
+pub(super) struct HashReader<'a> {
+    pub file: fs::File,
+    pub cancel: &'a AtomicBool,
+    pub hash: sha2::Sha256,
+}
+
+impl Read for HashReader<'_> {
+    fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("Cancelled"));
+        }
+        let count = self.file.read(data)?;
+        self.hash.update(&data[..count]);
+        Ok(count)
+    }
+}
+
 pub(super) struct Source {
     path: PathBuf,
     relative: String,
     pub kind: String,
     pub label: String,
     hash: String,
+    pub size: u64,
 }
 
 impl Source {
-    pub fn read(&self) -> Result<Vec<u8>> {
-        let file = open_inventory_source(&self.path, false, None)?;
+    pub fn open(&self) -> Result<fs::File> {
+        open_inventory_source(&self.path, false, None)
+    }
+
+    pub fn verify(&self, hash: &str) -> Result<()> {
+        ensure!(hash == self.hash, "Source changed");
+        Ok(())
+    }
+
+    pub fn read(&self, cancel: &AtomicBool) -> Result<Vec<u8>> {
+        use sha2::Digest;
+        let mut reader = HashReader {
+            file: self.open()?,
+            cancel,
+            hash: sha2::Sha256::new(),
+        };
         let mut data = Vec::new();
-        file.take(512 * 1024 * 1024 + 1).read_to_end(&mut data)?;
-        ensure!(
-            data.len() <= 512 * 1024 * 1024 && sha256(&data) == self.hash,
-            "Source changed or exceeds limit"
-        );
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            let count = reader.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            data.extend_from_slice(&buffer[..count]);
+        }
+        self.verify(&format!("{:x}", reader.hash.finalize()))?;
         Ok(data)
     }
 }
@@ -144,7 +195,7 @@ pub(super) struct Scope {
 
 impl Scope {
     pub fn new(roots: &[PathBuf], output: &Path, private: &[PathBuf]) -> Result<Self> {
-        ensure!(!roots.is_empty(), "Select at least one source");
+        ensure!(!roots.is_empty(), "invalid_source_selection");
         let roots = roots
             .iter()
             .map(|root| resolve_source(root, private))
@@ -181,8 +232,8 @@ impl Scope {
             );
             if root.try_exists()? {
                 ensure!(
-                    !contains_identity(root, parent)?
-                        && !(exists && contains_identity(output, root)?),
+                    !(contains_identity(root, parent)?
+                        || exists && contains_identity(output, root)?),
                     category
                 );
             }
@@ -251,6 +302,12 @@ impl Scope {
                     .and_then(|x| x.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
+                if !formats::supported(&kind) {
+                    self.skipped += 1;
+                    self.warnings
+                        .push("Skipped unsupported file format.".into());
+                    continue;
+                }
                 let file = match open_inventory_source(path, false, None) {
                     Ok(file) => file,
                     Err(error) => {
@@ -259,7 +316,7 @@ impl Scope {
                         continue;
                     }
                 };
-                let (_, hash) = crate::hash_reader(file, &|| check(cancel))?;
+                let (size, hash) = crate::hash_reader(file, &|| check(cancel))?;
                 let name = path_string(Path::new(entry.file_name()))?;
                 let relative = if path == root {
                     name.clone()
@@ -282,6 +339,7 @@ impl Scope {
                     kind,
                     label,
                     hash,
+                    size,
                 });
             }
         }
