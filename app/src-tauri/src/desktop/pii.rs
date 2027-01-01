@@ -38,19 +38,23 @@ pub(crate) fn private_paths<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<Vec
         .path()
         .app_local_data_dir()
         .map_err(|_| "Application storage unavailable")?;
-    [local, super::data_root(app)?]
-        .into_iter()
-        .map(|path| {
-            let ancestor = path
-                .ancestors()
-                .find(|p| p.exists())
-                .ok_or("Application storage unavailable")?;
-            let root = ancestor
-                .canonicalize()
-                .map_err(|_| "Application storage unavailable")?;
-            Ok(root.join(path.strip_prefix(ancestor).unwrap()))
-        })
-        .collect()
+    [
+        local,
+        super::data_root(app)?,
+        registry_home(app)?.join(".vectoraiz"),
+    ]
+    .into_iter()
+    .map(|path| {
+        let ancestor = path
+            .ancestors()
+            .find(|p| p.exists())
+            .ok_or("Application storage unavailable")?;
+        let root = ancestor
+            .canonicalize()
+            .map_err(|_| "Application storage unavailable")?;
+        Ok(root.join(path.strip_prefix(ancestor).unwrap()))
+    })
+    .collect()
 }
 
 #[derive(serde::Serialize)]
@@ -296,6 +300,7 @@ pub(super) fn pii_scrub_run<R: Runtime>(
     app: tauri::AppHandle<R>,
     preview_id: String,
     policy: Option<PiiScrubPolicy>,
+    ai_action_id: Option<String>,
 ) -> Result<Started, String> {
     let state = app.state::<PiiJobs>();
     let mut jobs = state.0.lock().unwrap();
@@ -312,8 +317,17 @@ pub(super) fn pii_scrub_run<R: Runtime>(
     if let Some(policy) = policy {
         jobs.preview.as_ref().unwrap().check_policy(&policy)?;
     }
+    let home = registry_home(&app)?;
+    let (job_id, agent) = if let Some(id) = ai_action_id {
+        let name = app
+            .try_state::<super::AiControlState>()
+            .and_then(|state| state.scrub_agent(&id))
+            .ok_or("action_expired")?;
+        (id, Some(name))
+    } else {
+        (uuid::Uuid::new_v4().to_string(), None)
+    };
     let prepared = jobs.preview.take().unwrap();
-    let job_id = uuid::Uuid::new_v4().to_string();
     let cancel = Arc::new(AtomicBool::new(false));
     jobs.active = Some((job_id.clone(), cancel.clone()));
     drop(jobs);
@@ -333,12 +347,18 @@ pub(super) fn pii_scrub_run<R: Runtime>(
             let preview = &prepared.preview;
             let roots = preview.resolved_source_roots.clone();
             let output = PathBuf::from(&preview.resolved_output_dir);
-            let receipt = prepared.run(worker.progress.job_id.clone(), &cancel, &mut |progress| {
-                worker.progress = progress.clone();
-                if !matches!(progress.phase, "done" | "failed" | "cancelled") {
-                    let _ = worker.app.emit_to("main", "pii-scrub-progress", progress);
-                }
-            });
+            let receipt = prepared.run_catalogued(
+                &home,
+                worker.progress.job_id.clone(),
+                agent.as_deref(),
+                &cancel,
+                &mut |progress| {
+                    worker.progress = progress.clone();
+                    if !matches!(progress.phase, "done" | "failed" | "cancelled") {
+                        let _ = worker.app.emit_to("main", "pii-scrub-progress", progress);
+                    }
+                },
+            );
             if receipt.status == "done" && receipt.zero_leak_readback_passed {
                 let saved = registry_home(&worker.app).and_then(|home| {
                     pii_scrub::cleaned_outputs::record(
@@ -354,6 +374,11 @@ pub(super) fn pii_scrub_run<R: Runtime>(
                     eprintln!("Could not save verified export to Cleaned outputs");
                 }
             }
+            worker.progress.phase = match receipt.status.as_str() {
+                "done" => "done",
+                "cancelled" => "cancelled",
+                _ => "failed",
+            };
             receipt
         })
     });
@@ -488,7 +513,7 @@ mod tests {
             blocklist_terms: vec!["fixture".into()],
             ..Default::default()
         };
-        let result = pii_scrub_run(app.handle().clone(), id, Some(changed));
+        let result = pii_scrub_run(app.handle().clone(), id, Some(changed), None);
         assert_eq!(
             result.err().as_deref(),
             Some("policy_changed_refresh_preview")
@@ -596,7 +621,7 @@ mod tests {
         let id = plan.preview.preview_id.clone();
         jobs.preview = Some(plan);
         drop(jobs);
-        let next = pii_scrub_run(handle, id, None).unwrap();
+        let next = pii_scrub_run(handle, id, None, None).unwrap();
         for _ in 0..10 {
             let event = receiver
                 .recv_timeout(std::time::Duration::from_secs(2))
@@ -612,5 +637,16 @@ mod tests {
         let outputs = pii_scrub::cleaned_outputs::list(home.path()).unwrap();
         assert_eq!(outputs[0].batch.id, next.job_id);
         assert_eq!(outputs[0].batch.output_folder, root.join("output"));
+        let db = pii_scrub::catalog::Catalog::open(home.path()).unwrap();
+        let runs = db.runs(&Default::default()).unwrap();
+        assert_eq!(runs[0]["run_id"], next.job_id);
+        assert_eq!(runs[0]["status"], "completed");
+        assert_eq!(runs[0]["actor"], "user");
+        assert!(
+            db.index_gate(home.path(), &root.join("output"))
+                .unwrap()
+                .unwrap()
+                .verified
+        );
     }
 }

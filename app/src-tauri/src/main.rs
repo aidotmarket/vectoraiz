@@ -5,6 +5,8 @@ compile_error!("ui-test is restricted to debug builds");
 mod a9_test_hook;
 mod bundled_library;
 #[cfg(any(not(test), target_os = "macos"))]
+mod catalog;
+#[cfg(any(not(test), target_os = "macos"))]
 mod cleaned_outputs;
 #[cfg_attr(test, allow(dead_code))]
 mod cloud;

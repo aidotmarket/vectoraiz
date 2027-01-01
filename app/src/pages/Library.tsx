@@ -7,7 +7,7 @@ import {
 } from "../lib/native";
 import { Folder, CheckCircle2, RefreshCw, Database } from "lucide-react";
 import { ImportZone } from "../components/ImportZone";
-import { CleanedOutputActions, isIndexed } from "../components/CleanedOutputActions";
+import { CleanedOutputActions, isIndexed, outputLabel } from "../components/CleanedOutputActions";
 import { sameFolder, type AppState } from "../hooks/useApp";
 import { readableFolder } from "../lib/desktop";
 
@@ -111,7 +111,7 @@ function OutputCard({ state, batch }: { state: AppState; batch: CleanedOutput })
       <div className="actions justify-between">
         <h3>{readableFolder(batch.output_folder).name}</h3>
         <span className={batch.exists ? "chip success" : "chip warning"}>
-          {batch.exists ? "Zero-Leak Verified" : "Folder missing"}
+          {outputLabel(batch)}
         </span>
         {indexed && <span className="chip success">Indexed &amp; Ready</span>}
       </div>

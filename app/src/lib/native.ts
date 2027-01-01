@@ -63,6 +63,13 @@ type Command =
   | "pii_scrub_receipt"
   | "library_files"
   | "file_preview"
+  | "catalog_runs"
+  | "catalog_files"
+  | "catalog_file_history"
+  | "catalog_add_note"
+  | "catalog_set_tag"
+  | "catalog_sweep"
+  | "catalog_verify_folder"
   | "cleaned_outputs_list"
   | "cleaned_outputs_remove"
   | "clean_file_preview"
@@ -232,6 +239,9 @@ export type ScrubProvenanceReceipt = {
   files_processed: number;
   files_skipped: number;
   columns_dropped_count: number;
+  kept_columns_count?: number;
+  verification_scope?: VerificationScope;
+  catalog_warning?: string;
   tokens_replaced_by_kind: Counts;
   zero_leak_readback_passed: boolean;
   remaining_leaks_count: number;
@@ -245,10 +255,54 @@ export type CleanedOutput = Pick<ScrubProvenanceReceipt,
   "policy_mode" | "scrub_receipt_sha256" | "output_manifest_sha256"
 > & {
   id: string;
+  kept_columns_count?: number;
+  verification_scope?: VerificationScope;
   output_folder: string;
   source_roots: string[];
   exists: boolean;
 };
+
+type VerificationScope = "readback_passed" | "passed_with_exclusions" | "review_required" | "unchecked";
+type DiskState = "present" | "possibly_changed" | "modified_since_verification" | "missing" | "unavailable";
+type CatalogPage = { offset?: number; limit?: number; search?: string };
+type CatalogTarget = "run" | "file" | "folder";
+export type CatalogRun = {
+  run_id: string; status: string; actor: string; started_at: string; completed_at: string | null;
+  output_dir: string; source_roots_json: string[]; policy_mode: string; verification_scope: VerificationScope;
+  kept_columns_count: number; cleaned_count: number; skipped_count: number; failed_count: number;
+};
+export type CatalogFile = {
+  id: number; run_id: string; source_path: string; source_sha256: string | null;
+  output_path: string | null; output_sha256: string | null; outcome: "cleaned" | "skipped" | "failed";
+  reason_code: string | null; disk_state?: DiskState; verification_scope: VerificationScope;
+  kept_columns_count: number; kept_columns_coords_json: { column: number; output_index: number; sheet: number | null }[]; dropped_columns_count: number;
+  entity_counts_json: Counts; completed_at: string; actor: string;
+};
+type Annotation = { target_kind: CatalogTarget; target_key: string; author: string; created_at: string };
+export type CatalogHistory = {
+  files: CatalogFile[];
+  notes: (Annotation & { id: number; body: string; supersedes_id: number | null })[];
+  tags: (Annotation & { tag: string })[];
+};
+export type FolderVerification = {
+  verified: boolean; mixed_relational_runs: boolean; run_ids: string[];
+  kept_columns_count: number; verification_scope: VerificationScope;
+  files: { path: string; disk_state: DiskState | "unverified" }[];
+};
+
+export const catalogRuns = (page: CatalogPage = {}) => invoke<CatalogRun[]>("catalog_runs", page);
+export const catalogFiles = (page: CatalogPage & {
+  runId?: string; filter?: "all" | "cleaned" | "skipped" | "failed" | "needs_attention";
+} = {}) => invoke<CatalogFile[]>("catalog_files", page);
+export const catalogFileHistory = (key: string) => invoke<CatalogHistory>("catalog_file_history", { key });
+export const catalogAddNote = (targetKind: CatalogTarget, targetKey: string, body: string, supersedesId?: number) =>
+  invoke<number>("catalog_add_note", { targetKind, targetKey, body, supersedesId });
+export const catalogSetTag = (targetKind: CatalogTarget, targetKey: string, tag: string, remove = false) =>
+  invoke<void>("catalog_set_tag", { targetKind, targetKey, tag, remove });
+export const catalogSweep = (runId?: string) =>
+  invoke<Record<"present" | "possibly_changed" | "missing" | "unavailable", number>>("catalog_sweep", { runId });
+export const catalogVerifyFolder = (outputFolder: string) =>
+  invoke<FolderVerification>("catalog_verify_folder", { outputFolder });
 
 export const cleanedOutputsList = () => invoke<CleanedOutput[]>("cleaned_outputs_list");
 export const cleanedOutputsRemove = (id: string) => invoke<void>("cleaned_outputs_remove", { id });
@@ -259,8 +313,8 @@ export const cleanFilePreview = (args: {
 
 export const piiScrubPreview = (sourceRoots: string[], outputDir: string, policy: PiiScrubPolicy, excludeFiles?: string[]) =>
   invoke<PiiScrubPreview>("pii_scrub_preview", { sourceRoots, outputDir, policy, excludeFiles });
-export const piiScrubRun = (previewId: string, policy: PiiScrubPolicy | null) =>
-  invoke<Started>("pii_scrub_run", { previewId, policy });
+export const piiScrubRun = (previewId: string, policy: PiiScrubPolicy | null, aiActionId?: string) =>
+  invoke<Started>("pii_scrub_run", aiActionId ? { previewId, policy, aiActionId } : { previewId, policy });
 export const piiScrubCancel = (jobId: string) => invoke<boolean>("pii_scrub_cancel", { jobId });
 export const piiScrubReceipt = (jobId: string) =>
   invoke<ScrubProvenanceReceipt | null>("pii_scrub_receipt", { jobId });

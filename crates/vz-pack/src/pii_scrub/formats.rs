@@ -519,6 +519,24 @@ const XLSX_DROP: &str = "Office XLSX skipped because column deletion is unsuppor
 const MALFORMED: &str = "CSV skipped because a record width differs from the header.";
 const AMBIGUOUS: &str = "CSV skipped because the delimiter is ambiguous.";
 
+pub(super) fn reason(error: &anyhow::Error) -> &'static str {
+    let message = error.to_string();
+    match message.as_str() {
+        XLSX_DROP => "unsupported_column_drop",
+        MALFORMED => "malformed_csv",
+        AMBIGUOUS => "ambiguous_delimiter",
+        office::OFFICE_MEMORY_LIMIT => "too_large",
+        "Binary input" => "binary_input",
+        "Source changed" => "source_changed",
+        _ if message.starts_with("encrypted Office ZIP part")
+            || message.contains("Password required") =>
+        {
+            "encrypted"
+        }
+        _ => "inspection_failed",
+    }
+}
+
 pub(super) fn warning(error: &anyhow::Error) -> Option<&'static str> {
     if error.to_string() == office::OFFICE_MEMORY_LIMIT {
         return Some("office_memory_limit: Office file skipped because the package exceeds the 512 MiB memory limit.");

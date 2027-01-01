@@ -29,9 +29,13 @@ pub struct Batch {
     files_processed: u64,
     files_skipped: u64,
     tokens_replaced_by_kind: BTreeMap<String, u64>,
-    policy_mode: String,
+    pub(super) policy_mode: String,
+    #[serde(default)]
+    pub(super) kept_columns_count: u64,
+    #[serde(default)]
+    verification_scope: String,
     scrub_receipt_sha256: String,
-    output_manifest_sha256: String,
+    pub(super) output_manifest_sha256: String,
 }
 
 #[derive(Serialize)]
@@ -121,6 +125,8 @@ pub fn record(
         files_skipped: receipt.files_skipped,
         tokens_replaced_by_kind: receipt.tokens_replaced_by_kind.clone(),
         policy_mode: receipt.policy_mode.clone(),
+        kept_columns_count: receipt.kept_columns_count,
+        verification_scope: receipt.verification_scope.clone(),
         scrub_receipt_sha256: receipt.scrub_receipt_sha256.clone(),
         output_manifest_sha256: receipt.output_manifest_sha256.clone(),
     };
@@ -151,7 +157,8 @@ pub fn list(home: &Path) -> Result<Vec<Tracked>> {
 pub fn summary(home: &Path) -> Result<Vec<serde_json::Value>> {
     Ok(list(home)?.into_iter().map(|Tracked { batch, exists }| serde_json::json!({
         "id": batch.id, "output_folder": batch.output_folder, "completed_at": batch.completed_at,
-        "files_processed": batch.files_processed, "policy_mode": batch.policy_mode, "exists": exists
+        "files_processed": batch.files_processed, "kept_columns_count": batch.kept_columns_count,
+        "verification_scope": batch.verification_scope, "policy_mode": batch.policy_mode, "exists": exists
     })).collect())
 }
 

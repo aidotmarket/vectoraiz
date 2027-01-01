@@ -1,3 +1,4 @@
+use crate::catalog::*;
 use crate::cleaned_outputs::*;
 use crate::{cloud, desktop_pipeline, mcp_apps, mcp_channel, mcp_tools, models, settings};
 use cloud::{cloud_failure, lifecycle_failure};
@@ -357,6 +358,7 @@ fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R>
         .manage(EstateJobs::default())
         .manage(AiControlState::default())
         .manage(PiiJobs::default())
+        .manage(Sweeps::default())
         .on_window_event(|window, event| {
             use tauri::Manager;
             if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
@@ -426,6 +428,13 @@ fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R>
         pii_scrub_receipt,
         library_files,
         file_preview,
+        catalog_runs,
+        catalog_files,
+        catalog_file_history,
+        catalog_add_note,
+        catalog_set_tag,
+        catalog_sweep,
+        catalog_verify_folder,
         cleaned_outputs_list,
         cleaned_outputs_remove,
         clean_file_preview,
@@ -519,6 +528,14 @@ pub(crate) fn run() {
         }
     }
     configure(tauri::Builder::default().setup(|app| {
+        if registry_home(app.handle())
+            .ok()
+            .and_then(|home| vz_pack::pii_scrub::catalog::Catalog::open(&home).ok())
+            .and_then(|db| db.recover().ok())
+            .is_none()
+        {
+            eprintln!("Catalog recovery unavailable");
+        }
         vz_pack::listing_policy::system().refresh();
         if let Ok(data) = data_root(app.handle()) {
             if data.is_dir() {
@@ -575,6 +592,7 @@ pub(crate) fn run() {
             app.state::<models::Operations>().cancel_transfer();
             app.state::<mcp_apps::Apps>().channel.stop.cancel();
             app.state::<AiControlState>().stop();
+            app.state::<Sweeps>().replace(None);
             app.state::<PiiJobs>().cancel_active();
             if let Some(job) = app.state::<EstateJobs>().current.lock().unwrap().as_ref() {
                 job.cancel.cancel();
@@ -865,6 +883,7 @@ async fn pipeline_index<R: tauri::Runtime>(
     }
     let data = data_root(&app)?;
     let (_, assets, pins) = pipeline_paths(&app)?;
+    let home = registry_home(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
         let mut cache = guard;
         #[cfg(feature = "smoke-test")]
@@ -876,6 +895,14 @@ async fn pipeline_index<R: tauri::Runtime>(
                 }
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
+        }
+        let gate = vz_pack::pii_scrub::catalog::Catalog::open(&home)
+            .and_then(|db| db.index_gate(&home, std::path::Path::new(&folder)))
+            .map_err(|_| tauri::ipc::InvokeError::from("Catalog verification unavailable"))?;
+        if let Some(report) = gate.filter(|r| !r.verified) {
+            return Err(tauri::ipc::InvokeError::from(
+                serde_json::json!({"error":"catalog_verification_failed","verification":report}),
+            ));
         }
         let run = || -> anyhow::Result<serde_json::Value> {
             let engines = cache.get_or_load(false, || {

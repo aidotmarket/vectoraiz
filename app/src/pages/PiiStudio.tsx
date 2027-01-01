@@ -130,7 +130,7 @@ function receiptFields(receipt: ScrubProvenanceReceipt) {
   const fields: (keyof ScrubProvenanceReceipt)[] = [
     "status", "scrub_receipt_sha256", "source_manifest_sha256", "output_manifest_sha256",
     "policy_mode", "office_metadata_stripped", "files_processed", "files_skipped",
-    "columns_dropped_count", "tokens_replaced_by_kind", "zero_leak_readback_passed",
+    "kept_columns_count", "verification_scope", "columns_dropped_count", "tokens_replaced_by_kind", "zero_leak_readback_passed",
     "remaining_leaks_count", "engine_version", "completed_at", "error",
   ];
   return Object.fromEntries(fields.map((field) => [field, receipt[field]]));
@@ -158,10 +158,12 @@ function Receipt({ receipt, state, batchId }: {
       <div className="actions justify-between">
         <h2>Clean export receipt</h2>
         <span className={verified ? "chip success" : "chip warning"}>
-          {verified ? "Zero-Leak Verified" : receipt.status === "cancelled" ? "Cancelled" :
+          {verified && receipt.kept_columns_count ? `Passed with exclusions · ${receipt.kept_columns_count} kept` :
+            verified ? "Zero-Leak Verified" : receipt.status === "cancelled" ? "Cancelled" :
             receipt.remaining_leaks_count ? `Failed — ${receipt.remaining_leaks_count} leak${receipt.remaining_leaks_count === 1 ? "" : "s"} remaining` : "Failed — verification incomplete"}
         </span>
       </div>
+      {receipt.catalog_warning && <p role="alert">{receipt.catalog_warning}</p>}
       {receipt.error && <p role="alert">{message(receipt.error)}</p>}
       <p>{receipt.files_processed} files processed · {receipt.files_skipped} skipped · {receipt.columns_dropped_count} columns dropped</p>
       <p>Office metadata stripped — {receipt.office_metadata_stripped ? "Yes" : "No"}</p>
@@ -370,7 +372,7 @@ export function PiiStudio({ state, control, onStart }: {
     if (!mounted.current) void piiScrubCancel(job_id).catch(() => {});
   }
 
-  async function process(exporting: boolean) {
+  async function process(exporting: boolean, aiActionId?: string) {
     setLoaded(false);
     setBusy(exporting ? "exporting" : "scanning");
     setError("");
@@ -408,7 +410,7 @@ export function PiiStudio({ state, control, onStart }: {
       }
       unlisten = await onScrubProgress(receive);
       if (!mounted.current) return;
-      const job = await piiScrubRun(preview.preview_id, policy);
+      const job = await piiScrubRun(preview.preview_id, policy, aiActionId);
       started(job);
       if (!mounted.current) return;
       setStale(true);
@@ -436,7 +438,7 @@ export function PiiStudio({ state, control, onStart }: {
     }
   }
 
-  const actionId = control?.action_id;
+  const actionId = control?.action_id ?? undefined;
   const [completion, setCompletion] = useState<{ id: string; result?: unknown; error?: string }>();
   const current = useRef<string | null>(null);
   const sent = useRef<string | null>(null);
@@ -500,7 +502,7 @@ export function PiiStudio({ state, control, onStart }: {
         setBlocklist(action.policy.blocklist_terms.join("\n"));
         setAllowlist(action.policy.allowlist_terms.join("\n"));
       } else {
-        const result = await process(action.kind === "scrub");
+        const result = await process(action.kind === "scrub", actionId);
         if (!result) throw new Error(action.kind === "scrub" ? "scrub_failed" : "preview_failed");
       }
     }

@@ -1,6 +1,9 @@
 use super::*;
 use anyhow::Context;
-use std::{fs, io::Read};
+use std::{
+    fs::{self, Metadata},
+    io::Read,
+};
 use vz_core::estate_inventory::{
     canonicalize_user_root, open_inventory_source, validate_root_path,
 };
@@ -230,11 +233,13 @@ impl Read for HashReader<'_> {
 }
 
 pub(super) struct Source {
-    path: PathBuf,
+    pub path: PathBuf,
+    pub size: u64,
+    pub mtime: i64,
     relative: String,
     pub kind: String,
     pub label: String,
-    hash: String,
+    pub hash: String,
 }
 
 impl Source {
@@ -268,6 +273,30 @@ impl Source {
     }
 }
 
+fn rejected(path: &Path, reason: &'static str) -> catalog::FileRecord {
+    let meta = fs::symlink_metadata(path).ok();
+    catalog::FileRecord {
+        path: path.to_owned(),
+        reason: Some(reason),
+        size: meta.as_ref().map(Metadata::len),
+        mtime: meta.as_ref().map(catalog::mtime),
+        ..Default::default()
+    }
+}
+
+pub(super) fn access_code(reason: &str) -> &'static str {
+    match reason {
+        "symlink_skipped" => "symlink_refused",
+        "private_storage" => "private_storage",
+        "not_found" => "not_found",
+        "insufficient_disk_space" => "insufficient_disk_space",
+        "output_not_empty" => "output_not_empty",
+        "output_overlap" => "output_overlap",
+        _ if reason.starts_with("permission_denied.") => "permission_denied",
+        _ => "access_unavailable",
+    }
+}
+
 pub(super) struct Scope {
     pub roots: Vec<PathBuf>,
     pub output: PathBuf,
@@ -275,6 +304,7 @@ pub(super) struct Scope {
     pub sources: Vec<Source>,
     pub excluded_files: BTreeSet<PathBuf>,
     pub skipped: u64,
+    pub rejected: Vec<catalog::FileRecord>,
     pub warnings: Vec<String>,
 }
 
@@ -292,6 +322,7 @@ impl Scope {
             sources: vec![],
             excluded_files: BTreeSet::new(),
             skipped: 0,
+            rejected: vec![],
             warnings: vec![],
         })
     }
@@ -335,6 +366,7 @@ impl Scope {
     pub fn discover(&mut self, policy: &PiiScrubPolicy, cancel: &AtomicBool) -> Result<()> {
         self.sources.clear();
         self.skipped = 0;
+        self.rejected.clear();
         self.warnings.clear();
         self.validate_output()?;
         let mut seen = BTreeSet::new();
@@ -352,6 +384,9 @@ impl Scope {
                     Ok(entry) => entry,
                     Err(error) => {
                         self.skipped += 1;
+                        if let Some(path) = error.path() {
+                            self.rejected.push(rejected(path, "access_unavailable"));
+                        }
                         self.warnings
                             .push(access_error(&std::io::Error::from(error).into()));
                         continue;
@@ -367,6 +402,7 @@ impl Scope {
                             .map(|e| access_error(&e))
                     };
                     if let Some(reason) = rejection {
+                        self.rejected.push(rejected(path, access_code(&reason)));
                         self.warnings.push(reason);
                         walk.skip_current_dir();
                         self.skipped += 1;
@@ -377,15 +413,28 @@ impl Scope {
                     if entry.file_type().is_symlink() {
                         self.warnings.push("symlink_skipped".into());
                     }
+                    self.rejected.push(rejected(
+                        path,
+                        if entry.file_type().is_symlink() {
+                            "symlink_refused"
+                        } else {
+                            "unsupported_entry"
+                        },
+                    ));
                     self.skipped += 1;
                     continue;
                 }
-                if self.excluded_files.contains(path) || !seen.insert(path.to_owned()) {
+                if !seen.insert(path.to_owned()) {
+                    continue;
+                }
+                if self.excluded_files.contains(path) {
+                    self.rejected.push(rejected(path, "excluded_by_user"));
                     continue;
                 }
                 let extension = path.extension().and_then(|x| x.to_str());
                 let kind = extension.unwrap_or("txt").to_ascii_lowercase();
                 if !formats::supported(&kind) {
+                    self.rejected.push(rejected(path, "unsupported_format"));
                     self.skipped += 1;
                     self.warnings
                         .push("Skipped unsupported file format.".into());
@@ -394,12 +443,15 @@ impl Scope {
                 let file = match open_inventory_source(path, false, None) {
                     Ok(file) => file,
                     Err(error) => {
+                        self.rejected
+                            .push(rejected(path, access_code(&access_error(&error))));
                         self.warnings.push(access_error(&error));
                         self.skipped += 1;
                         continue;
                     }
                 };
-                let (_, hash) = crate::hash_reader(file, &|| check(cancel))?;
+                let meta = file.metadata()?;
+                let (size, hash) = crate::hash_reader(file, &|| check(cancel))?;
                 let name = path_string(Path::new(entry.file_name()))?;
                 let relative = if path == root {
                     name.clone()
@@ -422,6 +474,8 @@ impl Scope {
                     format!("{index}/{relative}")
                 };
                 self.sources.push(Source {
+                    size,
+                    mtime: catalog::mtime(&meta),
                     path: path.to_owned(),
                     relative,
                     kind,

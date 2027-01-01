@@ -57,7 +57,7 @@ struct Staged {
     id: (u64, u64),
     temp: String,
     published: Option<String>,
-    kept: BTreeSet<usize>,
+    kept: BTreeMap<usize, catalog::ColumnCoord>,
     hints: BTreeMap<usize, Kind>,
     hash: String,
 }
@@ -128,6 +128,7 @@ impl Directory {
         index: usize,
         source: &Source,
         mut pass: Pass<'a>,
+        record: &mut catalog::FileRecord,
     ) -> Result<Option<Pass<'a>>> {
         self.check()?;
         let temp = format!(".scrub-{}", uuid::Uuid::new_v4());
@@ -142,7 +143,7 @@ impl Directory {
             id: identity(&file)?,
             temp,
             published: None,
-            kept: BTreeSet::new(),
+            kept: BTreeMap::new(),
             hints: BTreeMap::new(),
             hash: String::new(),
         });
@@ -162,6 +163,7 @@ impl Directory {
             item.reopen(&self.file, &item.temp, &|| Ok(()))?;
             at::unlinkat(&self.file, &item.temp, AtFlags::empty())?;
             self.files.pop();
+            record.reason = Some(formats::reason(&error));
             return Ok(None);
         }
         item.kept = std::mem::take(&mut pass.kept);
@@ -267,6 +269,7 @@ struct Job<'a> {
     progress: ScrubProgress,
     emit: &'a mut dyn FnMut(&ScrubProgress),
     receipt: ScrubProvenanceReceipt,
+    files: Vec<catalog::FileRecord>,
 }
 
 impl Prepared {
@@ -292,6 +295,9 @@ impl Prepared {
             files_processed: 0,
             files_skipped: 0,
             columns_dropped_count: 0,
+            kept_columns_count: 0,
+            verification_scope: "unchecked".into(),
+            catalog_warning: None,
             tokens_replaced_by_kind: Counts::new(),
             zero_leak_readback_passed: false,
             remaining_leaks_count: 0,
@@ -314,6 +320,37 @@ impl Prepared {
         cancel: &AtomicBool,
         emit: &mut dyn FnMut(&ScrubProgress),
     ) -> ScrubProvenanceReceipt {
+        self.run_inner(job_id, cancel, emit, None)
+    }
+
+    pub fn run_catalogued(
+        self,
+        home: &Path,
+        job_id: String,
+        agent: Option<&str>,
+        cancel: &AtomicBool,
+        emit: &mut dyn FnMut(&ScrubProgress),
+    ) -> ScrubProvenanceReceipt {
+        let actor = agent.map_or_else(|| "user".to_owned(), |name| format!("ai:{name}"));
+        let running = catalog::Catalog::open(home).and_then(|db| db.start(&self, &job_id, &actor));
+        match running {
+            Ok(run) => self.run_inner(job_id, cancel, emit, Some(run)),
+            Err(_) => {
+                let mut receipt = self.initial_receipt();
+                receipt.error = Some("Catalog unavailable. Export could not start.".into());
+                receipt.finish("failed");
+                receipt
+            }
+        }
+    }
+
+    fn run_inner(
+        self,
+        job_id: String,
+        cancel: &AtomicBool,
+        emit: &mut dyn FnMut(&ScrubProgress),
+        running: Option<catalog::Running>,
+    ) -> ScrubProvenanceReceipt {
         let receipt = self.initial_receipt();
         let progress = ScrubProgress {
             job_id,
@@ -328,17 +365,26 @@ impl Prepared {
             emit,
             progress,
             receipt,
+            files: vec![],
         };
         (job.emit)(&job.progress);
+        let mut code = None;
         let status =
             if let Err(error) = job.execute() {
                 job.receipt.files_processed = 0;
                 job.receipt.office_metadata_stripped = false;
                 job.receipt.zero_leak_readback_passed = false;
                 if cancel.load(Ordering::Acquire) {
+                    code = Some("cancelled");
                     "cancelled"
                 } else {
                     let reason = access_error(&error);
+                    code = Some(match error.to_string().as_str() {
+                        "Readback detected remaining PII" => "readback_failed",
+                        "Sources changed after preview" | "Source changed" => "source_changed",
+                        "No safe outputs" => "no_safe_outputs",
+                        _ => scope::access_code(&reason),
+                    });
                     job.receipt.error.get_or_insert_with(|| if reason == "access_unavailable" {
                     "Export failed. Check source changes, output access and readback results."
                         .into()
@@ -350,7 +396,19 @@ impl Prepared {
             } else {
                 "done"
             };
+        job.receipt.verification_scope = catalog::verification(
+            job.receipt.zero_leak_readback_passed,
+            job.receipt.kept_columns_count,
+        )
+        .into();
         job.receipt.finish(status);
+        if let Some(run) = running {
+            job.files.append(&mut job.plan.scope.rejected);
+            if run.finish(&job.receipt, &job.files, code).is_err() {
+                job.receipt.catalog_warning =
+                    Some("Could not save export history. Published files remain on disk.".into());
+            }
+        }
         job.progress.phase = status;
         (job.emit)(&job.progress);
         job.receipt
@@ -371,7 +429,19 @@ impl Job<'_> {
     fn execute(&mut self) -> Result<()> {
         let scope = &mut self.plan.scope;
         let policy = &self.plan.policy;
-        scope.discover(policy, self.cancel)?;
+        let discovery = scope.discover(policy, self.cancel);
+        self.files = scope
+            .sources
+            .iter()
+            .map(|s| catalog::FileRecord {
+                path: s.path.clone(),
+                hash: Some(s.hash.clone()),
+                size: Some(s.size),
+                mtime: Some(s.mtime),
+                ..Default::default()
+            })
+            .collect();
+        discovery?;
         ensure!(
             scope.manifest()? == self.plan.manifest,
             "Sources changed after preview"
@@ -394,20 +464,26 @@ impl Job<'_> {
                 if error.downcast_ref::<std::io::Error>().is_some() {
                     return Err(error);
                 }
+                self.files[index].reason = Some(formats::reason(&error));
                 None
             } else {
                 let pass = Pass::new(&mut detector, policy, source, self.cancel, 0);
-                dir.stage(index, source, pass)?
+                dir.stage(index, source, pass, &mut self.files[index])?
             };
             if let Some(pass) = staged {
-                self.receipt.office_metadata_stripped |=
-                    matches!(source.kind.as_str(), "docx" | "pptx" | "xlsx");
+                let record = &mut self.files[index];
+                record.stripped = matches!(source.kind.as_str(), "docx" | "pptx" | "xlsx");
+                self.receipt.office_metadata_stripped |= record.stripped;
+                record.dropped = pass.dropped;
+                record.kept = dir.files.last().unwrap().kept.values().cloned().collect();
+                record.counts = pass.preview.entity_counts;
+                self.receipt.kept_columns_count += record.kept.len() as u64;
                 self.receipt.columns_dropped_count += pass.dropped;
-                for (kind, count) in pass.preview.entity_counts {
+                for (kind, count) in &record.counts {
                     *self
                         .receipt
                         .tokens_replaced_by_kind
-                        .entry(kind)
+                        .entry(kind.clone())
                         .or_default() += count;
                     self.progress.replacements_done += count;
                 }
@@ -458,7 +534,14 @@ impl Job<'_> {
             let path = Path::new(target);
             let parent = dir.directory(path.parent().unwrap());
             let name = path.file_name().unwrap().to_str().unwrap();
-            item.reopen(parent, name, &|| check(self.cancel))?;
+            let published = item.reopen(parent, name, &|| check(self.cancel))?;
+            let meta = published.metadata()?;
+            self.files[item.index].output = Some((
+                dir.path.join(path),
+                item.hash.clone(),
+                meta.len(),
+                catalog::mtime(&meta),
+            ));
             ensure!(
                 identity(&open_inventory_source(&dir.path.join(path), false, None)?)? == item.id,
                 "Published file changed"

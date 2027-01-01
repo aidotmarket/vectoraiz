@@ -165,6 +165,9 @@ Send Authorization: Bearer TOKEN on each remaining request. Use JSON with Conten
 - POST /v1/library/search with query (up to 2000 characters) and explanation. Search hits can contain original library text. Keep them private.
 - POST /v1/disconnect with {{}} to end control.
 
+- GET /v1/catalog/runs, /v1/catalog/files and /v1/catalog/attention accept offset, limit (up to 200) and search. Files also accepts run_id and filter. GET /v1/catalog/history?key=FILE_ID_OR_SHA256 returns local history, notes and tags. Check verification_scope and kept_columns_count for exclusions.
+- POST /v1/catalog/notes with target_kind (run, file or folder), target_key (run ID, content SHA-256 or absolute path), body, optional supersedes_id and explanation. POST /v1/catalog/tags with the same target, tag, optional remove and explanation. Keep notes local. Do not send them to cloud models.
+
 Errors use JSON with an error field. 400 means invalid input, 401 requires authorization, 404 means unknown route or request, 409 means busy or conflicting state, 413 means too large, and 504 means the action timed out. Check state before retrying an export.
 
 ## Current paths

@@ -2,6 +2,12 @@ import { useState } from "react";
 import { sameFolder, type AppState } from "../hooks/useApp";
 import { revealInFinder, type CleanedOutput } from "../lib/native";
 
+export function outputLabel(batch: CleanedOutput) {
+  if (!batch.exists) return "Folder missing";
+  if (batch.kept_columns_count) return `Passed with exclusions · ${batch.kept_columns_count} kept`;
+  return batch.verification_scope === "readback_passed" ? "Readback passed at export" : "Zero-Leak Verified";
+}
+
 export function isIndexed(state: AppState, batch: CleanedOutput) {
   return batch.exists && !state.indexing && !state.models?.needs_reindex
     && sameFolder(state.models?.last_indexed_folder, batch.output_folder);

@@ -1,4 +1,5 @@
 //! Copy-only, offline export. Seller terms, preview samples and keys stay in memory.
+pub mod catalog;
 pub mod cleaned_outputs;
 mod detect;
 mod formats;
@@ -131,6 +132,12 @@ pub struct ScrubProvenanceReceipt {
     pub files_processed: u64,
     pub files_skipped: u64,
     pub columns_dropped_count: u64,
+    #[serde(default)]
+    pub kept_columns_count: u64,
+    #[serde(default)]
+    pub verification_scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_warning: Option<String>,
     pub tokens_replaced_by_kind: Counts,
     pub zero_leak_readback_passed: bool,
     pub remaining_leaks_count: u64,
@@ -191,7 +198,7 @@ struct Pass<'a> {
     kind: &'a str,
     preview: PiiScrubPreview,
     dropped: u64,
-    kept: BTreeSet<usize>,
+    kept: BTreeMap<usize, catalog::ColumnCoord>,
     hints: BTreeMap<usize, Kind>,
     verify: bool,
     leaks: u64,
@@ -215,7 +222,7 @@ impl<'a> Pass<'a> {
             kind: &source.kind,
             preview: Default::default(),
             dropped: 0,
-            kept: BTreeSet::new(),
+            kept: BTreeMap::new(),
             hints: BTreeMap::new(),
             verify: false,
             leaks: 0,
@@ -295,7 +302,7 @@ impl<'a> Pass<'a> {
 
     fn column(&mut self, name: &str, index: usize, identity: &str) -> Action {
         if self.verify {
-            return if self.kept.contains(&index) {
+            return if self.kept.contains_key(&index) {
                 Action::Keep
             } else {
                 Action::Replace
@@ -313,7 +320,11 @@ impl<'a> Pass<'a> {
         match action {
             Action::Drop => self.dropped += 1,
             Action::Keep => {
-                self.kept.insert(index - self.dropped as usize);
+                let output_index = index - self.dropped as usize;
+                self.kept.insert(
+                    output_index,
+                    catalog::ColumnCoord::new(index, output_index, self.kind, identity),
+                );
                 self.preview.warnings.push(format!(
                     "{} column {} is kept unchanged and excluded from readback.",
                     self.label,

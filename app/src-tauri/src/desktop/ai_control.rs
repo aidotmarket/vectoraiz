@@ -23,6 +23,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use vz_core::estate_inventory::open_inventory_source;
 use vz_pack::pii_scrub::{
+    catalog::{Catalog, Change, Page},
     handoff, DatasetSummary, DetectedColumn, PiiScrubPolicy, ScrubProvenanceReceipt,
 };
 
@@ -314,6 +315,7 @@ struct Authorization {
 struct Action {
     id: String,
     payload: Value,
+    scrub_agent: Option<String>,
     sender: oneshot::Sender<Reply>,
 }
 
@@ -378,6 +380,23 @@ impl Inner {
         matches!(&self.auth, Some(Authorization {decision: Decision::Approved(secret), ..}) if secret.matches(bearer))
     }
 
+    fn identity(&self) -> Result<(PathBuf, String), (u16, &'static str)> {
+        let home = self
+            .socket
+            .as_ref()
+            .and_then(|s| s.path.parent())
+            .and_then(Path::parent)
+            .ok_or(MISSING)?;
+        let name = self
+            .auth
+            .as_ref()
+            .ok_or(UNAUTHORIZED)?
+            .request
+            .agent_name
+            .clone();
+        Ok((home.to_owned(), name))
+    }
+
     fn stop(&mut self) {
         self.stop.cancel();
         self.socket = None;
@@ -409,6 +428,17 @@ impl AiControlState {
         }
         inner.publish();
         Ok(inner.status())
+    }
+
+    pub(super) fn scrub_agent(&self, id: &str) -> Option<String> {
+        let mut inner = self.0.lock().unwrap();
+        inner.expire();
+        inner
+            .action
+            .as_mut()
+            .filter(|action| action.id == id)?
+            .scrub_agent
+            .take()
     }
 
     pub(super) fn stop(&self) {
@@ -510,6 +540,35 @@ impl AiControlState {
                     .map_or((id, false), |s| (s, true));
                 return self.poll(id, wait, stop).await;
             }
+        }
+        if let Some(route) = path.strip_prefix("/v1/catalog/") {
+            let (home, agent) = {
+                let mut inner = self.0.lock().unwrap();
+                inner.expire();
+                if stop.is_cancelled() || !inner.authorized(&req.bearer) {
+                    return Err(UNAUTHORIZED);
+                }
+                if req.method != "GET" {
+                    let (home, agent) = inner.identity()?;
+                    return catalog_request(&home, &agent, &req, route);
+                }
+                inner.identity()?
+            };
+            // File history may touch a slow or disconnected volume. Keep the
+            // socket revocable throughout the read and check the grant again.
+            let request_path = route.to_owned();
+            let bearer = req.bearer.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                catalog_request(&home, &agent, &req, &request_path)
+            })
+            .await
+            .map_err(|_| (500, "catalog_unavailable"))?;
+            let mut inner = self.0.lock().unwrap();
+            inner.expire();
+            if stop.is_cancelled() || !inner.authorized(&bearer) {
+                return Err(UNAUTHORIZED);
+            }
+            return result;
         }
         let (private, snapshot) = {
             let mut inner = self.0.lock().unwrap();
@@ -656,10 +715,29 @@ impl AiControlState {
                 return Err(CONFLICT);
             }
             let id = uuid::Uuid::new_v4().to_string();
+            let (home, agent) = inner.identity()?;
+            // Allocate the scrub run ID at dispatch so its explanation survives
+            // cancellation or a disconnect before the worker starts.
+            let scrub = path == "/v1/scrub";
+            let folder = payload["output_folder"]
+                .as_str()
+                .map(Path::new)
+                .or(snapshot.output_folder.as_deref())
+                .unwrap_or(&home);
+            let (kind, key) = if scrub {
+                ("run", id.as_str())
+            } else {
+                ("folder", folder.to_str().ok_or(BAD)?)
+            };
+            Catalog::open(&home)
+                .and_then(|mut db| db.ai_action(&agent, kind, key, &explanation, None))
+                .map_err(|_| (500, "catalog_unavailable"))?;
+            let scrub_agent = scrub.then_some(agent);
             let (sender, receiver) = oneshot::channel();
             inner.action = Some(Action {
                 id: id.clone(),
                 payload,
+                scrub_agent,
                 sender,
             });
             inner.activity.push_back(explanation);
@@ -746,6 +824,96 @@ impl AiControlState {
         let _ = action.sender.send(reply);
         Ok(())
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Annotation {
+    target_kind: String,
+    target_key: String,
+    explanation: String,
+}
+
+fn catalog_request(home: &Path, agent: &str, req: &Request, route: &str) -> Reply {
+    let mut db = Catalog::open(home).map_err(|_| (500, "catalog_unavailable"))?;
+    let (path, query) = route.split_once('?').unwrap_or((route, ""));
+    let mut fields = serde_json::Map::new();
+    if req.method == "GET" {
+        let url = tauri::Url::parse(&format!("http://localhost/?{query}")).map_err(|_| BAD)?;
+        for (key, value) in url.query_pairs() {
+            let item = match key.as_ref() {
+                "offset" | "limit" => json!(value.parse::<usize>().map_err(|_| BAD)?),
+                _ => json!(value),
+            };
+            if fields.insert(key.into_owned(), item).is_some() {
+                return Err(BAD);
+            }
+        }
+    }
+    let result = match (req.method.as_str(), path) {
+        ("GET", "runs") => {
+            let page = serde_json::from_value(Value::Object(fields)).map_err(|_| BAD)?;
+            db.runs(&page).map(|runs| json!({"runs":runs}))
+        }
+        ("GET", "files" | "attention") => {
+            let run = fields.remove("run_id");
+            let filter = fields.remove("filter");
+            if path == "attention" && filter.is_some() {
+                return Err(BAD);
+            }
+            let page: Page = serde_json::from_value(Value::Object(fields)).map_err(|_| BAD)?;
+            let filter = if path == "attention" {
+                Some("needs_attention")
+            } else {
+                filter.as_ref().and_then(Value::as_str)
+            };
+            db.files(run.as_ref().and_then(Value::as_str), filter, &page)
+                .map(|files| json!({"files":files}))
+        }
+        ("GET", "history") => {
+            let key = fields.remove("key").ok_or(BAD)?;
+            if !fields.is_empty() {
+                return Err(BAD);
+            }
+            db.history(key.as_str().ok_or(BAD)?)
+        }
+        ("POST", "notes" | "tags") if query.is_empty() => {
+            let mut body: serde_json::Map<String, Value> =
+                serde_json::from_slice(&req.body).map_err(|_| BAD)?;
+            let text = body
+                .remove(if path == "notes" { "body" } else { "tag" })
+                .ok_or(BAD)?;
+            let text = text.as_str().ok_or(BAD)?;
+            let change = if path == "notes" {
+                Change::Note(
+                    text,
+                    body.remove("supersedes_id")
+                        .map(|v| v.as_i64().ok_or(BAD))
+                        .transpose()?,
+                )
+            } else {
+                Change::Tag(
+                    text,
+                    body.remove("remove")
+                        .map(|v| v.as_bool().ok_or(BAD))
+                        .transpose()?
+                        .unwrap_or_default(),
+                )
+            };
+            let target: Annotation =
+                serde_json::from_value(Value::Object(body)).map_err(|_| BAD)?;
+            let explanation = clean_text(&target.explanation, 500)?;
+            db.ai_action(
+                agent,
+                &target.target_kind,
+                &target.target_key,
+                &explanation,
+                Some(change),
+            )
+        }
+        _ => return Err(MISSING),
+    };
+    result.map_err(|_| BAD)
 }
 
 #[derive(Deserialize)]
@@ -999,6 +1167,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn catalog_grant_attribution_and_revocation() {
+        let f = Fixture::new();
+        let input = f.home.join("test.csv");
+        fs::write(&input, "Email\nsecret@example.org\n").unwrap();
+        let policy = PiiScrubPolicy {
+            column_actions: std::collections::BTreeMap::from([(
+                "Email".into(),
+                vz_pack::pii_scrub::Action::Keep,
+            )]),
+            ..Default::default()
+        };
+        let plan = vz_pack::pii_scrub::preview(&[input], &f.home.join("out"), policy, &[]).unwrap();
+        let receipt = plan.run_catalogued(
+            &f.home,
+            "export".into(),
+            None,
+            &Default::default(),
+            &mut |_| {},
+        );
+        assert_eq!(receipt.verification_scope, "passed_with_exclusions");
+        let mut db = Catalog::open(&f.home).unwrap();
+        let id = db.add_note("run", "export", "Human note", None).unwrap();
+        assert_eq!(f.call("catalog/runs", None, "").await.0, 401);
+        let token = f.allow().await;
+        let (status, runs) = f.call("catalog/runs?limit=1", None, &token).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            runs["runs"][0]["verification_scope"],
+            "passed_with_exclusions"
+        );
+        assert_eq!(runs["runs"][0]["kept_columns_count"], 1);
+        let (status, files) = f.call("catalog/files?run_id=export", None, &token).await;
+        assert_eq!(status, 200);
+        assert_eq!(files["files"][0]["kept_columns_count"], 1);
+        assert!(!files.to_string().contains("secret@example.org"));
+        assert_eq!(
+            f.call("catalog/attention", None, &token).await.1["files"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut note = json!({"target_kind":"run","target_key":"export","body":"Review this"});
+        assert_eq!(
+            f.call("catalog/notes", Some(note.clone()), &token).await.0,
+            400
+        );
+        note["explanation"] = json!("Record review");
+        note["supersedes_id"] = json!(id);
+        assert_eq!(
+            f.call("catalog/notes", Some(note.clone()), &token).await.0,
+            400
+        );
+        note.as_object_mut().unwrap().remove("supersedes_id");
+        assert_eq!(f.call("catalog/notes", Some(note), &token).await.0, 200);
+        let tag = json!({"target_kind":"run","target_key":"export","tag":"review","explanation":"Flag for review"});
+        assert_eq!(f.call("catalog/tags", Some(tag), &token).await.0, 200);
+        let (status, history) = f.call("catalog/history?key=1", None, &token).await;
+        assert_eq!(status, 200);
+        assert_eq!(history["notes"][0]["body"], "Human note");
+        assert_eq!(history["notes"][0]["author"], "user");
+        assert_eq!(history["notes"][1]["author"], "ai:Test");
+        assert_eq!(history["notes"][2]["body"], "Record review");
+        assert_eq!(history["notes"][3]["body"], "Flag for review");
+        assert_eq!(history["tags"][0]["author"], "ai:Test");
+        assert_eq!(f.call("disconnect", Some(json!({})), &token).await.0, 200);
+        assert_eq!(
+            f.state
+                .route(
+                    Request {
+                        method: "GET".into(),
+                        path: "/v1/catalog/runs".into(),
+                        bearer: token,
+                        body: vec![]
+                    },
+                    &CancellationToken::new()
+                )
+                .await,
+            Err(UNAUTHORIZED)
+        );
+    }
+
+    #[tokio::test]
     async fn cleaned_output_state_exposes_only_live_summary() {
         let f = Fixture::new();
         let token = f.allow().await;
@@ -1022,7 +1273,8 @@ mod tests {
             state["cleaned_outputs"],
             json!([{
                 "id": "export", "output_folder": output, "completed_at": receipt.completed_at,
-                "files_processed": 1, "policy_mode": receipt.policy_mode, "exists": true
+                "files_processed": 1, "policy_mode": receipt.policy_mode, "exists": true,
+                "verification_scope": "readback_passed", "kept_columns_count": 0
             }])
         );
         fs::remove_dir_all(output).unwrap();
@@ -1206,6 +1458,24 @@ mod tests {
         let ((code, response), ()) = tokio::join!(reply, acknowledge);
         assert_eq!(code, 200);
         assert_eq!(response["files_scanned"], 1);
+        let db = Catalog::open(&f.home).unwrap();
+        let plan = vz_pack::pii_scrub::preview(
+            &[f.home.join("input")],
+            &f.home.join("output"),
+            Default::default(),
+            &[],
+        )
+        .unwrap();
+        plan.run_catalogued(
+            &f.home,
+            "export".into(),
+            None,
+            &Default::default(),
+            &mut |_| {},
+        );
+        let history = db.history("1").unwrap();
+        assert_eq!(history["notes"][0]["author"], "ai:Test");
+        assert_eq!(history["notes"][0]["body"], "Check the data");
         assert_eq!(response["datasets"][0]["file_kind"], "csv");
         assert!(!response.to_string().contains(sample));
         assert!(!f
