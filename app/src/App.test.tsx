@@ -37,7 +37,8 @@ function mockListing(protectedColumns = ["embedding", "doc_id", "chunk_id", "tex
   });
 }
 async function openListing() {
-  render(<App />); at("Settings");
+  render(<App />);
+  await userEvent.click(await screen.findByRole("link", {name: "Publish"}));
   await userEvent.click(await screen.findByRole("button", {name: "Review what your buyer receives"}));
   return screen.findByRole("region", {name: "What your buyer receives"});
 }
@@ -220,7 +221,7 @@ it("uses the backend protected set to hide structural column edits and keeps des
 
 it("hides purchaser review when the exposure flag is off or managed policy denies", async () => {
   invoke.mockImplementation(async command => command === "listing_status" ? {listing_authority_preview_v1: true, code: "POLICY_DENIED", reason: "Contact IT"} : {available: false});
-  render(<App />); at("Settings");
+  render(<App />); at("About");
   await screen.findByText("Contact IT");
   expect(screen.queryByRole("button", {name: "Review what your buyer receives"})).not.toBeInTheDocument();
   expect(invoke.mock.calls.some(([command]) => command === "listing_sources")).toBe(false);
@@ -229,7 +230,7 @@ it("hides purchaser review when the exposure flag is off or managed policy denie
 const { invoke, modelsInvoke, cloudInvoke, appInvoke, modelEvents, appEvents } = vi.hoisted(() => ({ invoke: vi.fn(), appInvoke: vi.fn(), modelsInvoke: vi.fn(), cloudInvoke: vi.fn(), appEvents: { callback: undefined as undefined | (() => void) }, modelEvents: { callback: undefined as undefined | (() => void) } }));
 vi.mock("@tauri-apps/api/event", () => ({listen: async (event: string, callback: () => void) => { const target = event === "mcp-activity" ? appEvents : modelEvents; target.callback = callback; return () => { if (target.callback === callback) target.callback = undefined; }; }}));
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: (command: string, args: unknown) => command.startsWith("app_") ? appInvoke(command, args) : command === "cloud_status" || command.startsWith("api_key_") || command === "answer_path_set" ? cloudInvoke(command, args) : command.startsWith("models_") ? modelsInvoke(command, args) : invoke(command, args),
+  invoke: (command: string, args: unknown) => command.startsWith("pii_") ? Promise.reject("Command not found") : command.startsWith("app_") ? appInvoke(command, args) : command === "cloud_status" || command.startsWith("api_key_") || command === "answer_path_set" ? cloudInvoke(command, args) : command.startsWith("models_") ? modelsInvoke(command, args) : invoke(command, args),
   Channel: class { onmessage = (_: unknown) => {}; },
 }));
 const readyModels = { ready: true, files: [] };
@@ -243,9 +244,13 @@ beforeEach(() => {
   modelsInvoke.mockResolvedValue(readyModels);
 });
 // Tests select the owning view before reaching controls moved by A7.
-function at(view: "Ask" | "Library" | "AI apps" | "Settings" | "Diagnostics") {
-  const link = within(screen.getByRole("navigation", {name: "Main navigation"})).getByRole("link", {name: view === "Diagnostics" ? "Settings" : view});
+function at(view: "Ask" | "Library" | "AI apps" | "Settings" | "Diagnostics" | "Models" | "About" | "Updates") {
+  const link = within(screen.getByRole("navigation", {name: "Main navigation"})).getByRole("link", {name: ["Diagnostics", "Models", "Updates", "About"].includes(view) ? "Settings" : view});
   if (!link.hasAttribute("aria-current")) fireEvent.click(link);
+  if (view === "Settings" || view === "Models" || view === "Updates" || view === "About" || view === "Diagnostics") {
+    const tab = screen.getByRole("tab", {name: view === "Diagnostics" ? "About" : view === "Settings" ? "Answers" : view});
+    if (tab.getAttribute("aria-selected") !== "true") fireEvent.click(tab);
+  }
   if (view === "Diagnostics") {
     const details = screen.getByText("Network activity and diagnostics").closest("details")!;
     if (!details.open) fireEvent.click(screen.getByText("Network activity and diagnostics"));
@@ -253,6 +258,15 @@ function at(view: "Ask" | "Library" | "AI apps" | "Settings" | "Diagnostics") {
     if (!details.open) details.open = true;
   }
   return screen;
+}
+async function pathField() {
+  at("Library");
+  if (!screen.queryByText("Enter a path instead")) {
+    await userEvent.click(screen.getByRole("button", {name: "Choose Folder…"}));
+  }
+  const summary = await screen.findByText("Enter a path instead");
+  if (!summary.closest("details")!.open) fireEvent.click(summary);
+  return screen.getByLabelText("Folder");
 }
 function controlView(name: string) {
   return at(name === "Index folder" ? "Library" : name === "Run self-test" ? "Diagnostics" : "Ask");
@@ -262,7 +276,7 @@ async function typeQuery() {
 }
 const installCalls = () => vi.mocked(invoke).mock.calls.filter(([command]) => command === "update_install");
 const selfTestCalls = () => vi.mocked(invoke).mock.calls.filter(([command]) => command === "self_test");
-const updateButton = () => at("Settings").getByRole("button", { name: "Check for updates" });
+const updateButton = () => at("Updates").getByRole("button", { name: "Check for updates" });
 const installButton = () => screen.getByRole("button", { name: "Install and restart" });
 const available = { available: true, version: "0.0.3" };
 async function renderAvailable() {
@@ -340,7 +354,7 @@ it("indexes with progress then runs a search and a streaming chat", async () => 
   });
   render(<App />);
   await typeQuery();
-  await userEvent.type(at("Library").getByLabelText("Folder"), "/documents");
+  await userEvent.type(await pathField(), "/documents");
   await userEvent.click(at("Library").getByRole("button", { name: "Index folder" }));
   expect(screen.getByRole("status")).toHaveTextContent("1/1 · 1 indexed · 0 skipped · 0 failed · fixture.txt");
   await userEvent.click(at("Ask").getByRole("button", { name: "Search" }));
@@ -393,7 +407,7 @@ it("shows the manual check failure in its own element", async () => {
 it("shows the startup version, places the update banner above the current view, and requires consent", async () => {
   vi.mocked(invoke).mockResolvedValue(available);
   await renderAvailable();
-  expect(screen.getAllByRole("button")[0]).toHaveTextContent("Install and restart");
+  expect(within(document.querySelector("main > aside") as HTMLElement).getAllByRole("button")[0]).toHaveTextContent("Install and restart");
   expect(document.querySelector("main > aside")).toHaveTextContent("is available");
   expect(installCalls()).toHaveLength(0);
 });
@@ -450,7 +464,7 @@ it.each(["Index folder", "Search", "Ask", "Run self-test"])("prevents installing
   vi.mocked(invoke).mockImplementation(async command => command === "update_check" ? available : pending.promise);
   await renderAvailable();
   if (name === "Search" || name === "Ask") await typeQuery();
-  if (name === "Index folder") await userEvent.type(at("Library").getByLabelText("Folder"), "/documents");
+  if (name === "Index folder") await userEvent.type(await pathField(), "/documents");
   await userEvent.click(controlView(name).getByRole("button", { name }));
   expect(installButton()).toBeDisabled();
   await userEvent.click(installButton());
@@ -506,7 +520,7 @@ it("shows model pins and disables the pipeline without ever downloading on start
   modelsInvoke.mockResolvedValue(missingModels);
   render(<StrictMode><App /></StrictMode>);
   await typeQuery();
-  expect(await at("Settings").findByLabelText("Models")).toHaveTextContent("Search model, 1 MB · Embedding model · MIT");
+  expect(await at("Models").findByRole("region", {name: "Models"})).toHaveTextContent("Search model, 1 MB · Embedding model · MIT");
   expect(at("Ask").getByText("Search model needed: download or import it first.")).toBeInTheDocument();
   for (const name of ["Index folder", "Search", "Ask"]) expect(controlView(name).getByRole("button", { name })).toBeDisabled();
   expect(modelsInvoke.mock.calls.map(([command]) => command)).toEqual(["models_status"]);
@@ -516,7 +530,7 @@ it("shows model pins and disables the pipeline without ever downloading on start
 it("shows model sources as plain text without navigating links", async () => {
   modelsInvoke.mockResolvedValue(missingModels);
   render(<App />);
-  const panel = await at("Settings").findByLabelText("Models");
+  const panel = await at("Models").findByRole("region", {name: "Models"});
   expect(panel).toHaveTextContent(missingModels.files[0].source);
   expect(panel.querySelector("a[href]")).toBeNull();
 });
@@ -535,11 +549,11 @@ it("downloads only on click, streams progress, cancels, clears failure progress 
   });
   render(<App />);
   await typeQuery();
-  await at("Settings").findByLabelText("Models");
-  await userEvent.click(at("Settings").getByRole("button", { name: /Download search model/ }));
+  await at("Models").findByRole("region", {name: "Models"});
+  await userEvent.click(at("Models").getByRole("button", { name: /Download search model/ }));
   expect(await screen.findByText(/40 \/ 100 bytes/)).toBeInTheDocument();
   expect(at("Ask").getByRole("button", { name: "Search" })).toBeDisabled();
-  await userEvent.click(at("Settings").getByRole("button", { name: "Cancel" }));
+  await userEvent.click(at("Models").getByRole("button", { name: "Cancel" }));
   expect(await screen.findByText("Model acquisition cancelled")).toBeInTheDocument();
   expect(screen.queryByText(/40 \/ 100 bytes/)).not.toBeInTheDocument();
   expect(screen.getByText(/Embedding model/)).toHaveTextContent("Needed");
@@ -555,10 +569,10 @@ it("imports the typed folder and displays each result without an alert", async (
     { file: "test.gguf", result: "imported" }, { file: "chat.gguf", result: "missing" },
   ]);
   render(<App />);
-  await at("Settings").findByLabelText("Models");
-  await userEvent.click(at("Settings").getByRole("button", { name: "Import from a folder" }));
-  await userEvent.type(at("Settings").getByLabelText("Model folder"), "/offline/models");
-  await userEvent.click(at("Settings").getByRole("button", { name: "Import models" }));
+  await at("Models").findByRole("region", {name: "Models"});
+  await userEvent.click(at("Models").getByRole("button", { name: "Import from a folder" }));
+  await userEvent.type(at("Models").getByLabelText("Model folder"), "/offline/models");
+  await userEvent.click(at("Models").getByRole("button", { name: "Import models" }));
   expect(await screen.findByText("test.gguf: imported")).toBeInTheDocument();
   expect(screen.getByText("chat.gguf: missing")).toBeInTheDocument();
   expect(modelsInvoke).toHaveBeenCalledWith("models_import", { folder: "/offline/models" });
@@ -569,8 +583,8 @@ it.each(["", "   "])("keeps Index disabled for Folder %j", async folder => {
   render(<App />);
   await typeQuery();
   await waitFor(() => expect(at("Ask").getByRole("button", { name: "Search" })).toBeEnabled());
-  expect(at("Library").getByLabelText("Folder")).toHaveAttribute("placeholder", "Choose a folder to index");
-  if (folder) await userEvent.type(at("Library").getByLabelText("Folder"), folder);
+  expect(await pathField()).toHaveAttribute("placeholder", "Choose a folder to index");
+  if (folder) await userEvent.type(await pathField(), folder);
   expect(at("Library").getByRole("button", { name: "Index folder" })).toBeDisabled();
   await userEvent.click(at("Library").getByRole("button", { name: "Index folder" }));
   expect(invoke.mock.calls.some(([command]) => command === "pipeline_index")).toBe(false);
@@ -581,7 +595,7 @@ it("shows the final skipped-folder report when no files could be processed", asy
   invoke.mockImplementation(async command => command === "pipeline_index" ? pending.promise : { available: false });
   render(<App />);
   const library = at("Library");
-  await userEvent.type(library.getByLabelText("Folder"), "/source");
+  await userEvent.type(await pathField(), "/source");
   await userEvent.click(library.getByRole("button", { name: "Index folder" }));
   const status = library.getByRole("status");
   expect(status).toHaveTextContent("Scanning…");
@@ -644,7 +658,7 @@ it.each(["pipeline_index", "pipeline_search", "pipeline_ask"])("clears progress 
   render(<App />);
   await typeQuery();
   await waitFor(() => expect(at("Ask").getByRole("button", { name: "Search" })).toBeEnabled());
-  await userEvent.type(at("Library").getByLabelText("Folder"), "/missing");
+  await userEvent.type(await pathField(), "/missing");
   const name = command === "pipeline_index" ? "Index folder" : command === "pipeline_search" ? "Search" : "Ask";
   await userEvent.click(controlView(name).getByRole("button", { name }));
   const alert = await screen.findByRole("alert");
@@ -660,12 +674,12 @@ it.each([readyModels, missingModels])("shows only Checking models until the firs
   modelsInvoke.mockReturnValue(pending.promise);
   render(<StrictMode><App /></StrictMode>);
   await typeQuery();
-  const panel = at("Settings").getByLabelText("Models");
+  const panel = at("Models").getByRole("region", {name: "Models"});
   expect(panel).toHaveTextContent("Checking models…");
   expect(within(panel).queryByRole("button")).not.toBeInTheDocument();
   expect(within(panel).queryByRole("list")).not.toBeInTheDocument();
   expect(at("Ask").queryByText("Search model needed: download or import it first.")).not.toBeInTheDocument();
-  await userEvent.type(at("Library").getByLabelText("Folder"), "/docs");
+  await userEvent.type(await pathField(), "/docs");
   for (const name of ["Index folder", "Search", "Ask"]) expect(controlView(name).getByRole("button", { name })).toBeDisabled();
   expect(modelsInvoke).toHaveBeenCalledExactlyOnceWith("models_status", undefined);
   await act(async () => pending.resolve(status));
@@ -676,9 +690,9 @@ it.each([readyModels, missingModels])("shows only Checking models until the firs
 it("offers retry after a startup status error without claiming models are missing", async () => {
   modelsInvoke.mockRejectedValue("Cannot read model files");
   render(<App />);
-  expect(await at("Settings").findByText("Cannot read model files")).toBeInTheDocument();
+  expect(await at("Models").findByText("Cannot read model files")).toBeInTheDocument();
   expect(at("Ask").queryByText("Search model needed: download or import it first.")).not.toBeInTheDocument();
-  expect(at("Settings").getByRole("button", { name: "Retry" })).toBeEnabled();
+  expect(at("Models").getByRole("button", { name: "Retry" })).toBeEnabled();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   modelsInvoke.mockResolvedValue(readyModels);
   await userEvent.click(screen.getByRole("button", { name: "Retry" }));
@@ -690,8 +704,8 @@ it("keeps Channel download states across models_changed until acquisition ends",
   const status = { ready: false, files: [missingModels.files[0], { ...missingModels.files[0], name: "Chat model", file: "chat.gguf", verified: true }] };
   modelsInvoke.mockImplementation(async command => command === "models_status" ? status : pending.promise);
   render(<App />);
-  await at("Settings").findByText(/Embedding model/);
-  await userEvent.click(at("Settings").getByRole("button", { name: /Download search model/ }));
+  await at("Models").findByText(/Embedding model/);
+  await userEvent.click(at("Models").getByRole("button", { name: /Download search model/ }));
   const channel = modelsInvoke.mock.calls.find(([command]) => command === "models_download")![1].progress;
   const send = (file: string, downloaded: number) => act(() => channel.onmessage({ file, downloaded, total: 100, attempt: 1 }));
   send("test.gguf", 40);
@@ -710,11 +724,11 @@ it("closes the Models panel after a ready import and shows one plain success lin
   modelsInvoke.mockResolvedValue(missingModels);
   render(<App />);
   await typeQuery();
-  await at("Settings").findByText(/Embedding model/);
-  await userEvent.click(at("Settings").getByRole("button", { name: "Import from a folder" }));
-  await userEvent.type(at("Settings").getByLabelText("Model folder"), "/offline/models");
+  await at("Models").findByText(/Embedding model/);
+  await userEvent.click(at("Models").getByRole("button", { name: "Import from a folder" }));
+  await userEvent.type(at("Models").getByLabelText("Model folder"), "/offline/models");
   modelsInvoke.mockImplementation(async command => command === "models_status" ? readyModels : [{ file: "test.gguf", result: "imported" }]);
-  await userEvent.click(at("Settings").getByRole("button", { name: "Import models" }));
+  await userEvent.click(at("Models").getByRole("button", { name: "Import models" }));
   expect(await screen.findByText("Models imported and verified.")).toBeInTheDocument();
   expect(screen.getAllByText("Models imported and verified.")).toHaveLength(1);
   expect(screen.queryByRole("complementary", {name:"Models"})).not.toBeInTheDocument();
@@ -728,7 +742,7 @@ it.each(["Index folder", "Search", "Ask"])("keeps the self-test label while %s r
   render(<App />);
   await typeQuery();
   await waitFor(() => expect(at("Ask").getByRole("button", { name: "Search" })).toBeEnabled());
-  await userEvent.type(at("Library").getByLabelText("Folder"), "/docs");
+  await userEvent.type(await pathField(), "/docs");
   await userEvent.click(controlView(name).getByRole("button", { name }));
   expect(at("Diagnostics").getByRole("button", { name: "Run self-test" })).toBeDisabled();
   expect(screen.queryByRole("button", { name: "Running…" })).not.toBeInTheDocument();
@@ -746,9 +760,9 @@ it.each(["lighthouse.txt", undefined, null, ""])("renders filenames or the ID fa
   await waitFor(() => expect(at("Ask").getByRole("button", { name: "Search" })).toBeEnabled());
   await userEvent.click(at("Ask").getByRole("button", { name: "Search" }));
   const label = `${file_name || "Document 12345678"} · Page 2`;
-  expect(screen.getByText(`· ${label}`)).toBeInTheDocument();
+  expect(screen.getByRole("heading", {name: label.replace(" · ", " ")})).toBeInTheDocument();
   await userEvent.click(at("Ask").getByRole("button", { name: "Ask" }));
-  expect(screen.queryByText(`· ${label}`)).not.toBeInTheDocument();
+  expect(screen.queryByRole("heading", {name: label.replace(" · ", " ")})).not.toBeInTheDocument();
   expect(screen.getByText(`[1] ${label}`)).toBeInTheDocument();
 });
 
@@ -802,8 +816,8 @@ it("refreshes status and clears Channel labels when acquisition is cancelled", a
     }
   });
   render(<App />);
-  await at("Settings").findByText(/Embedding model/);
-  await userEvent.click(at("Settings").getByRole("button", { name: /Download search model/ }));
+  await at("Models").findByText(/Embedding model/);
+  await userEvent.click(at("Models").getByRole("button", { name: /Download search model/ }));
   await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
   await screen.findByText("Model acquisition cancelled");
   expect(screen.getByText(/Embedding model/)).toHaveTextContent("Needed");
@@ -831,18 +845,18 @@ it.each([false, true])("recovers from import rejection/cancellation (cancel=%s)"
   });
   render(<App />);
   await typeQuery();
-  await at("Settings").findByText(/Embedding model/);
-  await userEvent.click(at("Settings").getByRole("button", { name: "Import from a folder" }));
-  await userEvent.type(at("Settings").getByLabelText("Model folder"), "/offline/models");
-  await userEvent.click(at("Settings").getByRole("button", { name: "Import models" }));
-  expect(at("Settings").getByRole("button", { name: "Import models" })).toBeDisabled();
+  await at("Models").findByText(/Embedding model/);
+  await userEvent.click(at("Models").getByRole("button", { name: "Import from a folder" }));
+  await userEvent.type(at("Models").getByLabelText("Model folder"), "/offline/models");
+  await userEvent.click(at("Models").getByRole("button", { name: "Import models" }));
+  expect(at("Models").getByRole("button", { name: "Import models" })).toBeDisabled();
   expect(at("Ask").getByRole("button", { name: "Search" })).toBeDisabled();
-  if (cancel) await userEvent.click(at("Settings").getByRole("button", { name: "Cancel" }));
+  if (cancel) await userEvent.click(at("Models").getByRole("button", { name: "Cancel" }));
   else await act(async () => pending.resolve(undefined));
-  await at("Settings").findByText(cancel ? "Model acquisition cancelled" : "Import failed");
+  await at("Models").findByText(cancel ? "Model acquisition cancelled" : "Import failed");
   expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
-  expect(at("Settings").getByRole("button", { name: "Import models" })).toBeEnabled();
-  expect(at("Settings").getByLabelText("Model folder")).toHaveValue("/offline/models");
+  expect(at("Models").getByRole("button", { name: "Import models" })).toBeEnabled();
+  expect(at("Models").getByLabelText("Model folder")).toHaveValue("/offline/models");
   expect(screen.getByText(/Embedding model/)).toHaveTextContent("Needed");
   expect(screen.queryByText("Models imported and verified.")).not.toBeInTheDocument();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -864,8 +878,8 @@ it("clears Channel labels at acquisition end even when its status refresh fails"
     }
   });
   render(<App />);
-  await at("Settings").findByText(/Embedding model/);
-  await userEvent.click(at("Settings").getByRole("button", { name: /Download search model/ }));
+  await at("Models").findByText(/Embedding model/);
+  await userEvent.click(at("Models").getByRole("button", { name: /Download search model/ }));
   await screen.findByText("Status refresh failed");
   expect(screen.getByText(/Embedding model/)).toHaveTextContent("Needed");
   expect(screen.queryByText(/ · Downloading$/)).not.toBeInTheDocument();
@@ -916,7 +930,7 @@ it.each(["Ask", "Search"])("clears the previous %s result when Index folder star
   await userEvent.click(controlView(name).getByRole("button", { name }));
   expect(await screen.findByText(name === "Ask" ? "Previous answer" : "Previous search hit")).toBeInTheDocument();
   if (name === "Ask") expect(screen.getByText(/Previous source.txt/)).toBeInTheDocument();
-  await userEvent.type(at("Library").getByLabelText("Folder"), "/documents");
+  await userEvent.type(await pathField(), "/documents");
   await userEvent.click(at("Library").getByRole("button", { name: "Index folder" }));
   expect(screen.getByRole("status")).toHaveTextContent("Scanning…");
   expect(at("Library").getByRole("button", { name: "Index folder" })).toBeDisabled();
@@ -963,9 +977,9 @@ it("offers only the search model on first run", async () => {
     {name: "qwen3-4b-instruct-2507", file: "chat.gguf", size: 2497280448, license: "Apache-2.0", source: "chat-source", verified: false}
   ]});
   render(<App />);
-  expect(await at("Settings").findByText(/Search model, 635 MB/)).toBeInTheDocument();
+  expect(await at("Models").findByText(/Search model, 635 MB/)).toBeInTheDocument();
   expect(screen.queryByText(/qwen3-4b-instruct-2507/)).not.toBeInTheDocument();
-  expect(at("Settings").getByRole("button", {name: /Download search model/})).toHaveTextContent("635 MB");
+  expect(at("Models").getByRole("button", {name: /Download search model/})).toHaveTextContent("635 MB");
 });
 
 it("disables Search and Ask on a recipe mismatch at launch", async () => {
@@ -984,7 +998,7 @@ it("prefills Re-index and enables search after the recipe switch", async () => {
   render(<App />);
   await typeQuery();
   const button = await at("Library").findByRole("button", {name: "Re-index"});
-  expect(screen.getByPlaceholderText("Choose a folder to index")).toHaveValue("/previous/documents");
+  expect(await pathField()).toHaveValue("/previous/documents");
   await userEvent.click(button);
   await waitFor(() => expect(at("Ask").getByRole("button", {name: "Search"})).toBeEnabled());
   expect(invoke.mock.calls.some(([command, args]) => command === "pipeline_index" && args?.folder === "/previous/documents")).toBe(true);
@@ -994,7 +1008,7 @@ it("asks for a folder when Re-index has no known source", async () => {
   modelsInvoke.mockResolvedValue({...readyModels, needs_reindex: true});
   render(<App />);
   expect(await at("Library").findByRole("button", {name: "Re-index"})).toBeDisabled();
-  expect(screen.getByPlaceholderText("Choose a folder to index")).toHaveValue("");
+  expect(await pathField()).toHaveValue("");
 });
 
 it("keeps Search disabled when Re-index is cancelled", async () => {
@@ -1064,8 +1078,8 @@ it("shows checking and verified download stages and a completion message", async
   const pending = deferred();
   modelsInvoke.mockImplementation(async command => command === "models_status" ? missingModels : pending.promise);
   render(<App />);
-  await at("Settings").findByText(/Embedding model/);
-  await userEvent.click(at("Settings").getByRole("button", { name: /Download search model/ }));
+  await at("Models").findByText(/Embedding model/);
+  await userEvent.click(at("Models").getByRole("button", { name: /Download search model/ }));
   const channel = modelsInvoke.mock.calls.find(([command]) => command === "models_download")![1].progress;
   act(() => channel.onmessage({file: "test.gguf", stage: "checking"}));
   expect(screen.getByText("Checking test.gguf…")).toBeInTheDocument();
@@ -1088,10 +1102,11 @@ it("renders both answer paths for no_answer without a failure", async () => {
   await typeQuery();
   await waitFor(() => expect(at("Ask").getByRole("button", {name:"Ask"})).toBeEnabled());
   await userEvent.click(at("Ask").getByRole("button", {name:"Ask"}));
-  expect(await at("Settings").findByText("Get written answers on this computer.")).toBeInTheDocument();
+  expect(await at("Models").findByText("Get written answers on this computer.")).toBeInTheDocument();
   expect(screen.getAllByText(/uses about 4.0 GB of memory \(estimate\)/).every(element => element.textContent?.includes("Works offline. Search keeps working without it."))).toBe(true);
   expect(screen.getAllByText("Disk space needed: 2.2 GB").length).toBeGreaterThan(0);
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  at("Settings");
   expect(screen.getByText("With your API key.")).toBeInTheDocument();
   expect(screen.getByRole("heading", {name:"Claude Desktop", level:3})).toBeInTheDocument();
 });
@@ -1108,7 +1123,7 @@ it("refreshes background checking from models_changed without polling", async ()
   modelsInvoke.mockResolvedValue({...readyModels,answer:{state:"checking",pin:answerPin}});
   render(<App />);
   await typeQuery();
-  expect(await at("Settings").findByText("Checking your answer model")).toBeInTheDocument();
+  expect(await at("Models").findByText("Checking your answer model")).toBeInTheDocument();
   expect(at("Ask").getByRole("button",{name:"Search"})).toBeEnabled();
   modelsInvoke.mockResolvedValue({...readyModels,answer:{state:"ready",pin:answerPin}});
   await act(async () => { modelEvents.callback?.(); });
@@ -1125,10 +1140,10 @@ it("sends only the transfer cancel while adding answers and keeps Search enabled
   await typeQuery();
   await waitFor(() => expect(at("Ask").getByRole("button",{name:"Ask"})).toBeEnabled());
   await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
-  await userEvent.click(await at("Settings").findByRole("button",{name:/^Add answer model · /}));
+  await userEvent.click(await at("Models").findByRole("button",{name:/^Add answer model · /}));
   expect(at("Ask").getByRole("button",{name:"Search"})).toBeEnabled();
   expect(at("Ask").getByRole("button",{name:"Ask"})).toBeEnabled();
-  await userEvent.click(at("Settings").getByRole("button",{name:"Cancel"}));
+  await userEvent.click(at("Models").getByRole("button",{name:"Cancel"}));
   expect(modelsInvoke).toHaveBeenCalledWith("models_cancel",{kind:"transfer"});
   await act(async () => pending.resolve(undefined));
 });
@@ -1138,9 +1153,9 @@ it("keeps import failures visible while the verified search model remains usable
   render(<App />);
   await typeQuery();
   await waitFor(() => expect(at("Ask").getByRole("button",{name:"Search"})).toBeEnabled());
-  await userEvent.click(at("Settings").getByRole("button",{name:"Import from a folder"}));
-  await userEvent.type(at("Settings").getByLabelText("Model folder"),"/offline/models");
-  await userEvent.click(at("Settings").getByRole("button",{name:"Import models"}));
+  await userEvent.click(at("Models").getByRole("button",{name:"Import from a folder"}));
+  await userEvent.type(at("Models").getByLabelText("Model folder"),"/offline/models");
+  await userEvent.click(at("Models").getByRole("button",{name:"Import models"}));
   expect(await screen.findByText("answer.gguf: sha256 mismatch")).toBeInTheDocument();
   expect(at("Ask").getByRole("button",{name:"Search"})).toBeEnabled();
   expect(at("Ask").getByRole("button",{name:"Ask"})).toBeEnabled();
@@ -1154,12 +1169,12 @@ it.each(["ready", "failed"])("clears checking Ask state when models_changed repo
   await typeQuery();
   await waitFor(() => expect(at("Ask").getByRole("button",{name:"Ask"})).toBeEnabled());
   await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
-  expect(at("Settings").getAllByText("Checking your answer model")).toHaveLength(1);
+  expect(at("Models").getAllByText("Checking your answer model")).toHaveLength(1);
   expect(at("Ask").getByRole("button",{name:"Search"})).toBeEnabled();
   modelsInvoke.mockResolvedValue({...readyModels,answer:{state,pin:answerPin}});
   await act(async () => { modelEvents.callback?.(); });
   await waitFor(() => expect(screen.queryByText("Checking your answer model")).not.toBeInTheDocument());
-  if (state === "failed") expect(at("Settings").getByText(/Your answer model could not be checked/)).toBeInTheDocument();
+  if (state === "failed") expect(at("Models").getByText(/Your answer model could not be checked/)).toBeInTheDocument();
 });
 
 it("shows Checking during a cold Ask when verification could not be recorded", async () => {
@@ -1188,7 +1203,7 @@ it("offers every eligible tier largest first and adds Qwen3-4B directly on a sea
   await typeQuery();
   await waitFor(() => expect(at("Ask").getByRole("button",{name:"Ask"})).toBeEnabled());
   await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
-  const buttons = await at("Settings").findAllByRole("button",{name:/^Add answer model · /});
+  const buttons = await at("Models").findAllByRole("button",{name:/^Add answer model · /});
   expect(buttons).toHaveLength(3);
   expect(buttons.map(button => button.parentElement?.textContent)).toEqual([
     expect.stringContaining("Qwen3.6"),expect.stringContaining("Ministral 3 8B"),expect.stringContaining("Qwen3-4B")
@@ -1209,23 +1224,23 @@ it("refreshes a rejected answer_switch and re-enables model controls", async () 
   modelsInvoke.mockResolvedValue(initial);
   invoke.mockImplementation(command => command === "answer_switch" ? pending.promise : Promise.resolve({available:false}));
   render(<App />);
-  await userEvent.click(await at("Settings").findByRole("button",{name:"Use a smaller model"}));
-  await userEvent.click(at("Settings").getByRole("button",{name:"Switch to Small local model"}));
+  await userEvent.click(await at("Models").findByRole("button",{name:"Use a smaller model"}));
+  await userEvent.click(at("Models").getByRole("button",{name:"Switch to Small local model"}));
   modelsInvoke.mockResolvedValue({...initial,target:{pin:answerPin,state:"verified"}});
   await act(async () => { modelEvents.callback?.(); });
-  expect(at("Settings").getByRole("button",{name:"Turn off"})).toBeDisabled();
+  expect(at("Models").getByRole("button",{name:"Turn off"})).toBeDisabled();
   modelsInvoke.mockResolvedValue(initial);
   await act(async () => pending.reject("Switch cancelled"));
   expect(await screen.findByText("Switch cancelled")).toBeInTheDocument();
-  expect(at("Settings").getByRole("button",{name:"Turn off"})).toBeEnabled();
-  expect(at("Settings").getByRole("button",{name:"Switch to Small local model"})).toBeEnabled();
-  expect(at("Settings").getByRole("button",{name:"Import from a folder"})).toBeEnabled();
+  expect(at("Models").getByRole("button",{name:"Turn off"})).toBeEnabled();
+  expect(at("Models").getByRole("button",{name:"Switch to Small local model"})).toBeEnabled();
+  expect(at("Models").getByRole("button",{name:"Import from a folder"})).toBeEnabled();
 });
 
 it("shows installed RAM as 48 GB in the large-model warning", async () => {
   modelsInvoke.mockResolvedValue({...readyModels,answer:{state:"ready",pin:{...answerPin,name:"qwen3.6-35b-a3b"}},ram_bytes:48 * 2**30,offer:[answerTier]});
   render(<App />);
-  expect(await at("Settings").findByText("This model uses about 39 GB of memory on a Mac with 48 GB. A smaller model is available.")).toBeInTheDocument();
+  expect(await at("Models").findByText("This model uses about 39 GB of memory on a Mac with 48 GB. A smaller model is available.")).toBeInTheDocument();
 });
 
 
@@ -1255,7 +1270,7 @@ it.each(["downloading", "checking"])("polls %s progress at most every 500 ms and
 const apiReady = {default:"api_key",api_key:{enabled:true,provider:"anthropic",key_present:true,key_last4:"1234"},consent_current:true,cleanup_pending:false};
 it("shows both answer paths and the ChatGPT explanation before setup", async () => {
  cloudInvoke.mockResolvedValue({...apiReady,default:null,api_key:{enabled:false,provider:null,key_present:false,key_last4:null}});
- render(<App />);
+ render(<App />); at("Ask");
  expect(await screen.findByText("How should vectorAIz write answers?")).toBeInTheDocument();
  expect(screen.getByText("On this computer.")).toBeInTheDocument();
  expect(screen.getByText("With your API key.")).toBeInTheDocument();
@@ -1271,7 +1286,7 @@ it("requires disclosure, masks the key and clears it after checking", async () =
   if(command==="api_key_confirm") return fresh;
   if(command==="api_key_set") return pending.promise;
  });
- render(<App />);await screen.findByText("How should vectorAIz write answers?");
+ render(<App />); at("Ask");await screen.findByText("How should vectorAIz write answers?");
  await userEvent.click(within(screen.getByRole("complementary",{name:"How should vectorAIz write answers?"})).getByRole("button",{name:"Set up"}));
  expect(await screen.findByText("Question and matching passages go to Anthropic.")).toBeInTheDocument();expect(screen.queryByLabelText("API key")).not.toBeInTheDocument();
  await userEvent.click(screen.getByRole("button",{name:"Use Anthropic"}));
@@ -1317,7 +1332,7 @@ it("keeps Search and Index enabled during cloud Ask and ignores cancelled callba
  render(<App />);
  await typeQuery();
  await at("Settings").findByText("Saved key ending in 1234",{exact:false});
- await userEvent.type(at("Library").getByLabelText("Folder"),"/documents");await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
+ await userEvent.type(await pathField(),"/documents");await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
  expect(await screen.findByText("First token")).toBeInTheDocument();expect(at("Ask").getByRole("button",{name:"Search"})).toBeEnabled();expect(at("Library").getByRole("button",{name:"Index folder"})).toBeEnabled();
  await userEvent.click(at("Ask").getByRole("button",{name:"Search"}));expect(await screen.findByText("Search hit")).toBeInTheDocument();expect(screen.getByText("First token")).toBeInTheDocument();
  await userEvent.click(at("Library").getByRole("button",{name:"Index folder"}));await waitFor(()=>expect(invoke).toHaveBeenCalledWith("pipeline_index",expect.anything()));
@@ -1332,7 +1347,8 @@ it("labels the chosen provider and replaces partial tokens on failure", async ()
  await typeQuery();
  await at("Settings").findByText("Saved key ending in 1234",{exact:false});await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));expect(await screen.findByText("Account out of credit")).toBeInTheDocument();expect(screen.queryByText("Partial answer")).not.toBeInTheDocument();
  invoke.mockImplementation(async(command)=>command==="pipeline_ask"?{kind:"answer",text:"Answer",citations:[],answered_by:"anthropic"}:{available:false});
- await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));expect(screen.getAllByText("Answered by Anthropic")).toHaveLength(2);
+ expect(screen.getByText("Answered by Anthropic")).toBeVisible();
+ await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));expect(within(screen.getByRole("article")).getByText("Answered by Anthropic")).toBeVisible();
 });
 
 it("completes a local Ask and releases the pipeline after cloud Stop", async () => {
@@ -1347,7 +1363,8 @@ it("completes a local Ask and releases the pipeline after cloud Stop", async () 
  render(<App />);
  await typeQuery();
  await at("Settings").findByText("Saved key ending in 1234",{exact:false});
- await userEvent.type(at("Library").getByLabelText("Folder"),"/documents");
+ await userEvent.type(await pathField(),"/documents");
+ expect(at("Ask").getByText("Answered on this computer")).toBeVisible();
  await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
  expect(await screen.findByText("Local start")).toBeInTheDocument();
  expect(at("Ask").getByRole("button",{name:"Search"})).toBeDisabled();
@@ -1355,7 +1372,7 @@ it("completes a local Ask and releases the pipeline after cloud Stop", async () 
  expect(cloudInvoke).toHaveBeenCalledWith("api_key_stop",undefined);
  await act(async () => {tokens!.onmessage(" complete");pending.resolve({kind:"answer",text:"Local start complete",citations:[],answered_by:"local"});});
  expect(await at("Ask").findByText("Local start complete")).toBeInTheDocument();
- expect(screen.getAllByText("Answered on this computer")).toHaveLength(2);
+ expect(within(screen.getByRole("article")).getByText("Answered on this computer")).toBeVisible();
  for(const name of ["Index folder","Search","Ask"]) expect(controlView(name).getByRole("button",{name})).toBeEnabled();
 });
 
@@ -1369,10 +1386,10 @@ it("drops a superseded paused status after resume and keeps polling the download
   vi.useFakeTimers();
   try {
     await act(async () => { render(<App />); });
-    expect(at("Settings").getByText(/Download paused/)).toBeInTheDocument();
+    expect(at("Models").getByText(/Download paused/)).toBeInTheDocument();
     modelsInvoke.mockReturnValueOnce(slow.promise);
     await act(async () => { modelEvents.callback?.(); });
-    await act(async () => { at("Settings").getByRole("button",{name:/^Add answer model · /}).click(); });
+    await act(async () => { at("Models").getByRole("button",{name:/^Add answer model · /}).click(); });
     expect(invoke).toHaveBeenCalledWith("answer_add",{tierIndex:0});
     modelsInvoke.mockResolvedValue(downloading);
     await act(async () => { modelEvents.callback?.(); });
@@ -1404,7 +1421,7 @@ it.each(["wrong provider", "keyless", "saved current"])("A8 reuses only matching
 it("uses the saved OpenAI provider from the chooser", async () => {
   const status = {...apiReady,default:null,consent_current:false,api_key:{enabled:false,provider:"openai",key_present:false,key_last4:null}};
   cloudInvoke.mockImplementation(async (command,args) => command === "api_key_disclosure" ? {version:"current",strings:[`Use your ${args.provider === "openai" ? "OpenAI" : "Anthropic"} API key`]} : status);
-  render(<App />);
+  render(<App />); at("Ask");
   const chooser = await screen.findByRole("complementary",{name:"How should vectorAIz write answers?"});
   await userEvent.click(within(chooser).getByRole("button",{name:"Set up"}));
   expect(await screen.findByText("Use your OpenAI API key")).toBeInTheDocument();
@@ -1429,13 +1446,13 @@ it("offers answer models after turning off the smallest model from the smaller-m
   });
   render(<App />);
   await typeQuery();
-  await userEvent.click(await at("Settings").findByRole("button",{name:"Use a smaller model"}));
+  await userEvent.click(await at("Models").findByRole("button",{name:"Use a smaller model"}));
   expect(screen.queryByRole("button",{name:/^Switch to /})).not.toBeInTheDocument();
-  await userEvent.click(at("Settings").getByRole("button",{name:"Turn off"}));
+  await userEvent.click(at("Models").getByRole("button",{name:"Turn off"}));
   await waitFor(() => expect(screen.queryByRole("button",{name:"Turn off"})).not.toBeInTheDocument());
   await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
   expect(await screen.findByRole("complementary",{name:"How should vectorAIz write answers?"})).toBeInTheDocument();
-  expect(await at("Settings").findAllByRole("button",{name:/^Add answer model · /})).toHaveLength(3);
+  expect(await at("Models").findAllByRole("button",{name:/^Add answer model · /})).toHaveLength(3);
 });
 
 it("keeps the offered tier rows in place through download, checking and completion", async () => {
@@ -1450,7 +1467,7 @@ it("keeps the offered tier rows in place through download, checking and completi
   await typeQuery();
   await waitFor(() => expect(at("Ask").getByRole("button",{name:"Ask"})).toBeEnabled());
   await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
-  await at("Settings").findAllByRole("button",{name:/^Add answer model · /});
+  await at("Models").findAllByRole("button",{name:/^Add answer model · /});
   const rows = Array.from(container.querySelectorAll("[data-answer-tier]"));
   expect(rows.map(row => row.getAttribute("data-answer-tier"))).toEqual(["2","1","0"]);
   await userEvent.click(within(rows[2] as HTMLElement).getByRole("button"));
@@ -1486,7 +1503,7 @@ it("A8 requires disclosure for an upgraded keyless confirmation", async () => {
   const status = {...apiReady,default:null,consent_provider:"anthropic",consent_version_current:true,consent_current:false,
     api_key:{enabled:false,provider:null,key_present:false,key_last4:null}};
   cloudInvoke.mockImplementation(async command => command === "api_key_disclosure" ? {version:"current",strings:["Use your Anthropic API key"]} : status);
-  render(<App />);
+  render(<App />); at("Ask");
   const chooser = await screen.findByRole("complementary",{name:"How should vectorAIz write answers?"});
   expect(screen.getAllByRole("button",{name:"Set up"})).toHaveLength(1);
   await userEvent.click(within(chooser).getByRole("button",{name:"Set up"}));
@@ -1630,7 +1647,7 @@ it("hides unfinished emphasis during Ask and restores a finished unmatched marke
 it.each(["missing", "failed"])("allows reacquiring the pinned answer model when %s", async state => {
   modelsInvoke.mockResolvedValue({...readyModels, answer:{state,pin:answerPin},offer:[answerTier]});
   render(<App />);
-  expect(await at("Settings").findByRole("button",{name:/^Add answer model · /})).toBeEnabled();
+  expect(await at("Models").findByRole("button",{name:/^Add answer model · /})).toBeEnabled();
   expect(screen.queryByRole("button",{name:/^Switch to /})).not.toBeInTheDocument();
 });
 
@@ -1659,7 +1676,7 @@ it.each([
 it("A3.3.1 keeps exactly one Claude connect button with chooser and open disclosure", async () => {
   cloudInvoke.mockResolvedValue({default:null,api_key:{enabled:false},consent_current:false});
   appInvoke.mockImplementation(async command => command === "app_disclosure" ? {version:"current", strings:["Connect Claude Desktop","Disclosure","Removal","Connect Claude Desktop"], extension:"Extension disclosure"} : appStatus([]));
-  render(<App />);
+  render(<App />); at("Ask");
   await screen.findByRole("complementary",{name:"How should vectorAIz write answers?"});
   expect(screen.getAllByRole("button",{name:"Connect Claude Desktop"})).toHaveLength(1);
   await userEvent.click(screen.getByRole("button",{name:"Connect Claude Desktop"}));
@@ -1698,7 +1715,7 @@ it("A3.3.4 uses set up until an allowed request and keeps Test waiting for a fre
   const pending=deferred();
   const claude={...connectedApp,app:"claude_desktop",name:"Claude Desktop",last_call:null};
   appInvoke.mockImplementation(async command => command === "app_status" ? appStatus([claude]) : pending.promise);
-  render(<App />);
+  render(<App />); at("Ask");
   expect(await screen.findByText("Finish setting up vectorAIz in Claude Desktop, then ask it to search your vectorAIz library.")).toBeInTheDocument();
   expect(within(screen.getByRole("region", {name:"Ask your library"})).queryByText(/^Connected to/)).not.toBeInTheDocument();
   await userEvent.click(at("AI apps").getByRole("button",{name:"Test the connection"}));
@@ -1726,19 +1743,19 @@ it("A3.3.6 opens the API key panel inside Answers with your API key", async () =
 it("A3.3.7 keeps the active model outside offered tiers and offers download for missing models", async () => {
   modelsInvoke.mockResolvedValue({...readyModels,answer:{state:"ready",pin:{...answerPin,name:"Unlisted active model",sha256:"active",size:8_000_000_000}},offer:[answerTier]});
   render(<App />);
-  const inUse=await at("Settings").findByRole("button",{name:"In use"});
+  const inUse=await at("Models").findByRole("button",{name:"In use"});
   expect(inUse).toBeDisabled();
   expect(inUse.parentElement).toHaveTextContent("Unlisted active model");
-  await userEvent.click(at("Settings").getByRole("button",{name:"Use a smaller model"}));
-  expect(await at("Settings").findByRole("button",{name:/^Add answer model · /})).toBeEnabled();
+  await userEvent.click(at("Models").getByRole("button",{name:"Use a smaller model"}));
+  expect(await at("Models").findByRole("button",{name:/^Add answer model · /})).toBeEnabled();
   expect(screen.queryByRole("button",{name:/^Switch to /})).not.toBeInTheDocument();
 });
 it.each(["ready", "checking", "missing", "failed"])("shows In use for an unlisted pin only when ready (%s)", async state => {
   modelsInvoke.mockResolvedValue({...readyModels,answer:{state,pin:{...answerPin,name:"Unlisted active model",sha256:"active"}},offer:[answerTier]});
   render(<App />);
-  await at("Settings").findByRole("button",{name:"Use a smaller model"});
+  await at("Models").findByRole("button",{name:"Use a smaller model"});
   if (state === "ready") {
-    expect(at("Settings").getByRole("button",{name:"In use"})).toBeDisabled();
+    expect(at("Models").getByRole("button",{name:"In use"})).toBeDisabled();
   } else {
     expect(screen.queryByRole("button",{name:"In use"})).not.toBeInTheDocument();
   }
@@ -1767,7 +1784,7 @@ it.each(["claude_desktop", "other"])("A5.3 hides chooser Connect throughout the 
     if (command === "app_connect_other") return {client_id:connectedApp.client_id,bridge:"bridge",json:"JSON snippet",toml:"TOML snippet",command:"command"};
     return appStatus([]);
   });
-  render(<App />);
+  render(<App />); at("Ask");
   await screen.findByRole("complementary", {name:"How should vectorAIz write answers?"});
   const opener = kind === "claude_desktop" ? "Connect Claude Desktop" : "Connect another app";
   const expectOpeners = (visible: boolean) => {
@@ -1823,7 +1840,7 @@ it.each([true, false])("A6.2 hides chooser Connect for a Claude client (current=
     if (command === "app_confirm") {clients = clients.map(c => c.client_id === args.clientId ? {...c,consent_current:true} : c); return {};}
     if (command === "app_disconnect") {clients = clients.filter(c => c.client_id !== args.clientId); return {message:"Removed"};}
   });
-  render(<App />);
+  render(<App />); at("Ask");
   const chooser = await screen.findByRole("complementary", {name:"How should vectorAIz write answers?"});
   await at("AI apps").findByRole("button", {name:"Remove Claude Desktop"});
   expect(within(chooser).queryByRole("button", {name:"Connect Claude Desktop"})).not.toBeInTheDocument();
@@ -1846,17 +1863,17 @@ it.each(["revoked Claude", "other app"])("A6.2 shows chooser Connect with only a
   const client = kind === "revoked Claude" ? {...connectedApp,app:"claude_desktop",name:"Claude Desktop",revoked:true} : connectedApp;
   cloudInvoke.mockResolvedValue({default:null,api_key:{enabled:false},consent_current:false});
   appInvoke.mockResolvedValue(appStatus([client]));
-  render(<App />);
+  render(<App />); at("Ask");
   const chooser = await screen.findByRole("complementary", {name:"How should vectorAIz write answers?"});
   await waitFor(() => expect(appInvoke).toHaveBeenCalledWith("app_status", undefined));
   expect(within(chooser).getByRole("button", {name:"Connect Claude Desktop"})).toBeInTheDocument();
 });
 
-it("A7 opens on Ask and reaches all four views by Tab and Enter with aria-current", async () => {
+it("A7 opens on Home and reaches all five views by Tab and Enter with aria-current", async () => {
   render(<App />);
-  expect(screen.getByRole("heading", {name:"Ask your library"})).toBeVisible();
+  expect(screen.getByRole("heading", {name:"Home"})).toBeVisible();
   const user = userEvent.setup();
-  for (const name of ["Ask", "Library", "AI apps", "Settings"]) {
+  for (const name of ["Home", "Library", "Ask", "AI apps", "Settings"]) {
     await user.tab();
     const link = screen.getByRole("link", {name});
     expect(link).toHaveFocus();
@@ -1877,9 +1894,11 @@ it("A7 keeps the update banner on every view and manual results in Settings > Up
   }
   await userEvent.click(screen.getByRole("link", {name:"Settings"}));
   invoke.mockResolvedValue({available:false});
+  await userEvent.click(screen.getByRole("tab", {name:"Updates"}));
   await userEvent.click(screen.getByRole("button", {name:"Check for updates"}));
   const updates = screen.getByRole("region", {name:"Updates"});
   expect(await within(updates).findByText("vectorAIz is up to date.")).toBeVisible();
+  await userEvent.click(screen.getByRole("tab", {name:"About"}));
   const diagnostics = screen.getByText("Network activity and diagnostics").closest("details")!;
   expect(diagnostics.open).toBe(false);
   expect(within(diagnostics).getByText("Update checks: github.com (aidotmarket release downloads)")).toBeInTheDocument();
@@ -1897,7 +1916,7 @@ it.each(["download", "cancel", "error"])("A7 fresh profile downloads from Ask, f
       modelsInvoke.mockResolvedValue(readyModels);
     }
   });
-  render(<App />);
+  render(<App />); at("Ask");
   await userEvent.click(await screen.findByRole("button", {name:/Download search model/}));
   expect(screen.getByRole("link", {name:"Settings"})).toHaveAttribute("aria-current", "page");
   expect(screen.getByRole("button", {name:"Cancel"})).toHaveFocus();
@@ -1911,7 +1930,7 @@ it.each(["download", "cancel", "error"])("A7 fresh profile downloads from Ask, f
 
 it("A7 import from Ask focuses Model folder and keeps import results in Settings > Models", async () => {
   modelsInvoke.mockImplementation(async command => command === "models_status" ? missingModels : [{file:"test.gguf",result:"sha256 mismatch"}]);
-  render(<App />);
+  render(<App />); at("Ask");
   await userEvent.click(await screen.findByRole("button", {name:"Import from a folder"}));
   expect(screen.getByLabelText("Model folder")).toHaveFocus();
   await userEvent.type(screen.getByLabelText("Model folder"), "/models");
@@ -1931,7 +1950,7 @@ it.each(["success", "error", "cancel"])("A7 Add answer model from Ask reveals an
     if (command === "answer_add") {await pending.promise; if (outcome !== "success") throw outcome === "cancel" ? "Model acquisition cancelled" : "Download failed";}
     return {available:false};
   });
-  render(<App />);
+  render(<App />); at("Ask");
   await userEvent.click(await screen.findByRole("button", {name:"Add answer model"}));
   const add = await screen.findByRole("button", {name:/^Add answer model · /});
   expect(add).toHaveFocus();
@@ -1946,7 +1965,7 @@ it.each(["success", "error", "cancel"])("A7 Add answer model from Ask reveals an
 it.each(["local", "api_key"])("A7 inline %s choice on Ask focuses the surviving Question or search input", async path => {
   modelsInvoke.mockResolvedValue({...readyModels,answer:{state:"ready",pin:answerPin}});
   cloudInvoke.mockImplementation(async (command, args) => command === "answer_path_set" ? {...apiReady,default:args.path} : {...apiReady,default:null});
-  render(<App />);
+  render(<App />); at("Ask");
   await userEvent.click(await screen.findByRole("button", {name:path === "local" ? "Use on this computer" : "Use your API key"}));
   expect(screen.getByLabelText("Question or search")).toHaveFocus();
   expect(screen.queryByRole("complementary", {name:"How should vectorAIz write answers?"})).not.toBeInTheDocument();
@@ -1961,7 +1980,7 @@ it.each(["success", "cancel", "disclosure error", "confirm error", "save error"]
     if (command === "api_key_confirm") {if (outcome === "confirm error") throw "Consent failed"; return fresh;}
     if (command === "api_key_set") {if (outcome === "save error") throw "Key rejected"; saved = true; return apiReady;}
   });
-  render(<App />);
+  render(<App />); at("Ask");
   await userEvent.click(await screen.findByRole("button", {name:"Set up"}));
   const answers = screen.getByRole("region", {name:"Answers"});
   expect(within(answers).getByRole("dialog")).toBeVisible();
@@ -2004,7 +2023,7 @@ it.each(["success", "cancel", "error"])("A7 Claude from Ask follows disclosure, 
       return {client_id:claude.client_id,bundle:"vectoraiz.mcpb",opened:"reveal"};
     }
   });
-  render(<App />);
+  render(<App />); at("Ask");
   await userEvent.click(await screen.findByRole("button", {name:"Connect Claude Desktop"}));
   expect(await screen.findByRole("button", {name:"Grant access"})).toHaveFocus();
   if (outcome === "cancel") {
@@ -2058,7 +2077,7 @@ it.each(["local", "setup cancel", "setup error", "consent_required"])("A7 cloud 
 it.each([[true,false], [false,true], [true,true], [false,false]])("A7 empty-library privacy (API enabled=%s, Claude connected=%s)", async (api, claude) => {
   cloudInvoke.mockResolvedValue({...apiReady,default:api ? "api_key" : null,api_key:{...apiReady.api_key,enabled:api,key_present:api}});
   appInvoke.mockResolvedValue(appStatus(claude ? [{...connectedApp,app:"claude_desktop",name:"Claude Desktop"}] : []));
-  render(<App />);
+  render(<App />); at("Ask");
   await screen.findByRole("complementary", {name:"How should vectorAIz write answers?"}).catch(() => {});
   await waitFor(() => expect(appInvoke).toHaveBeenCalledWith("app_status",undefined));
   const footer = document.querySelector(".sidebar footer")!;
@@ -2078,7 +2097,7 @@ it.each([[true,false], [false,true], [true,true], [false,false]])("A7 empty-libr
 it("A7 routes Ask Re-index to Library and keeps indexing errors out of Ask", async () => {
   modelsInvoke.mockResolvedValue({...readyModels,needs_reindex:true,last_indexed_folder:"/docs"});
   invoke.mockImplementation(async command => {if (command === "pipeline_index") throw "Index failed"; return {available:false};});
-  render(<App />);
+  render(<App />); at("Ask");
   await userEvent.click(await screen.findByRole("button", {name:"Re-index"}));
   expect(screen.getByRole("link", {name:"Library"})).toHaveAttribute("aria-current", "page");
   const folders = screen.getByRole("region", {name:"Folders"});
@@ -2130,7 +2149,7 @@ it("A7 attributes a cloud error finishing during indexing to Ask, then an index 
   await typeQuery();
   await userEvent.click(await screen.findByRole("button", {name:"Ask"}));
   await userEvent.click(screen.getByRole("link", {name:"Library"}));
-  await userEvent.type(screen.getByLabelText("Folder"), "/docs");
+  await userEvent.type(await pathField(), "/docs");
   await userEvent.click(screen.getByRole("button", {name:"Index folder"}));
   await act(async () => asking.resolve({kind:"cloud_error",message:"Cloud unavailable"}));
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -2158,7 +2177,7 @@ it.each(["chooser", "cloud recovery", "automatic consent recovery"])("A7 reopens
   invoke.mockImplementation(async command => command === "pipeline_ask"
     ? {kind:"cloud_error",reason:origin === "automatic consent recovery" ? "consent_required" : "quota",message:"Cloud unavailable"}
     : {available:false});
-  render(<App />);
+  render(<App />); at("Ask");
   if (origin !== "chooser") await typeQuery();
   if (origin !== "chooser") await userEvent.click(await screen.findByRole("button", {name:"Ask"}));
   const trigger = () => screen.getByRole("button", {name:origin === "chooser" ? "Set up" : "Use your Anthropic or OpenAI API key"});
@@ -2177,7 +2196,7 @@ it.each(["chooser", "cloud recovery", "automatic consent recovery"])("A7 reopens
 it.each(["stored disabled key", "credential cleanup", "non-revoked app", "revoked app", "fresh"])("A7 first-run privacy respects %s", async state => {
   cloudInvoke.mockResolvedValue({...apiReady,default:null,api_key:{...apiReady.api_key,enabled:false,key_present:state === "stored disabled key"},cleanup_pending:state === "credential cleanup"});
   appInvoke.mockResolvedValue(appStatus(state.includes("app") ? [{...connectedApp,revoked:state === "revoked app"}] : []));
-  render(<App />);
+  render(<App />); at("Ask");
   await screen.findByRole("complementary", {name:"How should vectorAIz write answers?"});
   await waitFor(() => expect(appInvoke).toHaveBeenCalledWith("app_status", undefined));
   expect(!!screen.queryByText(/Everything stays on this computer/)).toBe(state === "fresh" || state === "revoked app");
@@ -2192,11 +2211,11 @@ it("A8 no_answer keeps the local chooser and model acquisition offers in Setting
   await userEvent.click(await screen.findByRole("button", {name:"Ask"}));
   await userEvent.click(await screen.findByRole("button", {name:"Add answer model"}));
   expect(screen.getByRole("link", {name:"Settings"})).toHaveAttribute("aria-current", "page");
-  expect(screen.getByRole("button", {name:"Add answer model"})).toBeInTheDocument();
   const offers = screen.getAllByRole("button", {name:/^Add answer model · /});
   expect(offers).toHaveLength(1);
   expect(offers[0]).toHaveFocus();
   expect(screen.getByRole("region", {name:"Models"})).toContainElement(offers[0]);
+  expect(at("Settings").getByRole("button", {name:"Add answer model"})).toBeInTheDocument();
 });
 
 
@@ -2209,11 +2228,11 @@ it.each([
 ])("A8 folder summary normalizes %s in both views", async (folder, path, name) => {
   expect(readableFolder(folder)).toEqual({path, name});
   modelsInvoke.mockResolvedValue({...readyModels,last_indexed_folder:folder});
-  render(<App />);
+  render(<App />); at("Ask");
   expect(await screen.findByTitle(path)).toHaveTextContent(name);
   expect(screen.getByTitle(path).textContent).toBe(name);
-  expect(at("Library").getByText(path)).toBeInTheDocument();
-  expect(screen.getByLabelText("Folder")).toHaveValue(path);
+  expect(within(at("Library").getByRole("table")).getByText(path)).toBeInTheDocument();
+  expect(await pathField()).toHaveValue(path);
   expect(screen.queryByText(/\\\\\?\\/)).not.toBeInTheDocument();
   invoke.mockImplementation(async command => command === "pipeline_index" ? {completed:2,skipped:1,failed:0,total:3} : {available:false});
   await userEvent.click(screen.getByRole("button", {name:"Index folder"}));
@@ -2275,7 +2294,8 @@ it.each(["cancel", "failure"])("A8 local chooser survives offers and acquisition
   render(<App />);
   await typeQuery();
   await userEvent.click(await screen.findByRole("button", {name:"Add answer model"}));
-  expect(screen.getByRole("button", {name:"Add answer model"})).toBeInTheDocument();
+  expect(at("Settings").getByRole("button", {name:"Add answer model"})).toBeInTheDocument();
+  at("Models");
   expect(screen.getAllByText(/uses about 4.0 GB/).length).toBeGreaterThan(0);
   await userEvent.click(await screen.findByRole("button", {name:/^Add answer model · /}));
   if (outcome === "cancel") await userEvent.click(screen.getByRole("button", {name:"Cancel"}));
@@ -2284,7 +2304,8 @@ it.each(["cancel", "failure"])("A8 local chooser survives offers and acquisition
   at("Ask");
   await userEvent.click(screen.getByRole("button", {name:"Ask"}));
   await userEvent.click(screen.getByRole("button", {name:"Add answer model"}));
-  expect(screen.getByRole("button", {name:"Add answer model"})).toBeInTheDocument();
+  expect(at("Settings").getByRole("button", {name:"Add answer model"})).toBeInTheDocument();
+  at("Models");
   expect(screen.getAllByText(/uses about 4.0 GB/).length).toBeGreaterThan(0);
 });
 
@@ -2300,7 +2321,7 @@ it("A8 uses only a known document count from existing indexing progress", async 
     return {available:false};
   });
   render(<App />);
-  await userEvent.type(at("Library").getByLabelText("Folder"), "/Users/max/Documents");
+  await userEvent.type(await pathField(), "/Users/max/Documents");
   await userEvent.click(screen.getByRole("button", {name:"Index folder"}));
   await waitFor(() => expect(screen.getByRole("button", {name:"Index folder"})).toBeEnabled());
   at("Ask");
@@ -2320,7 +2341,7 @@ it.each(["anthropic", "openai"] as const)("A8 %s setup confirms before entry, di
     if (command === "api_key_stop") state = {...state,default:null,consent_current:false,consent_provider:undefined,api_key:{...state.api_key,enabled:false,key_present:false,key_last4:null}};
     return state;
   });
-  render(<App />);
+  render(<App />); at("Ask");
   await userEvent.click(await screen.findByRole("button", {name:"Set up"}));
   await userEvent.selectOptions(screen.getByLabelText("Provider"),provider);
   expect(screen.queryByLabelText("API key")).not.toBeInTheDocument();
@@ -2412,7 +2433,9 @@ it("A8 Answers and Models keep their related controls in shared action rows", as
   expect(row).toHaveClass("actions");
   expect(row).toContainElement(screen.getByRole("button", {name:"Change provider"}));
   expect(row).toContainElement(screen.getByRole("button", {name:"Stop using Anthropic"}));
+  at("Models");
   expect(screen.getByRole("button", {name:"Use a smaller model"}).parentElement).toBe(screen.getByRole("button", {name:"Turn off"}).parentElement);
+  at("Settings");
   await userEvent.click(screen.getByRole("button", {name:"Change provider"}));
   const confirm = await screen.findByRole("button", {name:"Use OpenAI"});
   expect(confirm.parentElement).toHaveClass("actions");
@@ -2427,7 +2450,7 @@ it("A8 a backend consent refusal while selecting an apparently current saved key
     if (command === "api_key_disclosure") return {version:"new",strings:["Use your Anthropic API key","Transfer","Billing","Removal","Use Anthropic"]};
     return {...apiReady,default:null};
   });
-  render(<App />);
+  render(<App />); at("Ask");
   await userEvent.click(await screen.findByRole("button", {name:"Use your API key"}));
   expect(await screen.findByRole("button", {name:"Use Anthropic"})).toBeInTheDocument();
   expect(screen.queryByLabelText("API key")).not.toBeInTheDocument();
@@ -2444,15 +2467,15 @@ it("B2 shows the exact branding paragraph once on first run, without repeating o
   at("Settings"); at("Ask");
   expect(screen.queryByText(firstRunBrand)).not.toBeInTheDocument();
   mounted.unmount();
-  render(<App />);
+  render(<App />); at("Ask");
   await screen.findByText(/Your library is ready to search/);
   expect(screen.queryByText(firstRunBrand)).not.toBeInTheDocument();
 });
 
 it("B2 shows branding after the first search model becomes ready", async () => {
   modelsInvoke.mockResolvedValue(missingModels);
-  render(<App />);
-  await screen.findByText(/Search model needed/);
+  render(<App />); at("Ask");
+  await screen.findByText("Search model needed: download or import it first.");
   expect(screen.queryByText(firstRunBrand)).not.toBeInTheDocument();
   at("Settings");
   modelsInvoke.mockResolvedValue(readyModels);
@@ -2468,7 +2491,7 @@ it.each(["indexed library", "API key", "connected app"])("B2 omits the first-run
   if (state === "indexed library") modelsInvoke.mockResolvedValue({...readyModels,last_indexed_folder:"/docs"});
   if (state === "API key") cloudInvoke.mockResolvedValue(apiReady);
   if (state === "connected app") appInvoke.mockResolvedValue(appStatus([connectedApp]));
-  render(<App />);
+  render(<App />); at("Ask");
   await waitFor(() => expect(appInvoke).toHaveBeenCalledWith("app_status", undefined));
   expect(screen.queryByText(firstRunBrand)).not.toBeInTheDocument();
 });
@@ -2482,7 +2505,7 @@ it("B3 shows the repository licence, current version, owner and bundled notices 
   const licence = readFileSync("../LICENSE", "utf8").split("\n")[0].trim();
   invoke.mockImplementation(async command => command === "third_party_notices" ? "Bundled dependency notices" : {available:false});
   render(<App />);
-  const about = within(at("Settings").getByRole("region", {name:"About"}));
+  const about = within(at("About").getByRole("region", {name:"About"}));
   expect(about.getByText("vectorAIz")).toHaveTextContent("vectorAIz by ai.market");
   expect(about.getByText(`Version ${version}`)).toBeVisible();
   expect(about.getByText(licence)).toBeVisible();
@@ -2493,7 +2516,7 @@ it("B3 shows the repository licence, current version, owner and bundled notices 
 
 it("B3 cancels webview navigation and sends the canonical link through the native external opener", async () => {
   render(<App />);
-  const about = within(at("Settings").getByRole("region", {name:"About"}));
+  const about = within(at("About").getByRole("region", {name:"About"}));
   const link = about.getByRole("link", {name:"https://ai.market/vectoraiz"});
   expect(link).toHaveAttribute("href", "https://ai.market/vectoraiz");
   const click = new MouseEvent("click", {bubbles:true,cancelable:true});
@@ -2505,7 +2528,7 @@ it("B3 cancels webview navigation and sends the canonical link through the nativ
 it.each(["open_product_page", "third_party_notices"])("B3 reports %s failures in About", async command => {
   invoke.mockImplementation(async name => { if (name === command) throw "Could not open"; return {available:false}; });
   render(<App />);
-  const about = within(at("Settings").getByRole("region", {name:"About"}));
+  const about = within(at("About").getByRole("region", {name:"About"}));
   await userEvent.click(command === "open_product_page" ? about.getByRole("link") : about.getByRole("button", {name:"Third-party notices"}));
   expect(await about.findByRole("alert")).toHaveTextContent("Could not open");
 });
@@ -2515,7 +2538,7 @@ it("announces managed listing denial while keeping local library controls usable
     ? {available: false, listing_authority_preview_v1: false, code: "POLICY_DENIED", reason: "Listing is disabled by your organisation. Contact IT."}
     : {available: false});
   render(<App />);
-  at("Settings");
+  at("About");
   const listing = screen.getByRole("region", {name: "Listing availability"});
   expect(await within(listing).findByText("Listing is disabled by your organisation. Contact IT.")).toBeInTheDocument();
   expect(within(listing).getByText("Local indexing, search and answers remain available.")).toBeInTheDocument();
@@ -2529,7 +2552,7 @@ it("fails closed when listing availability cannot be read", async () => {
     return {available: false};
   });
   render(<App />);
-  at("Settings");
+  at("About");
   expect(await screen.findByText("Listing availability could not be checked. Try reopening Settings.")).toBeInTheDocument();
   expect(screen.queryByRole("button", {name: "Prepare listing"})).not.toBeInTheDocument();
 });
@@ -2588,9 +2611,9 @@ it("displays and searches specific delivered warnings including removed location
 
 it("confirms folder replacement, and cancel preserves the existing library", async () => {
   modelsInvoke.mockResolvedValue({...readyModels,last_indexed_folder:"C:/Existing library"});
-  render(<App />);
+  render(<App />); at("Ask");
   await screen.findByTitle("C:/Existing library"); at("Library");
-  fireEvent.change(screen.getByLabelText("Folder"), {target:{value:"C:/New library"}});
+  fireEvent.change(await pathField(), {target:{value:"C:/New library"}});
   await userEvent.click(screen.getByRole("button", {name:"Index folder"}));
   let dialog = within(screen.getByRole("dialog", {name:"Replace library folder?"}));
   expect(dialog.getByText("The documents in C:/Existing library will leave your library.")).toBeVisible();
@@ -2609,7 +2632,7 @@ it.each([String.raw`\\?\C:\folder\file.docx`, String.raw`\\?\UNC\server\share\fi
     return {available:false};
   });
   render(<App />); at("Library");
-  fireEvent.change(screen.getByLabelText("Folder"), {target:{value:"C:/folder"}});
+  fireEvent.change(await pathField(), {target:{value:"C:/folder"}});
   await userEvent.click(screen.getByRole("button", {name:"Index folder"}));
   expect(screen.getByRole("status")).toHaveTextContent(readableFolder(path).path);
   expect(screen.getByRole("status")).not.toHaveTextContent("\\\\?\\");
@@ -2634,9 +2657,9 @@ it("pages specific warnings and searches beyond the first warning page", async (
 
 it("Ask Re-index confirms replacement before indexing a different Library folder", async () => {
   modelsInvoke.mockResolvedValue({...readyModels,needs_reindex:true,last_indexed_folder:"C:/Existing library"});
-  render(<App />);
+  render(<App />); at("Ask");
   await screen.findByTitle("C:/Existing library"); at("Library");
-  fireEvent.change(screen.getByLabelText("Folder"), {target:{value:"C:/New library"}});
+  fireEvent.change(await pathField(), {target:{value:"C:/New library"}});
   await userEvent.click(screen.getByRole("link", {name:"Ask"}));
   await userEvent.click(screen.getByRole("button", {name:"Re-index"}));
   const dialog = within(screen.getByRole("dialog", {name:"Replace library folder?"}));

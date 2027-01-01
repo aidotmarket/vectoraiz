@@ -22,9 +22,9 @@ for path in [*(ROOT / "crates/vz-mcp/src").rglob("*.rs"),
     for number, line in enumerate(path.read_text().splitlines(), 1):
         if re.search(r"reqwest|TcpStream|TcpListener|UdpSocket|std::net|tokio::net::(tcp|udp)", line):
             errors.append(f"{path.relative_to(ROOT)}:{number}: Internet transport in local MCP boundary")
-# UI destinations are confined to the reviewed copy list in App.tsx.
+# UI destinations are confined to the reviewed copy list in lib/desktop.ts.
 for path in (ROOT / "app/src").rglob("*"):
-    if path.is_file() and path.suffix in {".ts", ".tsx"} and path.name != "App.tsx":
+    if path.is_file() and path.suffix in {".ts", ".tsx"} and path != ROOT / "app/src/lib/desktop.ts":
         if re.search(r"anthropic\.com|openai\.com", path.read_text()):
             errors.append(f"{path.relative_to(ROOT)}: provider destination outside UI strings file")
 if errors:

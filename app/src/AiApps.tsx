@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
-import { invoke } from "@tauri-apps/api/core";
+import { listen, invoke } from "./lib/native";
+import { Dialog } from "./components/ui/Dialog";
+import { Activity, Blocks, Plus, Plug, CircleCheck } from "lucide-react";
 
 export interface AppClient { client_id: string; app: string; name: string; created_at: string; created_at_display?: string; last_call_display?: string | null; last_call?: string | null; revoked: boolean; consent_current: boolean }
 interface Status { enabled: boolean; off: boolean; clients: AppClient[]; channel_error?: string; save_failed?: string; recent: {time: string; time_display?: string; client: string; tool: string; allowed: boolean; refusal_code?: string; result_count: number}[] }
@@ -124,7 +125,9 @@ export function AiApps({ready, setupRequest, onClients, installing, chooserOpen,
       focusTarget.current = clientId ? connectedTarget : opener.current?.id ? `#${opener.current.id}` : "#connect-claude";
     }
   }
-  const dialog = kind && <div className="actions app-dialog" role="dialog" aria-label={kind === "other" ? M3_COPY.generic : "Connect Claude Desktop"}>
+  const dialog = kind && <Dialog label={kind === "other" ? M3_COPY.generic : "Connect Claude Desktop"} onCancel={() => { if (!locked) closeDialog(); }}>
+    <div className="actions setup-fields">
+    {message && <p role="status">{message}</p>}
     {kind === "other" && !connection && <><h2>{M3_COPY.generic}</h2><p>{M3_COPY.genericText}</p><label>App name <input className="bg-white text-slate-950 p-2 w-full" value={name} maxLength={100} disabled={!!disclosure} onChange={e => setName(e.target.value)} /></label>{!disclosure && <button className={button} disabled={locked || !name.trim()} onClick={() => void open("other", name)}>Continue</button>}</>}
     {!connection && disclosure && <>
       {disclosure.strings.slice(0, 3).map((line, i) => i === 0 ? <h2 key={line}>{line}</h2> : <p key={line}>{line}</p>)}
@@ -138,16 +141,20 @@ export function AiApps({ready, setupRequest, onClients, installing, chooserOpen,
     </>}
     {connection && kind === "other" && <><p>Bridge path: {connection.bridge}</p><p>Client id: {connection.client_id}</p><h3>JSON</h3><pre>{connection.json}</pre><h3>Codex TOML</h3><pre>{connection.toml}</pre><h3>Command</h3><pre>{connection.command}</pre></>}
     <button id="app-done" className={button} disabled={locked} onClick={closeDialog}>{connection ? "Done" : "Cancel"}</button>
-  </div>;
+    </div>
+  </Dialog>;
   const visibleClients = status?.clients.filter(c => !c.revoked) ?? [];
   const dialogClient = connection?.client_id ?? confirmId;
   return <aside className="stack" aria-label={M3_COPY.title}>
-    <div className="actions">
-      <label className="toggle">AI apps <input type="checkbox" aria-label="AI apps On/Off" checked={!!status?.enabled && !status.off} disabled={locked} onChange={e => { void action(async () => {const result = await invoke<{message?: string}>("app_path_set", {enabled: e.target.checked}); setMessage(result.message ?? "");});}} /> {status?.enabled && !status.off ? "On" : "Off"}</label>
-      {!chooserOpen && !kind && <button id="connect-claude" className="button primary" disabled={locked} onClick={() => void open("claude_desktop")}>Connect Claude Desktop</button>}
+    <div className="card stack">
+      <div className="app-heading"><h2><Blocks />AI apps</h2>
+      <label className="toggle"> <input type="checkbox" aria-label="AI apps On/Off" checked={!!status?.enabled && !status.off} disabled={locked || !status} onChange={e => { void action(async () => {const result = await invoke<{message?: string}>("app_path_set", {enabled: e.target.checked}); setMessage(result.message ?? "");});}} /> {status?.enabled && !status.off ? "On" : "Off"}</label></div>
+      <p className="muted">Let connected apps search your library on this computer.</p>
+      {!status && !message && <p aria-live="polite">Checking connections…</p>}
+      {!chooserOpen && !kind && <button id="connect-claude" className="button primary" disabled={locked} onClick={() => void open("claude_desktop")}><Plug />Connect Claude Desktop</button>}
     </div>
     {visibleClients.map(c => <article className="card stack" aria-label={c.name} key={c.client_id}>
-      <h2>{c.name}</h2><p>Connected {c.created_at_display}</p>
+      <h2><CircleCheck />{c.name}</h2><p>Connected {c.created_at_display}</p>
       {c.last_call && <p>Last request {c.last_call_display}</p>}
       <p>{c.consent_current ? c.last_call ? M3_COPY.connected(c.name) : `Finish setting up vectorAIz in ${c.name}, then ask it to search your vectorAIz library.` : M3_COPY.stale(c.name)}</p>
       <div className="actions">
@@ -159,16 +166,18 @@ export function AiApps({ready, setupRequest, onClients, installing, chooserOpen,
       {kind === "other" && confirmId === c.client_id && dialog}
     </article>)}
     {kind === "claude_desktop" && !visibleClients.some(c => c.client_id === dialogClient) && <article className="card stack" aria-label="Claude Desktop">{dialog}</article>}
-    {message && <p role="status" className="whitespace-pre-wrap">{message}</p>}
+    {!kind && message && <p role="status" className="whitespace-pre-wrap">{message}</p>}
     {status?.channel_error && <p role="alert">{status.channel_error}</p>}
     {status?.save_failed && <div className="stack"><p role="alert">{status.save_failed}</p><div className="actions"><button className={button} disabled={locked} onClick={() => void action(async () => {await invoke("app_access_retry");})}>Retry</button></div></div>}
     {(!kind || (kind === "other" && !confirmId)) && <section className="card stack" aria-label={M3_COPY.generic}>
-      {!kind && <div className="actions"><button id="connect-other" className={button} disabled={locked} onClick={() => {opener.current = document.activeElement as HTMLElement; setKind("other"); setName(""); setDisclosure(undefined); setConnection(undefined); setConfirmId(undefined);}}>{M3_COPY.generic}</button></div>}
+      {!kind && <h2><Blocks />Other apps</h2>}
+      {!kind && <button id="connect-other" className={button} disabled={locked} onClick={() => {opener.current = document.activeElement as HTMLElement; setKind("other"); setName(""); setDisclosure(undefined); setConnection(undefined); setConfirmId(undefined);}}><Plus />{M3_COPY.generic}</button>}
       {kind === "other" && !confirmId && dialog}
     </section>}
-    <section className="card stack"><h2>Recent activity</h2>
+    <section className="card stack"><h2><Activity />Recent activity</h2>
       <div className="table-scroll"><table><thead><tr>{["Time", "App", "Request", "Result", "Results"].map(label => <th key={label} scope="col">{label}</th>)}</tr></thead>
       <tbody>{status?.recent.map((entry, i) => <tr key={i}><td>{entry.time_display}</td><td>{entry.client}</td><td>{entry.tool}</td><td>{entry.allowed ? `Allowed${entry.refusal_code ? ` · ${entry.refusal_code}` : ""}` : "Refused"}</td><td>{entry.allowed ? entry.result_count : ""}</td></tr>)}</tbody></table></div>
+      {status?.recent.length === 0 && <p className="muted">No recent activity.</p>}
     </section>
   </aside>;
 }
