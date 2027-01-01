@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Upload } from "lucide-react";
 import type { AppState } from "../hooks/useApp";
+import { VerificationBadge } from "../components/CatalogStatus";
 import { CleanedOutputActions } from "../components/CleanedOutputActions";
 import { AiHandoff } from "../components/AiHandoff";
 import { PolicyReference } from "../components/PolicyReference";
@@ -157,11 +158,12 @@ function Receipt({ receipt, state, batchId }: {
     <section className="card stack" aria-label="Scrub receipt">
       <div className="actions justify-between">
         <h2>Clean export receipt</h2>
-        <span className={verified ? "chip success" : "chip warning"}>
-          {verified && receipt.kept_columns_count ? `Passed with exclusions · ${receipt.kept_columns_count} kept` :
-            verified ? "Zero-Leak Verified" : receipt.status === "cancelled" ? "Cancelled" :
-            receipt.remaining_leaks_count ? `Failed — ${receipt.remaining_leaks_count} leak${receipt.remaining_leaks_count === 1 ? "" : "s"} remaining` : "Failed — verification incomplete"}
-        </span>
+        {verified && (receipt.verification_scope || receipt.kept_columns_count)
+          ? <VerificationBadge scope={receipt.verification_scope ?? "passed_with_exclusions"} kept={receipt.kept_columns_count ?? 0} />
+          : <span className={verified ? "chip success" : "chip warning"}>
+            {verified ? "Zero-Leak Verified" : receipt.status === "cancelled" ? "Cancelled" :
+              receipt.remaining_leaks_count ? `Failed — ${receipt.remaining_leaks_count} leak${receipt.remaining_leaks_count === 1 ? "" : "s"} remaining` : "Failed — verification incomplete"}
+          </span>}
       </div>
       {receipt.catalog_warning && <p role="alert">{receipt.catalog_warning}</p>}
       {receipt.error && <p role="alert">{message(receipt.error)}</p>}
@@ -177,6 +179,9 @@ function Receipt({ receipt, state, batchId }: {
       </dl>
       <div className="actions">
         <button className="button" onClick={copy}>Copy Receipt JSON</button>
+        <button className="button" onClick={() => state.viewCatalogRun(receipt.catalog_warning ? undefined : batchId)}>
+          View results in Library →
+        </button>
         {verified && batch?.exists && <CleanedOutputActions state={state} batch={batch} receipt />}
         {verified && batchId && !batch?.exists && <p role="alert">
           {batch ? "Folder missing" : "This export is unavailable in Cleaned outputs."}
@@ -420,9 +425,9 @@ export function PiiStudio({ state, control, onStart }: {
       const result = await receiptWatch.current.result;
       if (result) {
         setReceipt(result);
+        setBatchId(job.job_id);
         if (result.status === "done" && result.zero_leak_readback_passed) {
           await state.refreshCleanedOutputs();
-          setBatchId(job.job_id);
         }
       }
       return result;

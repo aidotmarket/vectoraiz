@@ -262,16 +262,18 @@ export type CleanedOutput = Pick<ScrubProvenanceReceipt,
   exists: boolean;
 };
 
-type VerificationScope = "readback_passed" | "passed_with_exclusions" | "review_required" | "unchecked";
-type DiskState = "present" | "possibly_changed" | "modified_since_verification" | "missing" | "unavailable";
+export type VerificationScope = "readback_passed" | "passed_with_exclusions" | "review_required" | "unchecked";
+export type DiskState = "present" | "possibly_changed" | "modified_since_verification" | "missing" | "unavailable";
 type CatalogPage = { offset?: number; limit?: number; search?: string };
 type CatalogTarget = "run" | "file" | "folder";
 export type CatalogRun = {
+  discovery_scope: string;
   run_id: string; status: string; actor: string; started_at: string; completed_at: string | null;
   output_dir: string; source_roots_json: string[]; policy_mode: string; verification_scope: VerificationScope;
   kept_columns_count: number; cleaned_count: number; skipped_count: number; failed_count: number;
 };
 export type CatalogFile = {
+  output_dir: string; policy_mode: string; metadata_stripped: boolean;
   id: number; run_id: string; source_path: string; source_sha256: string | null;
   output_path: string | null; output_sha256: string | null; outcome: "cleaned" | "skipped" | "failed";
   reason_code: string | null; disk_state?: DiskState; verification_scope: VerificationScope;

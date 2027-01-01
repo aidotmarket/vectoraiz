@@ -7,11 +7,14 @@ import {
 } from "../lib/native";
 import { Folder, CheckCircle2, RefreshCw, Database } from "lucide-react";
 import { ImportZone } from "../components/ImportZone";
-import { CleanedOutputActions, isIndexed, outputLabel } from "../components/CleanedOutputActions";
+import { CleanedOutputActions, isIndexed } from "../components/CleanedOutputActions";
+import { OutputBadge } from "../components/CatalogStatus";
+import { LibraryCatalog } from "./LibraryCatalog";
 import { sameFolder, type AppState } from "../hooks/useApp";
 import { readableFolder } from "../lib/desktop";
 
 export function Library({ state }: { state: AppState }) {
+  const [preview, setPreview] = useState<CleanedPreview>();
   const { models, indexedCount, indexing } = state;
   const folder = models?.last_indexed_folder;
   const known = indexedCount?.folder === folder ? indexedCount : undefined;
@@ -25,6 +28,9 @@ export function Library({ state }: { state: AppState }) {
             : "Index a folder to search its documents and ask questions."}
         </p>
       </header>
+      <LibraryCatalog state={state}
+        preview={(batchId, relative_path) => setPreview({ batchId, relative_path, name: readableFolder(relative_path).name })} />
+      {preview && <PreviewDialog file={preview} close={() => setPreview(undefined)} />}
       <CleanedOutputs state={state} />
       <h2>Input sources</h2>
       {state.selectedSources.length > 0 && state.cleanedOutputs.some((batch) => batch.exists)
@@ -110,9 +116,7 @@ function OutputCard({ state, batch }: { state: AppState; batch: CleanedOutput })
     <article className="card stack" id={focused ? "focused-cleaned-output" : undefined} tabIndex={-1}>
       <div className="actions justify-between">
         <h3>{readableFolder(batch.output_folder).name}</h3>
-        <span className={batch.exists ? "chip success" : "chip warning"}>
-          {outputLabel(batch)}
-        </span>
+        <OutputBadge batch={batch} report={state.folderReports.get(batch.output_folder)} />
         {indexed && <span className="chip success">Indexed &amp; Ready</span>}
       </div>
       <p className="muted break-all">{batch.output_folder}</p>
@@ -247,8 +251,10 @@ function Files() {
 // The native reader caps tables at 200 rows and text at 50,000 characters.
 const rowLimit = 200;
 
+type CleanedPreview = Pick<SourceList["files"][number], "name" | "relative_path"> & { batchId: string };
+
 function PreviewDialog({ file, close }: {
-  file: LibraryFile | (SourceList["files"][number] & { batchId: string });
+  file: LibraryFile | CleanedPreview;
   close: () => void;
 }) {
   const [sheet, setSheet] = useState<string>();

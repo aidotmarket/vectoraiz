@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Channel, invoke, resolvePaths, cleanedOutputsList, cleanedOutputsRemove,
-  type CleanedOutput, type SourceList,
+  type CleanedOutput, type SourceList, type FolderVerification,
 } from "../lib/native";
 import {
   formatSkippedFolders,
@@ -36,6 +36,10 @@ export function sameFolder(left: string | null | undefined, right: string) {
 
 export function useApp() {
   const [cleanedOutputs, setCleanedOutputs] = useState<CleanedOutput[]>([]);
+  const [folderReports, setFolderReports] = useState(new Map<string, FolderVerification>());
+  function saveFolderReport(folder: string, report: FolderVerification) {
+    setFolderReports(previous => new Map(previous).set(folder, report));
+  }
   const [cleanedError, setCleanedError] = useState("");
   const [expandedOutput, setExpandedOutput] = useState<string>();
   const outputRequest = useRef(0);
@@ -68,6 +72,7 @@ export function useApp() {
 
   const [indexedCount, setIndexedCount] = useState<{ folder: string; count: number; indexedAt: Date }>();
   const [view, setView] = useState<View>("Home");
+  const [catalogRun, setCatalogRun] = useState<string>();
   useEffect(() => {
     if (view === "Home" || view === "Library") void refreshCleanedOutputs();
   }, [view, refreshCleanedOutputs]);
@@ -77,11 +82,16 @@ export function useApp() {
   const [tab, setTab] = useState<Tab>("Answers");
   const content = useRef<HTMLElement>(null);
   function navigate(next: View, target?: string, section?: Tab) {
+    if (next !== "Library") setCatalogRun(undefined);
     setShowFirstRunBrand(false);
     focusTarget.current = target;
     if (next === "Settings") setTab(section ?? (models && !models.ready ? "Models" : "Answers"));
     if (content.current) content.current.scrollTop = 0;
     setView(next);
+  }
+  function viewCatalogRun(runId?: string) {
+    setCatalogRun(runId);
+    navigate("Library", runId ? "#tab-catalog-1" : "#tab-catalog-0");
   }
   // Keep the request until an asynchronously rendered target is available.
   useLayoutEffect(() => {
@@ -672,6 +682,10 @@ export function useApp() {
     ...publishing,
     view,
     navigate,
+    catalogRun,
+    viewCatalogRun,
+    folderReports,
+    saveFolderReport,
     content,
     tab,
     setTab,

@@ -11,7 +11,7 @@ import {
   TextQuote,
   Download,
 } from "lucide-react";
-import { outputLabel } from "../components/CleanedOutputActions";
+import { OutputBadge } from "../components/CatalogStatus";
 import { ImportZone } from "../components/ImportZone";
 import { M1_COPY, readableFolder } from "../lib/desktop";
 import type { AppState } from "../hooks/useApp";
@@ -143,9 +143,7 @@ export function Home({ state }: { state: AppState }) {
         <ShieldCheck />
         <strong>Cleaned output</strong>
         <span>{readableFolder(latest.output_folder).name} · {latest.files_processed} files</span>
-        <span className={latest.exists ? "chip success" : "chip warning"}>
-          {outputLabel(latest)}
-        </span>
+        <OutputBadge batch={latest} report={state.folderReports.get(latest.output_folder)} />
         <ArrowRight />
       </button>}
       <div className="home-grid">

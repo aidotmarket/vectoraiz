@@ -3077,6 +3077,236 @@ const cleanedList = {
   total_files: 1, total_bytes: 123, truncated: false,
 };
 
+const catalogRun = {
+  run_id: "export", actor: "ai:Analyst", output_dir: cleanedBatch.output_folder,
+  completed_at: cleanedBatch.completed_at, policy_mode: "relational_tokens", discovery_scope: "filtered",
+  status: "completed", verification_scope: "passed_with_exclusions", kept_columns_count: 2,
+  cleaned_count: 1, skipped_count: 1, failed_count: 0,
+};
+const catalogFile = {
+  ...catalogRun, id: 8, source_path: "/reports/book.xlsx", source_sha256: "a".repeat(64),
+  output_path: cleanedList.files[0].path, output_sha256: "b".repeat(64), outcome: "cleaned",
+  disk_state: "present", metadata_stripped: true, dropped_columns_count: 3, entity_counts_json: { EMAIL: 4, PERSON: 2 },
+  kept_columns_coords_json: [{ sheet: 2, column: 0, output_index: 1 }, { sheet: 2, column: 4, output_index: 2 }],
+};
+const sweepCounts = { present: 2, possibly_changed: 1, missing: 1, unavailable: 1 };
+
+function openCatalog() {
+  render(<App />);
+  at("Library");
+  return within(screen.getByRole("region", { name: "File and process catalog" }));
+}
+
+it("pages and searches both catalog lists and supports keyboard navigation to attention items", async () => {
+  const runs = Array.from({ length: 51 }, (_, i) => ({ ...catalogRun, run_id: String(i), output_dir: "/out/run-" + i }));
+  const files = runs.map((run, i) => ({ ...catalogFile, id: i, source_path: run.output_dir + ".csv" }));
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "catalog_sweep") return sweepCounts;
+    if (command === "catalog_runs") return runs.filter(run => run.output_dir.includes(args.search)).slice(args.offset, args.offset + args.limit);
+    if (command === "catalog_files") {
+      if (args.filter === "needs_attention") return [{ ...catalogFile, outcome: "skipped", reason_code: "unsupported_format" }];
+      return files.filter(file => file.source_path.includes(args.search)).slice(args.offset, args.offset + args.limit);
+    }
+  });
+  const catalog = openCatalog();
+  const tab = catalog.getByRole("tab", { name: "Runs" });
+  expect(tab).toHaveAttribute("aria-selected", "true");
+  expect(await catalog.findByText(/Last checked/)).toBeVisible();
+  expect(catalog.getByText("Possibly changed 1")).toBeVisible();
+  expect(await catalog.findAllByRole("listitem")).toHaveLength(50);
+  fireEvent.click(catalog.getByRole("button", { name: "Next runs" }));
+  expect(await catalog.findByText("run-50")).toBeVisible();
+  fireEvent.change(catalog.getByRole("searchbox"), { target: { value: "run-20" } });
+  expect(await catalog.findByText("run-20")).toBeVisible();
+  expect(catalog.queryByText("run-50")).toBeNull();
+  fireEvent.keyDown(tab, { key: "ArrowRight" });
+  const filesTab = catalog.getByRole("tab", { name: "Files" });
+  expect(filesTab).toHaveFocus();
+  expect(await catalog.findAllByRole("button", { name: /run-.*csv/ })).toHaveLength(50);
+  fireEvent.click(catalog.getByRole("button", { name: "Next files" }));
+  expect(await catalog.findByText("run-50.csv")).toBeVisible();
+  fireEvent.change(catalog.getByRole("searchbox"), { target: { value: "run-10" } });
+  expect(await catalog.findByText("run-10.csv")).toBeVisible();
+  fireEvent.click(catalog.getByRole("button", { name: "Cleaned" }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("catalog_files", expect.objectContaining({ filter: "cleaned", offset: 0, search: "run-10" })));
+  fireEvent.keyDown(filesTab, { key: "End" });
+  expect(catalog.getByRole("tab", { name: "Needs attention 1" })).toHaveFocus();
+  expect(await catalog.findByText(/Unsupported file format/)).toBeVisible();
+  expect(catalog.getByRole("tabpanel", { name: /Needs attention/ })).toBeVisible();
+  fireEvent.keyDown(document.activeElement!, { key: "Home" });
+  expect(tab).toHaveFocus();
+});
+
+it("filters by run, clears the filter and distinguishes verification and disk states", async () => {
+  const other = { ...catalogFile, id: 9, run_id: "other", source_path: "/other.csv", kept_columns_count: 0,
+    verification_scope: "readback_passed", disk_state: "missing" };
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "catalog_runs") return [catalogRun];
+    if (command === "catalog_sweep") return sweepCounts;
+    if (command === "catalog_files") return args.runId ? [catalogFile] : [
+      catalogFile, other, { ...other, id: 10, disk_state: "unavailable" },
+      { ...other, id: 11, disk_state: "modified_since_verification" },
+      { ...other, id: 12, disk_state: undefined, verification_scope: "review_required" },
+      { ...other, id: 13, disk_state: undefined, verification_scope: "unchecked" },
+    ];
+  });
+  const catalog = openCatalog();
+  expect(await catalog.findByText(/AI: Analyst/)).toHaveTextContent("Relational tokens");
+  fireEvent.click(catalog.getByRole("button", { name: "View files" }));
+  expect(await catalog.findByText("book.xlsx")).toBeVisible();
+  expect(invoke).toHaveBeenCalledWith("catalog_files", expect.objectContaining({ runId: "export", filter: "all" }));
+  expect(catalog.queryByText("other.csv")).toBeNull();
+  fireEvent.click(catalog.getByRole("button", { name: "Clear filter" }));
+  expect(await catalog.findAllByText("Readback passed")).toHaveLength(2);
+  expect(catalog.getByText("Passed with exclusions (2 kept columns)")).toHaveClass("warning");
+  expect(catalog.getByText("Modified since verification")).toHaveClass("danger");
+  expect(catalog.getByText("Review required")).toHaveClass("danger");
+  expect(catalog.getByText("Unchecked")).toHaveClass("neutral");
+  expect(catalog.getByText("Missing")).toHaveClass("danger");
+  expect(catalog.getByText("Unavailable")).toHaveClass("neutral");
+  expect(catalog.queryByText("Zero-Leak Verified")).toBeNull();
+});
+
+it("shows conflicting relational namespaces and changed hashes in the run and its tracked output", async () => {
+  cleanedListInvoke.mockResolvedValue([cleanedBatch]);
+  invoke.mockImplementation(async command => {
+    if (command === "catalog_runs") return [catalogRun];
+    if (command === "catalog_files") return [catalogFile];
+    if (command === "catalog_sweep") return sweepCounts;
+    if (command === "catalog_verify_folder") return {
+      verified: false, mixed_relational_runs: true, run_ids: ["export", "second"],
+      files: [{ path: catalogFile.output_path, disk_state: "modified_since_verification" }],
+      verification_scope: "review_required", kept_columns_count: 2,
+    };
+  });
+  const catalog = openCatalog();
+  fireEvent.click(await catalog.findByRole("button", { name: "Verify folder" }));
+  expect(invoke).toHaveBeenCalledWith("catalog_verify_folder", { outputFolder: catalogRun.output_dir });
+  const warning = await catalog.findByText(/cannot be safely joined/);
+  expect(warning).toHaveClass("warning");
+  expect(warning).toHaveTextContent("export, second");
+  expect(warning).toHaveTextContent("[PERSON_001]");
+  expect(catalog.getByRole("button", { name: "Index output" })).toBeEnabled();
+  expect(within(screen.getByRole("region", { name: "Cleaned outputs" })).getByText("Modified since verification")).toBeVisible();
+  fireEvent.click(catalog.getByRole("button", { name: "View files" }));
+  expect(await catalog.findByText("Modified since verification")).toBeVisible();
+  fireEvent.click(screen.getByRole("link", { name: "Home" }));
+  expect(screen.getByText("Modified since verification")).toBeVisible();
+});
+
+it("keeps the newest sweep when checks finish out of order and preserves legacy outputs", async () => {
+  const first = deferred();
+  cleanedListInvoke.mockResolvedValue([cleanedBatch]);
+  let checks = 0;
+  invoke.mockImplementation(async command => {
+    if (command === "catalog_sweep") return checks++ ? sweepCounts : first.promise;
+    if (command === "catalog_runs" || command === "catalog_files") return [];
+  });
+  const catalog = openCatalog();
+  expect(await catalog.findByText(/cannot be reconstructed automatically/)).toBeVisible();
+  expect(await screen.findByText("Cleaned from reports")).toBeVisible();
+  fireEvent.click(catalog.getByRole("button", { name: "Check files" }));
+  expect(await catalog.findByText("Present 2")).toBeVisible();
+  await act(async () => first.resolve({ ...sweepCounts, present: 999 }));
+  expect(catalog.getByText("Present 2")).toBeVisible();
+});
+
+it("inspects history, previews tracked files and writes attributed, append-only annotations", async () => {
+  cleanedListInvoke.mockResolvedValue([cleanedBatch]);
+  const target = { target_kind: "file", target_key: catalogFile.source_sha256, author: "user", created_at: "2026-01-01" };
+  const notes = [{ ...target, id: 1, body: "Agent review", author: "ai:Analyst", supersedes_id: null }];
+  let tags: (typeof target & { tag: string })[] = [];
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "catalog_sweep") return sweepCounts;
+    if (command === "catalog_runs") return [catalogRun];
+    if (command === "catalog_files") return [catalogFile];
+    if (command === "catalog_file_history") return {
+      files: [{ ...catalogFile, id: 6, run_id: "first", actor: "user", completed_at: "2025-01-01" }, catalogFile],
+      tags, notes: [...notes],
+    };
+    if (command === "catalog_add_note") {
+      notes.push({ ...target, id: notes.length + 1, body: args.body, supersedes_id: args.supersedesId ?? null });
+      return notes.length;
+    }
+    if (command === "catalog_set_tag") tags = args.remove ? [] : [{ ...target, tag: args.tag }];
+    if (command === "clean_file_preview") return { kind: "text", text: "Cleaned text", truncated: false };
+  });
+  const catalog = openCatalog();
+  fireEvent.click(await catalog.findByRole("tab", { name: /Needs attention/ }));
+  fireEvent.click(await catalog.findByText("book-cleaned.xlsx"));
+  const inspector = within(screen.getByRole("dialog", { name: "File timeline and notes" }));
+  expect(invoke).toHaveBeenCalledWith("catalog_file_history", { key: "8" });
+  expect(inspector.getByText("Original input (may contain personal data)")).toBeVisible();
+  expect(inspector.getByText("SHA-256 " + catalogFile.source_sha256)).toBeVisible();
+  expect(inspector.getByText("SHA-256 " + catalogFile.output_sha256)).toBeVisible();
+  expect(await inspector.findByText("Discovery scope · Filtered")).toBeVisible();
+  expect(inspector.getAllByRole("listitem")[0]).toHaveTextContent("Run first");
+  expect(inspector.getAllByRole("listitem")[1]).toHaveTextContent("Run export");
+  expect(inspector.getAllByRole("listitem")[1]).toHaveTextContent("EMAIL 4 · PERSON 2");
+  expect(inspector.getAllByRole("listitem")[1]).toHaveTextContent("3 dropped · 2 kept · Metadata stripped Yes");
+  expect(inspector.getAllByText("Sheet 2 · Input column 1 → output column 2")).toHaveLength(2);
+  expect(inspector.getByText("Notes stay private on this Mac and are never included in buyer packages.")).toBeVisible();
+  expect(inspector.getByText("Agent review").closest("article")).toHaveTextContent("AI: Analyst");
+  expect(inspector.queryByText("Edit / Supersede")).toBeNull();
+  fireEvent.change(inspector.getByLabelText("New tag"), { target: { value: "reviewed" } });
+  fireEvent.click(inspector.getByText("Add tag"));
+  fireEvent.click(await inspector.findByRole("button", { name: "Remove tag reviewed" }));
+  await waitFor(() => expect(inspector.queryByText("reviewed")).toBeNull());
+  expect(invoke).toHaveBeenCalledWith("catalog_set_tag", { targetKind: "file", targetKey: target.target_key, tag: "reviewed", remove: true });
+  fireEvent.change(inspector.getByLabelText("Add note"), { target: { value: "First note" } });
+  fireEvent.click(inspector.getByText("Save note"));
+  expect((await inspector.findByText("First note", { selector: "p" })).closest("article")).toHaveTextContent("You");
+  fireEvent.click(inspector.getByText("Edit / Supersede"));
+  fireEvent.change(inspector.getByLabelText("Superseding note"), { target: { value: "Revised note" } });
+  fireEvent.click(inspector.getByText("Save superseding note"));
+  expect(await inspector.findByText("Revised note", { selector: "p" })).toBeVisible();
+  expect(inspector.getByText("First note").closest("article")).toHaveTextContent("Superseded");
+  expect(invoke).toHaveBeenCalledWith("catalog_add_note", { targetKind: "file", targetKey: target.target_key, body: "Revised note", supersedesId: 2 });
+  fireEvent.click(inspector.getByText("Reveal in Finder"));
+  expect(invoke).toHaveBeenCalledWith("reveal_in_finder", { batchId: "export" });
+  fireEvent.click(inspector.getByText("Preview cleaned file"));
+  expect(await screen.findByText("Cleaned text")).toBeVisible();
+  expect(invoke).toHaveBeenCalledWith("clean_file_preview", expect.objectContaining({ batchId: "export", relativePath: "book-cleaned.xlsx" }));
+});
+
+it.each([false, true])("discloses kept columns and opens Library from the receipt (catalog warning: %s)", async warning => {
+  const picker = mockScrubPicker();
+  piiInvoke.mockImplementation(async (command, args) => {
+    if (command === "pii_scrub_preview") return {
+      preview_id: "preview", files_scanned: 1, files_skipped: 0, warnings: [],
+      entity_counts: {}, detected_columns: [], sample_diffs: [],
+    };
+    if (command === "pii_scrub_run") return { job_id: "export" };
+    if (command === "pii_scrub_receipt") return {
+      status: "done", zero_leak_readback_passed: true, remaining_leaks_count: 0,
+      files_processed: 1, files_skipped: 0, columns_dropped_count: 0, office_metadata_stripped: false,
+      tokens_replaced_by_kind: {}, kept_columns_count: 2, verification_scope: "passed_with_exclusions",
+      catalog_warning: warning ? "Could not save export history." : undefined,
+    };
+    return picker(command, args);
+  });
+  invoke.mockImplementation(async command => {
+    if (command === "catalog_files") return [catalogFile];
+    if (command === "catalog_runs") return [catalogRun];
+    return sweepCounts;
+  });
+  await selectScrubSources();
+  const run = screen.getByRole("button", { name: "Run Clean Export" });
+  await waitFor(() => expect(run).toBeEnabled());
+  fireEvent.click(run);
+  expect(await screen.findByText("Passed with exclusions (2 kept columns)")).toHaveClass("warning");
+  expect(screen.queryByText("Zero-Leak Verified")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "View results in Library →" }));
+  if (warning) {
+    expect(await screen.findByText(/AI: Analyst/)).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Runs" })).toHaveAttribute("aria-selected", "true");
+    return;
+  }
+  expect(await screen.findByText("book.xlsx")).toBeVisible();
+  expect(screen.getByRole("tab", { name: "Files" })).toHaveAttribute("aria-selected", "true");
+  expect(invoke).toHaveBeenCalledWith("catalog_files", expect.objectContaining({ runId: "export" }));
+});
+
 it("opens the latest cleaned output from Home and expands its files in Library", async () => {
   cleanedListInvoke.mockResolvedValue([cleanedBatch, {
     ...cleanedBatch, id: "older", output_folder: "/exports/old", exists: false,

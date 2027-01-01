@@ -1,4 +1,4 @@
-import type { KeyboardEvent } from "react";
+import type { KeyboardEvent, ReactNode } from "react";
 
 export const tabs = ["Answers", "Models", "Updates", "About"] as const;
 export type Tab = (typeof tabs)[number];
@@ -16,7 +16,7 @@ export function Tabs({
 }
 
 export function TabList<T extends string>({
-  label, items, active, select, disabled, className = "tabs", idFor = (item) => item,
+  label, items, active, select, disabled, className = "tabs", idFor = (item) => item, renderLabel,
 }: {
   label: string;
   items: readonly T[];
@@ -25,6 +25,7 @@ export function TabList<T extends string>({
   disabled?: boolean;
   className?: string;
   idFor?: (item: T, index: number) => string;
+  renderLabel?: (item: T) => ReactNode;
 }) {
   function move(event: KeyboardEvent, index: number) {
     const targets: Record<string, number> = {
@@ -54,7 +55,7 @@ export function TabList<T extends string>({
           onKeyDown={(event) => move(event, index)}
           onClick={() => select(tab)}
         >
-          {tab}
+          {renderLabel ? renderLabel(tab) : tab}
         </button>
       ))}
     </div>
