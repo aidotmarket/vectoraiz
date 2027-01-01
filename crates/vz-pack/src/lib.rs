@@ -6,6 +6,7 @@ pub mod export;
 pub mod handoff;
 pub mod listing_commands;
 pub mod listing_policy;
+pub mod pii_scrub;
 pub mod review;
 pub mod review_build;
 pub mod review_store;

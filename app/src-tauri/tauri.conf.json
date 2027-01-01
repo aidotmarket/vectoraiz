@@ -14,8 +14,10 @@
       {
         "label": "main",
         "title": "vectorAIz",
-        "width": 760,
-        "height": 540
+        "width": 1200,
+        "height": 800,
+        "minWidth": 960,
+        "minHeight": 640
       }
     ],
     "security": {

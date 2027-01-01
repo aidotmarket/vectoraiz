@@ -1,6 +1,8 @@
 use crate::{cloud, desktop_pipeline, mcp_apps, mcp_channel, mcp_tools, models, settings};
 use cloud::{cloud_failure, lifecycle_failure};
 use vz_core::cloud_gate::{self, Provider, SendError};
+mod pii;
+use pii::*;
 
 // The overlap smoke test must not depend on Search being slower than its UI poll.
 #[cfg(feature = "smoke-test")]
@@ -349,6 +351,7 @@ fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R>
         .manage(mcp_apps::Apps::default())
         .manage(PendingUpdate::default())
         .manage(EstateJobs::default())
+        .manage(PiiJobs::default())
         .plugin(tauri_plugin_updater::Builder::new().build());
     #[cfg(feature = "smoke-test")]
     let builder = builder.on_page_load(|webview, payload| {
@@ -390,6 +393,14 @@ fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R>
         estate_inventory_start,
         estate_inventory_page,
         estate_inventory_cancel,
+        pii_pick_folder,
+        pii_pick_files,
+        pii_pick_output_folder,
+        pii_resolve_paths,
+        pii_scrub_preview,
+        pii_scrub_run,
+        pii_scrub_cancel,
+        pii_scrub_receipt,
         estate_scan_start,
         estate_scan_page,
         estate_scan_cancel,
@@ -534,6 +545,7 @@ pub(crate) fn run() {
             app.state::<models::Operations>().cancel();
             app.state::<models::Operations>().cancel_transfer();
             app.state::<mcp_apps::Apps>().channel.stop.cancel();
+            app.state::<PiiJobs>().cancel_active();
             if let Some(job) = app.state::<EstateJobs>().current.lock().unwrap().as_ref() {
                 job.cancel.cancel();
             }
@@ -1813,6 +1825,11 @@ fn estate_inventory_start<R: tauri::Runtime>(
 ) -> Result<EstateStart, vz_pack::listing_commands::ListingFailure> {
     let policy = vz_pack::listing_policy::system();
     let lease = estate_policy(policy).map_err(|error| estate_failure(error.into()))?;
+    let roots = roots
+        .iter()
+        .map(|root| vz_core::estate_inventory::canonicalize_user_root(root))
+        .collect::<anyhow::Result<Vec<_>>>()
+        .map_err(vz_pack::listing_commands::ListingFailure::from)?;
     vz_core::estate_inventory::validate_inventory_roots(&roots, None)
         .map_err(vz_pack::listing_commands::ListingFailure::from)?;
     let run = || -> anyhow::Result<EstateStart> {

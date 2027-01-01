@@ -1,0 +1,321 @@
+//! Copy-only, offline export. Seller terms, preview samples and keys stay in memory.
+mod detect;
+mod formats;
+mod job;
+mod scope;
+#[cfg(test)]
+mod tests;
+
+use anyhow::{ensure, Result};
+use detect::{Detector, Kind};
+pub use scope::resolve_source;
+use scope::{Scope, Source};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
+pub use vz_core::estate_scan::Locale;
+use vz_core::pipeline::sha256;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    RelationalTokens,
+    CategoryTags,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    #[default]
+    Replace,
+    Drop,
+    Keep,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PiiScrubPolicy {
+    pub mode: Mode,
+    pub column_actions: BTreeMap<String, Action>,
+    pub blocklist_terms: Vec<String>,
+    pub allowlist_terms: Vec<String>,
+    pub strip_office_metadata: bool,
+    pub neutralize_filenames: bool,
+    pub locale: Option<Locale>,
+}
+
+impl Default for PiiScrubPolicy {
+    fn default() -> Self {
+        Self {
+            mode: Mode::default(),
+            column_actions: BTreeMap::new(),
+            blocklist_terms: vec![],
+            allowlist_terms: vec![],
+            strip_office_metadata: true,
+            neutralize_filenames: true,
+            locale: None,
+        }
+    }
+}
+
+type Counts = BTreeMap<String, u64>;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DetectedColumn {
+    pub column_key: String,
+    pub file_kind: String,
+    pub name: String,
+    pub entity_counts: Counts,
+    pub default_action: Action,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SampleDiff {
+    pub file_label: String,
+    pub location: String,
+    pub entity_kind: String,
+    pub before: String,
+    pub after: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PiiScrubPreview {
+    pub preview_id: String,
+    pub resolved_source_roots: Vec<String>,
+    pub resolved_output_dir: String,
+    pub files_scanned: u64,
+    pub files_skipped: u64,
+    pub detected_columns: Vec<DetectedColumn>,
+    pub entity_counts: Counts,
+    pub sample_diffs: Vec<SampleDiff>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ScrubProgress {
+    pub job_id: String,
+    pub phase: &'static str,
+    pub files_done: u64,
+    pub files_total: u64,
+    pub replacements_done: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScrubProvenanceReceipt {
+    pub status: String,
+    pub scrub_receipt_sha256: String,
+    pub source_manifest_sha256: String,
+    pub output_manifest_sha256: String,
+    pub policy_mode: String,
+    pub office_metadata_stripped: bool,
+    pub files_processed: u64,
+    pub files_skipped: u64,
+    pub columns_dropped_count: u64,
+    pub tokens_replaced_by_kind: Counts,
+    pub zero_leak_readback_passed: bool,
+    pub remaining_leaks_count: u64,
+    pub engine_version: String,
+    pub completed_at: String,
+    pub error: Option<String>,
+}
+
+fn canonical_hash(value: &impl Serialize) -> Result<String> {
+    let mut json = serde_json::to_value(value)?;
+    json.sort_all_objects();
+    Ok(sha256(&serde_json::to_vec(&json)?))
+}
+
+fn check(cancel: &AtomicBool) -> Result<()> {
+    ensure!(!cancel.load(Ordering::Acquire), "Cancelled");
+    Ok(())
+}
+
+struct Pass<'a> {
+    detector: &'a mut Detector,
+    policy: &'a PiiScrubPolicy,
+    cancel: &'a AtomicBool,
+    label: &'a str,
+    kind: &'a str,
+    preview: PiiScrubPreview,
+    dropped: u64,
+    kept: BTreeSet<usize>,
+    verify: bool,
+    samples: usize,
+}
+
+impl<'a> Pass<'a> {
+    fn new(
+        detector: &'a mut Detector,
+        policy: &'a PiiScrubPolicy,
+        source: &'a Source,
+        cancel: &'a AtomicBool,
+        samples: usize,
+    ) -> Self {
+        Self {
+            detector,
+            policy,
+            cancel,
+            label: &source.label,
+            kind: &source.kind,
+            preview: Default::default(),
+            dropped: 0,
+            kept: BTreeSet::new(),
+            verify: false,
+            samples,
+        }
+    }
+
+    fn text(
+        &mut self,
+        value: &str,
+        location: &str,
+        hint: Option<Kind>,
+        column: Option<usize>,
+    ) -> String {
+        let preview = &mut self.preview;
+        self.detector
+            .replace(value, hint, self.verify, |kind, before, after| {
+                *preview.entity_counts.entry(kind.into()).or_default() += 1;
+                if let Some(i) = column {
+                    *preview.detected_columns[i]
+                        .entity_counts
+                        .entry(kind.into())
+                        .or_default() += 1;
+                }
+                if preview.sample_diffs.len() < self.samples {
+                    preview.sample_diffs.push(SampleDiff {
+                        file_label: self.label.into(),
+                        location: location.into(),
+                        entity_kind: kind.into(),
+                        before: before.chars().take(256).collect(),
+                        after: after.into(),
+                    });
+                }
+            })
+    }
+
+    fn column(&mut self, name: &str, index: usize) -> Action {
+        if self.verify {
+            return if self.kept.contains(&index) {
+                Action::Keep
+            } else {
+                Action::Replace
+            };
+        }
+        let key = format!("{}:{index}", self.label);
+        let action = self
+            .policy
+            .column_actions
+            .get(&key)
+            .or_else(|| self.policy.column_actions.get(name))
+            .copied()
+            .unwrap_or_default();
+        self.preview.detected_columns.push(DetectedColumn {
+            column_key: key,
+            file_kind: self.kind.into(),
+            name: name.into(),
+            entity_counts: Counts::new(),
+            default_action: Action::Replace,
+        });
+        match action {
+            Action::Drop => self.dropped += 1,
+            Action::Keep => {
+                self.kept.insert(index - self.dropped as usize);
+                self.preview.warnings.push(format!(
+                    "{} column {} is kept unchanged and excluded from readback.",
+                    self.label,
+                    index + 1
+                ));
+            }
+            Action::Replace => {}
+        }
+        action
+    }
+
+    fn merge(self, preview: &mut PiiScrubPreview) {
+        preview
+            .detected_columns
+            .extend(self.preview.detected_columns);
+        preview.sample_diffs.extend(self.preview.sample_diffs);
+        preview.warnings.extend(self.preview.warnings);
+        for (kind, count) in self.preview.entity_counts {
+            *preview.entity_counts.entry(kind).or_default() += count;
+        }
+    }
+}
+
+fn skipped(kind: &str) -> String {
+    if matches!(kind, "docx" | "pptx" | "xlsx") {
+        format!("Office {kind} skipped because safe rebuild or inspection failed.")
+    } else {
+        "Skipped unsupported, oversized, changed or unreadable file.".into()
+    }
+}
+
+pub struct Prepared {
+    scope: Scope,
+    policy: PiiScrubPolicy,
+    manifest: String,
+    pub preview: PiiScrubPreview,
+}
+
+pub fn preview(
+    roots: &[PathBuf],
+    output: &Path,
+    policy: PiiScrubPolicy,
+    private: &[PathBuf],
+) -> Result<Prepared> {
+    let cancel = AtomicBool::new(false);
+    let mut scope = Scope::new(roots, output, private)?;
+    scope.discover(&policy, &cancel)?;
+    let mut preview = PiiScrubPreview {
+        preview_id: uuid::Uuid::new_v4().to_string(),
+        resolved_source_roots: scope
+            .roots
+            .iter()
+            .map(|r| scope::path_string(r))
+            .collect::<Result<_>>()?,
+        resolved_output_dir: scope::path_string(&scope.output)?,
+        files_skipped: scope.skipped,
+        warnings: scope.warnings.clone(),
+        ..Default::default()
+    };
+    let mut detector = Detector::new(&policy)?;
+    let mut labels = BTreeSet::new();
+    for source in &scope.sources {
+        if !formats::supported(&source.kind) {
+            preview.files_skipped += 1;
+            preview.warnings.push(skipped(&source.kind));
+            continue;
+        }
+        ensure!(
+            labels.insert(source.label.to_lowercase()),
+            "Duplicate output names. Enable filename neutralization."
+        );
+        let mut pass = Pass::new(
+            &mut detector,
+            &policy,
+            source,
+            &cancel,
+            500 - preview.sample_diffs.len(),
+        );
+        if source.read().and_then(|data| pass.process(data)).is_err() {
+            preview.files_skipped += 1;
+            preview.warnings.push(skipped(&source.kind));
+            continue;
+        }
+        pass.merge(&mut preview);
+        preview.files_scanned += 1;
+    }
+    let manifest = scope.manifest()?;
+    Ok(Prepared {
+        scope,
+        policy,
+        manifest,
+        preview,
+    })
+}

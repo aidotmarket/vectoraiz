@@ -572,6 +572,13 @@ fn worker_status(error: &anyhow::Error) -> Status {
     }
 }
 
+/// Resolve only a path explicitly selected by the user. Never use this for
+/// descendants discovered during a walk or to re-resolve a stored scope.
+pub fn canonicalize_user_root(path: &Path) -> Result<PathBuf> {
+    validate_root_path(path)?;
+    fs::canonicalize(path).context("Selected path is missing or unavailable")
+}
+
 pub fn validate_root_path(path: &Path) -> Result<()> {
     ensure!(
         path.is_absolute()
@@ -703,7 +710,21 @@ fn excluded_id(path: Option<&Path>) -> Result<Option<DirectoryId>> {
 }
 
 pub fn validate_inventory_roots(roots: &[PathBuf], excluded: Option<&Path>) -> Result<()> {
-    check_inventory_roots(roots, excluded_id(excluded)?)
+    let roots = roots
+        .iter()
+        .map(|root| canonicalize_user_root(root))
+        .collect::<Result<Vec<_>>>()?;
+    check_inventory_roots(&roots, excluded_id(excluded)?)
+}
+
+/// Open an already resolved source without following any further links.
+pub fn open_inventory_source(
+    path: &Path,
+    directory: bool,
+    excluded: Option<&Path>,
+) -> Result<File> {
+    validate_root_path(path)?;
+    Ok(open_source(path, directory, excluded_id(excluded)?)?)
 }
 
 fn check_inventory_roots(roots: &[PathBuf], excluded: Option<DirectoryId>) -> Result<()> {
@@ -1513,6 +1534,35 @@ mod tests {
         ffi::CString,
         os::unix::{ffi::OsStrExt, fs::symlink},
     };
+
+    #[test]
+    fn estate_inventory_resolves_selected_link_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let projects = base.join("projects");
+        let selected = base.join("selected");
+        fs::create_dir(&projects).unwrap();
+        fs::write(projects.join("file.txt"), "readable").unwrap();
+        symlink("file.txt", projects.join("nested.txt")).unwrap();
+        symlink(&projects, &selected).unwrap();
+        validate_inventory_roots(std::slice::from_ref(&selected), None).unwrap();
+        assert!(
+            validate_inventory_roots(std::slice::from_ref(&selected), Some(&projects)).is_err()
+        );
+        let root = canonicalize_user_root(&selected).unwrap();
+        let mut projector = Projector::new(PathBuf::new(), None, base.clone());
+        projector.inline = true;
+        let mut rows = Vec::new();
+        scan(&[root], None, &projector, &|| Ok(()), &mut |event| {
+            if let Event::Row(row) = event {
+                rows.push((row.relative_path, row.status));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(rows.contains(&(Some("file.txt".into()), Status::Extracted)));
+        assert!(rows.contains(&(Some("nested.txt".into()), Status::Symlink)));
+    }
 
     #[test]
     fn estate_inventory_keeps_worker_failures_item_level_when_another_projection_succeeds() {
