@@ -175,6 +175,8 @@ const report = checkpoint => window.__TAURI_INTERNALS__.invoke('self_test', { ch
   }
   if (window.__VZ_SMOKE__.acquisition) {
     await navigate('Settings');
+    await wait(() => document.querySelector('#tab-Models'));
+    document.querySelector('#tab-Models').click();
     await report('acquisition: empty model directory, awaiting model status');
     await wait(() => downloadButton() && !downloadButton().disabled);
     // Acquisition owns a 900s total budget and at most three UI attempts, in
@@ -310,7 +312,12 @@ const report = checkpoint => window.__TAURI_INTERNALS__.invoke('self_test', { ch
     }
   }
   await navigate('Settings');
-  const diagnostics = document.querySelector('main details');
+  await pipelineWait(() => document.querySelector('#tab-About'));
+  document.querySelector('#tab-About').click();
+  const diagnosticsSelector = 'main > .view[aria-label="Settings"] details';
+  await pipelineWait(() => document.querySelector('#tab-About[aria-selected="true"]')
+    && document.querySelector(diagnosticsSelector));
+  const diagnostics = document.querySelector(diagnosticsSelector);
   diagnostics.querySelector('summary').click();
   await pipelineWait(() => diagnostics.open && button('Run self-test') && !button('Run self-test').disabled);
   button('Run self-test').click();
