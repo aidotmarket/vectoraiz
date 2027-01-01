@@ -228,7 +228,8 @@ it("hides purchaser review when the exposure flag is off or managed policy denie
 });
 
 const { invoke, modelsInvoke, cloudInvoke, appInvoke, modelEvents, appEvents } = vi.hoisted(() => ({ invoke: vi.fn(), appInvoke: vi.fn(), modelsInvoke: vi.fn(), cloudInvoke: vi.fn(), appEvents: { callback: undefined as undefined | (() => void) }, modelEvents: { callback: undefined as undefined | (() => void) } }));
-const { piiInvoke, scrubEvents, dragEvents, controlEvent } = vi.hoisted(() => ({
+const { piiInvoke, cleanedListInvoke, scrubEvents, dragEvents, controlEvent } = vi.hoisted(() => ({
+  cleanedListInvoke: vi.fn(),
   dragEvents: new Set<(event: { payload: { type: string; paths: string[] } }) => void>(),
   piiInvoke: vi.fn(),
   scrubEvents: new Map<string, (event: { payload: unknown }) => void>(),
@@ -258,7 +259,7 @@ vi.mock("@tauri-apps/api/event", () => ({
   },
 }));
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: (command: string, args: unknown) => command.startsWith("pii_") || command.startsWith("ai_control_") ? piiInvoke(command, args) : command.startsWith("app_") ? appInvoke(command, args) : command === "cloud_status" || command.startsWith("api_key_") || command === "answer_path_set" ? cloudInvoke(command, args) : command.startsWith("models_") ? modelsInvoke(command, args) : invoke(command, args),
+  invoke: (command: string, args: unknown) => command === "cleaned_outputs_list" ? cleanedListInvoke() : command.startsWith("pii_") || command.startsWith("ai_control_") ? piiInvoke(command, args) : command.startsWith("app_") ? appInvoke(command, args) : command === "cloud_status" || command.startsWith("api_key_") || command === "answer_path_set" ? cloudInvoke(command, args) : command.startsWith("models_") ? modelsInvoke(command, args) : invoke(command, args),
   Channel: class { onmessage = (_: unknown) => {}; },
 }));
 const readyModels = { ready: true, files: [] };
@@ -266,6 +267,7 @@ const missingModels = { ready: false, files: [{ name: "Embedding model", file: "
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.resetAllMocks(); });
 beforeEach(() => {
   localStorage.clear();
+  cleanedListInvoke.mockResolvedValue([]);
   piiInvoke.mockRejectedValue("Command not found");
   appInvoke.mockResolvedValue({enabled:false,off:false,clients:[],recent:[]});
   cloudInvoke.mockResolvedValue({default:"local",api_key:{enabled:false,provider:null,key_present:false,key_last4:null},consent_current:false,cleanup_pending:false});
@@ -3062,6 +3064,107 @@ it("cancels the active native preview using its start event", async () => {
   expect(scrubEvents.size).toBe(0);
 });
 
+const cleanedBatch = {
+  id: "export", output_folder: "/exports/verified", source_roots: ["/reports"],
+  files_processed: 2, files_skipped: 0, tokens_replaced_by_kind: { EMAIL: 3 },
+  completed_at: "2026-01-01", policy_mode: "relational_tokens", exists: true,
+  scrub_receipt_sha256: "a", output_manifest_sha256: "c",
+};
+
+const cleanedList = {
+  files: [{ path: "/exports/verified/book-cleaned.xlsx", relative_path: "book-cleaned.xlsx",
+    name: "book-cleaned.xlsx", kind: "xlsx", size_bytes: 123 }],
+  total_files: 1, total_bytes: 123, truncated: false,
+};
+
+it("opens the latest cleaned output from Home and expands its files in Library", async () => {
+  cleanedListInvoke.mockResolvedValue([cleanedBatch, {
+    ...cleanedBatch, id: "older", output_folder: "/exports/old", exists: false,
+  }]);
+  piiInvoke.mockResolvedValue(cleanedList);
+  render(<App />);
+  const latest = await screen.findByRole("button", { name: /Cleaned output verified · 2 files Zero-Leak Verified/ });
+  fireEvent.click(latest);
+  expect(await screen.findByRole("button", { name: "book-cleaned.xlsx" })).toBeVisible();
+  expect(screen.getByText("Folder missing")).toBeVisible();
+  expect(document.activeElement).toHaveTextContent("verified");
+});
+
+it("inspects and indexes a verified folder independently of raw file filters, then removes its entry", async () => {
+  mockSourceList();
+  const raw = piiInvoke.getMockImplementation()!;
+  piiInvoke.mockImplementation(async (command, args) => {
+    if (command === "pii_list_sources" && args.paths[0] === cleanedBatch.output_folder) return cleanedList;
+    return raw(command, args);
+  });
+  cleanedListInvoke.mockResolvedValue([cleanedBatch]);
+  invoke.mockImplementation(async command => {
+    if (command === "cleaned_outputs_remove") cleanedListInvoke.mockResolvedValue([]);
+    if (command === "clean_file_preview") return {
+      kind: "table", sheets: ["First", "Second"], columns: ["Contact"], rows: [["[EMAIL_001]"]], total_rows: 201,
+    };
+    if (command === "pipeline_index") {
+      modelsInvoke.mockResolvedValue({ ...readyModels, last_indexed_folder: cleanedBatch.output_folder + "/" });
+      return { failed: 0, completed: 2, total: 2, skipped: 0 };
+    }
+  });
+  render(<App />);
+  at("Library");
+  expect(screen.getByRole("heading", { name: "Input sources" })).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Indexed library" })).toBeVisible();
+  const outputs = within(screen.getByRole("region", { name: "Cleaned outputs" }));
+  expect(await outputs.findByText("Cleaned from reports")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Choose Folder…" }));
+  fireEvent.click(await screen.findByRole("checkbox", { name: "one.csv" }));
+  expect(screen.getByText(/Indexing here uses your selected inputs/)).toBeVisible();
+  fireEvent.click(outputs.getByRole("button", { name: "View cleaned files" }));
+  fireEvent.click(await outputs.findByRole("button", { name: "book-cleaned.xlsx" }));
+  const dialog = within(await screen.findByRole("dialog", { name: "File Preview" }));
+  expect(await dialog.findByText("[EMAIL_001]")).toBeVisible();
+  fireEvent.click(dialog.getByRole("tab", { name: "Second" }));
+  fireEvent.click(await dialog.findByRole("button", { name: "Next rows" }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("clean_file_preview", {
+    batchId: "export", relativePath: "book-cleaned.xlsx", sheet: 1, offset: 200, limit: 50000,
+  }));
+  fireEvent.click(dialog.getByRole("button", { name: "Close" }));
+  fireEvent.click(outputs.getByRole("button", { name: "Reveal in Finder" }));
+  expect(invoke).toHaveBeenCalledWith("reveal_in_finder", { batchId: "export" });
+  fireEvent.click(outputs.getByRole("button", { name: "Index cleaned output" }));
+  expect(invoke).toHaveBeenCalledWith("pipeline_index", {
+    folder: cleanedBatch.output_folder, progress: expect.anything(), includeFiles: undefined, excludeFiles: undefined,
+  });
+  expect(await outputs.findByText("Indexed & Ready")).toBeVisible();
+  expect(screen.queryByText(/Indexing here uses your selected inputs/)).toBeNull();
+  fireEvent.click(outputs.getByRole("button", { name: "Remove from list" }));
+  expect(invoke).toHaveBeenCalledWith("cleaned_outputs_remove", { id: "export" });
+  expect(await outputs.findByRole("button", { name: "Clean data" })).toBeVisible();
+});
+
+it("downloads the search model and opens buyer review only after indexing the cleaned output", async () => {
+  modelsInvoke.mockResolvedValue(missingModels);
+  cleanedListInvoke.mockResolvedValue([cleanedBatch]);
+  invoke.mockImplementation(async command => {
+    if (command === "listing_status") return { listing_authority_preview_v1: true, code: "REVIEW_REQUIRED" };
+    if (command === "pipeline_index") {
+      modelsInvoke.mockResolvedValue({ ...readyModels, last_indexed_folder: cleanedBatch.output_folder });
+      return { failed: 0, completed: 2, total: 2, skipped: 0 };
+    }
+  });
+  render(<App />);
+  at("Library");
+  expect(await screen.findByRole("button", { name: "Download search model & index cleaned output" })).toBeEnabled();
+  modelsInvoke.mockResolvedValue(readyModels);
+  fireEvent.click(await screen.findByRole("button", { name: "Index & prepare for Market →" }));
+  expect(await screen.findByRole("region", { name: "Publish" })).toBeVisible();
+  expect(modelsInvoke).toHaveBeenCalledWith("models_download", expect.anything());
+  expect(invoke).toHaveBeenCalledWith("pipeline_index", expect.objectContaining({ folder: cleanedBatch.output_folder }));
+  expect(await screen.findByRole("region", { name: "What your buyer receives" })).toBeVisible();
+  at("Library");
+  fireEvent.click(await screen.findByRole("button", { name: "Publish to ai.market →" }));
+  expect(screen.getByRole("region", { name: "Publish" })).toBeVisible();
+  expect(invoke.mock.calls.filter(([name]) => name === "pipeline_index")).toHaveLength(1);
+});
+
 it("filters samples, requires a fresh policy and copies only the receipt even for an instant export", async () => {
   const user = userEvent.setup();
   const picker = mockScrubPicker();
@@ -3098,6 +3201,7 @@ it("filters samples, requires a fresh policy and copies only the receipt even fo
     if (command === "pii_scrub_receipt") return { ...receipt, blocklist_terms: ["maria"], before: "a@example.org" };
     return picker(command, args);
   });
+  cleanedListInvoke.mockResolvedValueOnce([]).mockResolvedValue([cleanedBatch]);
   await selectScrubSources();
   const run = await screen.findByRole("button", { name: "Run Clean Export" });
   fireEvent.click(await screen.findByRole("button", { name: "Contact" }));
@@ -3121,6 +3225,13 @@ it("filters samples, requires a fresh policy and copies only the receipt even fo
   await user.click(screen.getByRole("button", { name: "Copy Receipt JSON" }));
   expect(JSON.parse(await navigator.clipboard.readText())).toEqual(receipt);
   expect(run).toBeDisabled();
+  expect(cleanedListInvoke).toHaveBeenCalledTimes(2);
+  expect(await screen.findByRole("button", { name: "Index cleaned files →" })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "Reveal in Finder" }));
+  expect(invoke).toHaveBeenCalledWith("reveal_in_finder", { batchId: "export" });
+  piiInvoke.mockResolvedValue(cleanedList);
+  fireEvent.click(screen.getByRole("button", { name: "View cleaned files in Library →" }));
+  expect(await screen.findByRole("button", { name: "book-cleaned.xlsx" })).toBeVisible();
 });
 
 it("pages through indexed files and previews sheets, rows, truncated text and unavailable files", async () => {

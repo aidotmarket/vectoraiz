@@ -1,10 +1,14 @@
 import { useEffect, useState } from "react";
 import { Dialog } from "../components/ui/Dialog";
 import { TabList } from "../components/ui/Tabs";
-import { filePreview, libraryFiles, type FilePreview, type LibraryFile, type LibraryPage } from "../lib/native";
+import {
+  cleanFilePreview, filePreview, libraryFiles, piiListSources,
+  type CleanedOutput, type FilePreview, type LibraryFile, type LibraryPage, type SourceList,
+} from "../lib/native";
 import { Folder, CheckCircle2, RefreshCw, Database } from "lucide-react";
 import { ImportZone } from "../components/ImportZone";
-import type { AppState } from "../hooks/useApp";
+import { CleanedOutputActions, isIndexed } from "../components/CleanedOutputActions";
+import { sameFolder, type AppState } from "../hooks/useApp";
 import { readableFolder } from "../lib/desktop";
 
 export function Library({ state }: { state: AppState }) {
@@ -21,6 +25,14 @@ export function Library({ state }: { state: AppState }) {
             : "Index a folder to search its documents and ask questions."}
         </p>
       </header>
+      <CleanedOutputs state={state} />
+      <h2>Input sources</h2>
+      {state.selectedSources.length > 0 && state.cleanedOutputs.some((batch) => batch.exists)
+        && !state.cleanedOutputs.some((batch) => batch.exists && state.selectedSources.length === 1
+          && sameFolder(state.selectedSources[0], batch.output_folder)) &&
+        <p className="notice warning">Indexing here uses your selected inputs. To index verified files, choose a batch under Cleaned outputs.</p>}
+      <ImportZone state={state} />
+      <h2>Indexed library</h2>
       {folder && (
         <section className="card stack indexed">
           <h2>
@@ -70,9 +82,94 @@ export function Library({ state }: { state: AppState }) {
         </section>
       )}
       {folder && !indexing && <Files key={folder} />}
-      <ImportZone state={state} />
+      {!folder && <p className="muted">No folder indexed yet.</p>}
     </section>
   );
+}
+
+function CleanedOutputs({ state }: { state: AppState }) {
+  return (
+    <section className="stack" aria-label="Cleaned outputs">
+      <h2>Cleaned outputs</h2>
+      {state.cleanedError && <p role="alert">{state.cleanedError}</p>}
+      {!state.cleanedOutputs.length && !state.cleanedError && <div className="card actions">
+        <p className="muted">Verified exports will appear here after you clean your files.</p>
+        <button className="button" onClick={() => state.navigate("Clean data")}>Clean data</button>
+      </div>}
+      {state.cleanedOutputs.map((batch) => <OutputCard key={batch.id} state={state} batch={batch} />)}
+    </section>
+  );
+}
+
+function OutputCard({ state, batch }: { state: AppState; batch: CleanedOutput }) {
+  const focused = state.expandedOutput === batch.id;
+  const [expanded, setExpanded] = useState(focused);
+  const indexed = isIndexed(state, batch);
+  const tokens = Object.values(batch.tokens_replaced_by_kind).reduce((sum, count) => sum + count, 0);
+  return (
+    <article className="card stack" id={focused ? "focused-cleaned-output" : undefined} tabIndex={-1}>
+      <div className="actions justify-between">
+        <h3>{readableFolder(batch.output_folder).name}</h3>
+        <span className={batch.exists ? "chip success" : "chip warning"}>
+          {batch.exists ? "Zero-Leak Verified" : "Folder missing"}
+        </span>
+        {indexed && <span className="chip success">Indexed &amp; Ready</span>}
+      </div>
+      <p className="muted break-all">{batch.output_folder}</p>
+      <p>Cleaned from {batch.source_roots.map((root) => readableFolder(root).name).join(", ")}</p>
+      <p className="muted">{new Date(batch.completed_at).toLocaleString()} · {batch.files_processed} files · {tokens.toLocaleString()} tokens replaced</p>
+      <div className="actions">
+        {batch.exists && <>
+          <button className="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+            {expanded ? "Hide cleaned files" : "View cleaned files"}
+          </button>
+          <CleanedOutputActions state={state} batch={batch} />
+        </>}
+        <button className="button" title="Keep files on disk" onClick={() => void state.removeCleanedOutput(batch.id)}>
+          Remove from list
+        </button>
+      </div>
+      {expanded && batch.exists && <CleanedFiles batch={batch} />}
+    </article>
+  );
+}
+
+function CleanedFiles({ batch }: { batch: CleanedOutput }) {
+  const [list, setList] = useState<SourceList>();
+  const [failed, setFailed] = useState(false);
+  const [selected, setSelected] = useState<SourceList["files"][number]>();
+  useEffect(() => {
+    let current = true;
+    void piiListSources([batch.output_folder]).then((result) => {
+      if (!current) return;
+      if (Array.isArray(result?.files)) setList(result);
+      else setFailed(true);
+    }).catch(() => { if (current) setFailed(true); });
+    return () => { current = false; };
+  }, [batch.output_folder]);
+
+  if (failed) return <p role="alert">Could not list cleaned files.</p>;
+  if (!list) return <p role="status">Loading cleaned files…</p>;
+  // Neutralized exports use dataset-000001 rather than the -cleaned suffix.
+  const files = list.files.filter((file) => /(?:-cleaned|^dataset-\d+)(?:\.[^.]+)?$/i.test(file.name));
+  return <>
+    {list.truncated && <p className="chip warning">File list truncated</p>}
+    {!files.length ? <p className="muted">No cleaned files found.</p> :
+      <div className="table-scroll max-h-[45vh]">
+        <table aria-label="Cleaned files">
+          <thead><tr><th scope="col">File</th><th scope="col">Type</th><th scope="col">Size</th></tr></thead>
+          <tbody>{files.map((file) => (
+            <tr key={file.relative_path}>
+              <td><button className="text-primary text-left font-medium hover:underline"
+                onClick={() => setSelected(file)}>{file.relative_path}</button></td>
+              <td>{file.kind}</td>
+              <td>{file.size_bytes.toLocaleString()} B</td>
+            </tr>
+          ))}</tbody>
+        </table>
+      </div>}
+    {selected && <PreviewDialog file={{ ...selected, batchId: batch.id }} close={() => setSelected(undefined)} />}
+  </>;
 }
 
 function Pagination({ offset, size, total, label, change }: {
@@ -150,7 +247,10 @@ function Files() {
 // The native reader caps tables at 200 rows and text at 50,000 characters.
 const rowLimit = 200;
 
-function PreviewDialog({ file, close }: { file: LibraryFile; close: () => void }) {
+function PreviewDialog({ file, close }: {
+  file: LibraryFile | (SourceList["files"][number] & { batchId: string });
+  close: () => void;
+}) {
   const [sheet, setSheet] = useState<string>();
   const [sheets, setSheets] = useState<string[]>([]);
   const [offset, setOffset] = useState(0);
@@ -158,7 +258,13 @@ function PreviewDialog({ file, close }: { file: LibraryFile; close: () => void }
   useEffect(() => {
     let current = true;
     setPreview(undefined);
-    void filePreview({ fileId: file.file_id, sheet, offset, limit: 50_000 }).then((result) => {
+    const request = "file_id" in file
+      ? filePreview({ fileId: file.file_id, sheet, offset, limit: 50_000 })
+      : cleanFilePreview({
+          batchId: file.batchId, relativePath: file.relative_path,
+          sheet: sheet ? sheets.indexOf(sheet) : undefined, offset, limit: 50_000,
+        });
+    void request.then((result) => {
       if (current) {
         setSheets(result.kind === "table" ? result.sheets : []);
         setPreview(result);
@@ -170,7 +276,7 @@ function PreviewDialog({ file, close }: { file: LibraryFile; close: () => void }
       }
     });
     return () => { current = false; };
-  }, [file.file_id, sheet, offset]);
+  }, [file, sheet, offset]);
 
   const table = preview?.kind === "table" && <>
     <div className="table-scroll max-h-[55vh]">

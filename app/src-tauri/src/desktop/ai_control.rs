@@ -559,6 +559,15 @@ impl AiControlState {
                     let mut state = json!(inner.snapshot);
                     state["agent_name"] = json!(inner.auth.as_ref().unwrap().request.agent_name);
                     state["activity"] = json!(inner.activity);
+                    let home = inner
+                        .socket
+                        .as_ref()
+                        .and_then(|socket| socket.path.parent())
+                        .and_then(Path::parent)
+                        .ok_or(MISSING)?;
+                    let outputs = vz_pack::pii_scrub::cleaned_outputs::summary(home)
+                        .map_err(|_| (500, "cleaned_outputs_unavailable"))?;
+                    state["cleaned_outputs"] = json!(outputs);
                     return Ok(state);
                 }
                 ("POST", "/v1/disconnect") => {
@@ -987,6 +996,40 @@ mod tests {
             assert_eq!(token.len(), 64);
             token.to_owned()
         }
+    }
+
+    #[tokio::test]
+    async fn cleaned_output_state_exposes_only_live_summary() {
+        let f = Fixture::new();
+        let token = f.allow().await;
+        let input = f.home.join("notes.txt");
+        let output = f.home.join("output");
+        fs::write(&input, "fixture").unwrap();
+        let plan = vz_pack::pii_scrub::preview(&[input], &output, Default::default(), &[]).unwrap();
+        let roots = plan.preview.resolved_source_roots.clone();
+        let receipt = plan.run("export".into(), &Default::default(), &mut |_| {});
+        vz_pack::pii_scrub::cleaned_outputs::record(
+            &f.home,
+            "export",
+            output.clone(),
+            roots,
+            &receipt,
+        )
+        .unwrap();
+        let (status, state) = f.call("state", None, &token).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            state["cleaned_outputs"],
+            json!([{
+                "id": "export", "output_folder": output, "completed_at": receipt.completed_at,
+                "files_processed": 1, "policy_mode": receipt.policy_mode, "exists": true
+            }])
+        );
+        fs::remove_dir_all(output).unwrap();
+        assert_eq!(
+            f.call("state", None, &token).await.1["cleaned_outputs"][0]["exists"],
+            false
+        );
     }
 
     #[tokio::test]

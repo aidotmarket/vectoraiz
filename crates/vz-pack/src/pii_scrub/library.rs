@@ -181,13 +181,28 @@ pub fn file_preview(
             _ => return none("indexed_file_changed"),
         }
     }
+    preview_opened(&path, file, sheet.map(Sheet::Name), offset, limit)
+}
+
+pub(super) enum Sheet<'a> {
+    Name(&'a str),
+    Index(usize),
+}
+
+pub(super) fn preview_opened(
+    path: &Path,
+    file: File,
+    sheet: Option<Sheet<'_>>,
+    offset: usize,
+    limit: usize,
+) -> Value {
     let kind = path
         .extension()
         .unwrap_or_default()
         .to_string_lossy()
         .to_lowercase();
     preview_file(&kind, file, sheet, offset, limit)
-        .unwrap_or_else(|_| none("unsupported_or_unreadable"))
+        .unwrap_or_else(|_| json!({"kind":"none","reason":"unsupported_or_unreadable"}))
 }
 
 struct Budget {
@@ -435,7 +450,7 @@ fn office_preview(file: File, kind: &str, mut offset: usize, limit: usize) -> Re
 fn preview_file(
     kind: &str,
     mut file: File,
-    sheet: Option<&str>,
+    sheet: Option<Sheet<'_>>,
     offset: usize,
     limit: usize,
 ) -> Result<Value> {
@@ -497,9 +512,11 @@ fn preview_file(
             let mut book: Xlsx<_> = calamine::open_workbook_from_rs(file)?;
             let names = book.sheet_names();
             ensure!(names.len() <= MAX_COLUMNS, "Too many sheets");
-            let name = sheet
-                .or_else(|| names.first().map(String::as_str))
-                .context("Empty workbook")?;
+            let name = match sheet {
+                Some(Sheet::Name(name)) => name,
+                Some(Sheet::Index(index)) => names.get(index).context("Unknown sheet")?,
+                None => names.first().context("Empty workbook")?,
+            };
             budget.reserve_table(0, 0, names.len())?;
             sheets.extend(names.iter().map(|s| budget.string(s)));
             let mut reader = book.worksheet_cells_reader(name)?;

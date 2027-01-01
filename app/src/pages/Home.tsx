@@ -30,6 +30,7 @@ export function Home({ state }: { state: AppState }) {
     cloud,
     appClients,
   } = state;
+  const latest = state.cleanedOutputs[0];
   const folder = models?.last_indexed_folder;
   const known = indexedCount?.folder === folder ? indexedCount : undefined;
   const { sources, picker } = state;
@@ -137,6 +138,15 @@ export function Home({ state }: { state: AppState }) {
           </section>
         ))}
       </div>
+      {latest && <button className="card actions" onClick={() => state.viewCleanedOutput(latest.id)}>
+        <ShieldCheck />
+        <strong>Cleaned output</strong>
+        <span>{readableFolder(latest.output_folder).name} · {latest.files_processed} files</span>
+        <span className={latest.exists ? "chip success" : "chip warning"}>
+          {latest.exists ? "Zero-Leak Verified" : "Folder missing"}
+        </span>
+        <ArrowRight />
+      </button>}
       <div className="home-grid">
         <ImportZone state={state} />
         <section className="card stack next">

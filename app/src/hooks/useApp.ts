@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Channel, invoke, resolvePaths, type SourceList } from "../lib/native";
+import {
+  Channel, invoke, resolvePaths, cleanedOutputsList, cleanedOutputsRemove,
+  type CleanedOutput, type SourceList,
+} from "../lib/native";
 import {
   formatSkippedFolders,
   formatIndexProgress,
@@ -26,9 +29,48 @@ import { useUpdates } from "./useUpdates";
 import { useModels } from "./useModels";
 import { usePublishing } from "./usePublishing";
 
+export function sameFolder(left: string | null | undefined, right: string) {
+  const normalize = (path: string) => readableFolder(path).path.replace(/\/+$/, "");
+  return !!left && normalize(left) === normalize(right);
+}
+
 export function useApp() {
+  const [cleanedOutputs, setCleanedOutputs] = useState<CleanedOutput[]>([]);
+  const [cleanedError, setCleanedError] = useState("");
+  const [expandedOutput, setExpandedOutput] = useState<string>();
+  const outputRequest = useRef(0);
+  const refreshCleanedOutputs = useCallback(async () => {
+    const request = ++outputRequest.current;
+    try {
+      const batches = await cleanedOutputsList();
+      if (request !== outputRequest.current) return;
+      if (!Array.isArray(batches)) throw new Error();
+      setCleanedOutputs(batches);
+      setCleanedError("");
+    } catch {
+      if (request === outputRequest.current) setCleanedError("Could not load cleaned outputs.");
+    }
+  }, []);
+
+  async function removeCleanedOutput(id: string) {
+    try {
+      await cleanedOutputsRemove(id);
+      await refreshCleanedOutputs();
+    } catch {
+      setCleanedError("Could not remove this output from the list.");
+    }
+  }
+
+  function viewCleanedOutput(id: string) {
+    setExpandedOutput(id);
+    navigate("Library", "#focused-cleaned-output");
+  }
+
   const [indexedCount, setIndexedCount] = useState<{ folder: string; count: number; indexedAt: Date }>();
   const [view, setView] = useState<View>("Home");
+  useEffect(() => {
+    if (view === "Home" || view === "Library") void refreshCleanedOutputs();
+  }, [view, refreshCleanedOutputs]);
   const focusTarget = useRef<string | undefined>(undefined);
   const setupOrigin = useRef<{ view: View; id: string }>({ view: "Ask", id: "chooser-api" });
   const claudeOrigin = useRef<{ view: View; id: string }>({ view: "Ask", id: "chooser-claude" });
@@ -216,7 +258,17 @@ export function useApp() {
       setReplaceFolder(true);
     else void indexFolder();
   }
-  async function indexFolder() {
+  async function indexCleanedOutput(batch: CleanedOutput, publish: boolean) {
+    if (!batch.exists || running || installing || modelBusyRef.current || !models) return;
+    const target = batch.output_folder;
+    selectSources([target]);
+    navigate("Library", "#index-feedback");
+    if (!models.ready && !(await acquireModels("download"))?.ready) return;
+    await indexFolder(target, publish);
+  }
+
+  async function indexFolder(cleanedFolder?: string, publish = false) {
+    const target = cleanedFolder ?? folder;
     setIndexMeter(undefined);
     setSearched(false);
     setIndexing(true);
@@ -245,16 +297,16 @@ export function useApp() {
       }
     };
     try {
-      const useSelection = selectedSources.length > 0 && folder === sources.indexFolder;
+      const useSelection = !cleanedFolder && selectedSources.length > 0 && folder === sources.indexFolder;
       const result = await invoke<Progress>("pipeline_index", {
-        folder, progress: channel,
+        folder: target, progress: channel,
         includeFiles: useSelection ? sources.includeFiles : undefined,
         excludeFiles: useSelection ? sources.excludeFiles : undefined,
       });
       active = false;
       if (typeof result?.path === "string") setIndexProgress(formatIndexProgress(result));
       const next = await refreshModels();
-      setSavedFolder(folder);
+      setSavedFolder(target);
       setIndexedCount(
         result?.failed === 0 &&
           Number.isInteger(result.completed) &&
@@ -268,6 +320,10 @@ export function useApp() {
             }
           : undefined,
       );
+      if (publish && result?.failed === 0 && !next?.needs_reindex && sameFolder(next?.last_indexed_folder, target)) {
+        publishing.setShowListingReview(true);
+        navigate("Publish");
+      }
       return result;
     } catch (cause) {
       let detail = String(cause);
@@ -681,6 +737,13 @@ export function useApp() {
     openAbout,
     requestIndexFolder,
     indexFolder,
+    cleanedOutputs,
+    cleanedError,
+    expandedOutput,
+    refreshCleanedOutputs,
+    removeCleanedOutput,
+    viewCleanedOutput,
+    indexCleanedOutput,
     search: () => searchLibrary(query),
     searchLibrary,
     acquireModels,

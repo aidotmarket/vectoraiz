@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Upload } from "lucide-react";
 import type { AppState } from "../hooks/useApp";
+import { CleanedOutputActions } from "../components/CleanedOutputActions";
 import { AiHandoff } from "../components/AiHandoff";
 import { PolicyReference } from "../components/PolicyReference";
 import { SourceList } from "../components/SourceList";
@@ -135,7 +136,12 @@ function receiptFields(receipt: ScrubProvenanceReceipt) {
   return Object.fromEntries(fields.map((field) => [field, receipt[field]]));
 }
 
-function Receipt({ receipt }: { receipt: ScrubProvenanceReceipt }) {
+function Receipt({ receipt, state, batchId }: {
+  receipt: ScrubProvenanceReceipt;
+  state: AppState;
+  batchId?: string;
+}) {
+  const batch = state.cleanedOutputs.find((entry) => entry.id === batchId);
   const [feedback, setFeedback] = useState("");
   const verified = receipt.status === "done" && receipt.zero_leak_readback_passed && receipt.remaining_leaks_count === 0;
   async function copy() {
@@ -169,6 +175,10 @@ function Receipt({ receipt }: { receipt: ScrubProvenanceReceipt }) {
       </dl>
       <div className="actions">
         <button className="button" onClick={copy}>Copy Receipt JSON</button>
+        {verified && batch?.exists && <CleanedOutputActions state={state} batch={batch} receipt />}
+        {verified && batchId && !batch?.exists && <p role="alert">
+          {batch ? "Folder missing" : "This export is unavailable in Cleaned outputs."}
+        </p>}
         <span role="status">{feedback}</span>
       </div>
     </section>
@@ -244,6 +254,7 @@ export function PiiStudio({ state, control, onStart }: {
   const [allowlist, setAllowlist] = useState("");
   const [preview, setPreview] = useState<PiiScrubPreview>();
   const [stale, setStale] = useState(false);
+  const [batchId, setBatchId] = useState<string>();
   const [receipt, setReceipt] = useState<ScrubProvenanceReceipt>();
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState<"picking" | "scanning" | "exporting">();
@@ -365,6 +376,7 @@ export function PiiStudio({ state, control, onStart }: {
     setError("");
     setProgress(undefined);
     setReceipt(undefined);
+    setBatchId(undefined);
     let unlisten: (() => void) | undefined;
     dispose.current = () => {
       unlisten?.();
@@ -404,7 +416,13 @@ export function PiiStudio({ state, control, onStart }: {
       pending.forEach(receive);
       pending.length = 0;
       const result = await receiptWatch.current.result;
-      if (result) setReceipt(result);
+      if (result) {
+        setReceipt(result);
+        if (result.status === "done" && result.zero_leak_readback_passed) {
+          await state.refreshCleanedOutputs();
+          setBatchId(job.job_id);
+        }
+      }
       return result;
     } catch (cause) {
       setError(message(cause));
@@ -659,7 +677,7 @@ export function PiiStudio({ state, control, onStart }: {
             }}>Cancel</button>}
           {preview && stale && !busy && !receipt && <p role="status">Refresh preview before exporting.</p>}
         </div>
-        {receipt && <Receipt receipt={receipt} />}
+        {receipt && <Receipt receipt={receipt} state={state} batchId={batchId} />}
       </div>
     </section>
   );

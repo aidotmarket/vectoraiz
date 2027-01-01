@@ -1,3 +1,4 @@
+use crate::cleaned_outputs::registry_home;
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -32,7 +33,7 @@ impl PiiJobs {
     }
 }
 
-pub(super) fn private_paths<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn private_paths<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<Vec<PathBuf>, String> {
     let local = app
         .path()
         .app_local_data_dir()
@@ -329,12 +330,31 @@ pub(super) fn pii_scrub_run<R: Runtime>(
     };
     tauri::async_runtime::spawn_blocking(move || {
         worker.execute(|worker| {
-            prepared.run(worker.progress.job_id.clone(), &cancel, &mut |progress| {
+            let preview = &prepared.preview;
+            let roots = preview.resolved_source_roots.clone();
+            let output = PathBuf::from(&preview.resolved_output_dir);
+            let receipt = prepared.run(worker.progress.job_id.clone(), &cancel, &mut |progress| {
                 worker.progress = progress.clone();
                 if !matches!(progress.phase, "done" | "failed" | "cancelled") {
                     let _ = worker.app.emit_to("main", "pii-scrub-progress", progress);
                 }
-            })
+            });
+            if receipt.status == "done" && receipt.zero_leak_readback_passed {
+                let saved = registry_home(&worker.app).and_then(|home| {
+                    pii_scrub::cleaned_outputs::record(
+                        &home,
+                        &worker.progress.job_id,
+                        output,
+                        roots,
+                        &receipt,
+                    )
+                    .map_err(|_| "Cleaned outputs registry unavailable".to_owned())
+                });
+                if saved.is_err() {
+                    eprintln!("Could not save verified export to Cleaned outputs");
+                }
+            }
+            receipt
         })
     });
     Ok(Started { job_id })
@@ -446,6 +466,7 @@ pub(super) async fn file_preview<R: Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cleaned_outputs::TestHome;
     use tauri::Listener;
 
     #[test]
@@ -522,7 +543,9 @@ mod tests {
 
     #[test]
     fn pii_scrub_worker_panic_publishes_failure_and_releases_job() {
+        let home = tempfile::tempdir().unwrap();
         let app = tauri::test::mock_builder()
+            .manage(TestHome(home.path().to_owned()))
             .manage(PiiJobs::default())
             .build(crate::test_context())
             .unwrap();
@@ -586,5 +609,8 @@ mod tests {
         assert!(jobs.active.is_none());
         assert_eq!(jobs.receipt.as_ref().unwrap().0, next.job_id);
         assert_eq!(jobs.receipt.as_ref().unwrap().1.status, "done");
+        let outputs = pii_scrub::cleaned_outputs::list(home.path()).unwrap();
+        assert_eq!(outputs[0].batch.id, next.job_id);
+        assert_eq!(outputs[0].batch.output_folder, root.join("output"));
     }
 }

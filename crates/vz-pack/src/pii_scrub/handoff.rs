@@ -39,7 +39,7 @@ pub struct Loaded {
     config: Option<Config>,
 }
 
-fn directory(home: &Path, create: bool) -> Result<Option<File>> {
+pub(super) fn directory(home: &Path, create: bool) -> Result<Option<File>> {
     let home = open_inventory_source(&home.canonicalize()?, true, None)?;
     let mode = Permissions::from_bits_truncate(0o700);
     if create {
@@ -70,16 +70,16 @@ fn directory(home: &Path, create: bool) -> Result<Option<File>> {
     Ok(Some(dir))
 }
 
-fn write_guide(dir: &File, text: &str) -> Result<()> {
-    match at::statat(dir, GUIDE, AtFlags::SYMLINK_NOFOLLOW) {
+pub(super) fn write_private(dir: &File, name: &str, bytes: &[u8]) -> Result<()> {
+    match at::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => ensure!(
             at::FileType::from_raw_mode(stat.st_mode) == at::FileType::RegularFile,
-            "unsafe_ai_guide"
+            "unsafe_private_file"
         ),
         Err(rustix::io::Errno::NOENT) => (),
         Err(error) => return Err(error.into()),
     }
-    let temp = format!(".guide-{}", uuid::Uuid::new_v4());
+    let temp = format!(".{name}-{}", uuid::Uuid::new_v4());
     let mode = Permissions::from_bits_truncate(0o600);
     let mut file = File::from(at::openat(
         dir,
@@ -89,9 +89,9 @@ fn write_guide(dir: &File, text: &str) -> Result<()> {
     )?);
     let result = (|| -> Result<()> {
         at::fchmod(&file, mode)?;
-        file.write_all(text.as_bytes())?;
+        file.write_all(bytes)?;
         file.sync_all()?;
-        at::renameat(dir, &temp, dir, GUIDE)?;
+        at::renameat(dir, &temp, dir, name)?;
         Ok(())
     })();
     if result.is_err() {
@@ -124,7 +124,7 @@ pub fn prepare(
 ) -> Result<Guide> {
     let dir = directory(home, true)?.context("ai_directory_missing")?;
     let guide_markdown = markdown(selected_sources, output_folder);
-    write_guide(&dir, &guide_markdown)?;
+    write_private(&dir, GUIDE, guide_markdown.as_bytes())?;
     let path = home.join(".vectoraiz");
     Ok(Guide {
         guide_path: path.join(GUIDE),

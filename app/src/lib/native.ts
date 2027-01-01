@@ -63,6 +63,10 @@ type Command =
   | "pii_scrub_receipt"
   | "library_files"
   | "file_preview"
+  | "cleaned_outputs_list"
+  | "cleaned_outputs_remove"
+  | "clean_file_preview"
+  | "reveal_in_finder"
   | "estate_inventory_start"
   | "estate_inventory_cancel"
   | "estate_inventory_page"
@@ -235,6 +239,23 @@ export type ScrubProvenanceReceipt = {
   completed_at: string;
   error: string | null;
 };
+
+export type CleanedOutput = Pick<ScrubProvenanceReceipt,
+  "completed_at" | "files_processed" | "files_skipped" | "tokens_replaced_by_kind" |
+  "policy_mode" | "scrub_receipt_sha256" | "output_manifest_sha256"
+> & {
+  id: string;
+  output_folder: string;
+  source_roots: string[];
+  exists: boolean;
+};
+
+export const cleanedOutputsList = () => invoke<CleanedOutput[]>("cleaned_outputs_list");
+export const cleanedOutputsRemove = (id: string) => invoke<void>("cleaned_outputs_remove", { id });
+export const revealInFinder = (batchId: string) => invoke<void>("reveal_in_finder", { batchId });
+export const cleanFilePreview = (args: {
+  batchId: string; relativePath: string; sheet?: number; offset?: number; limit?: number;
+}) => invoke<FilePreview>("clean_file_preview", args);
 
 export const piiScrubPreview = (sourceRoots: string[], outputDir: string, policy: PiiScrubPolicy, excludeFiles?: string[]) =>
   invoke<PiiScrubPreview>("pii_scrub_preview", { sourceRoots, outputDir, policy, excludeFiles });

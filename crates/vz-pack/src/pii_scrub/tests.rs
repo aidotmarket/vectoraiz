@@ -996,7 +996,29 @@ fn pii_scrub_xlsx_column_actions_are_sheet_local() {
             .status,
         "failed"
     );
-    assert!(run(prepare(policy(Action::Keep))).office_metadata_stripped);
+    let receipt = run(prepare(policy(Action::Keep)));
+    assert!(receipt.office_metadata_stripped);
+    let home = output.parent().unwrap();
+    cleaned_outputs::record(
+        home,
+        "test",
+        output.clone(),
+        vec![input.display().to_string()],
+        &receipt,
+    )
+    .unwrap();
+    let preview = cleaned_outputs::preview(
+        home,
+        "test",
+        Path::new("dataset-000001.xlsx"),
+        &[],
+        Some(2),
+        1,
+        1,
+    )
+    .unwrap();
+    assert_eq!(preview["columns"], serde_json::json!(["Address"]));
+    assert_eq!(preview["rows"], serde_json::json!([["[ADDRESS_002]"]]));
     let bytes = fs::read(output.join("dataset-000001.xlsx")).unwrap();
     let text = vz_core::office::inspect("a.xlsx", &bytes).unwrap().text();
     assert!(text.contains("Jane Doe") && text.contains("John Smith"));

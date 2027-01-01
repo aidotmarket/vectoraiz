@@ -1,4 +1,5 @@
 //! Copy-only, offline export. Seller terms, preview samples and keys stay in memory.
+pub mod cleaned_outputs;
 mod detect;
 mod formats;
 pub mod handoff;

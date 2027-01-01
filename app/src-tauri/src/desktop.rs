@@ -1,9 +1,11 @@
+use crate::cleaned_outputs::*;
 use crate::{cloud, desktop_pipeline, mcp_apps, mcp_channel, mcp_tools, models, settings};
 use cloud::{cloud_failure, lifecycle_failure};
 use vz_core::cloud_gate::{self, Provider, SendError};
 mod ai_control;
 use ai_control::*;
 mod pii;
+pub(crate) use pii::private_paths;
 use pii::*;
 
 // The overlap smoke test must not depend on Search being slower than its UI poll.
@@ -424,6 +426,10 @@ fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R>
         pii_scrub_receipt,
         library_files,
         file_preview,
+        cleaned_outputs_list,
+        cleaned_outputs_remove,
+        clean_file_preview,
+        reveal_in_finder,
         estate_scan_start,
         estate_scan_page,
         estate_scan_cancel,
