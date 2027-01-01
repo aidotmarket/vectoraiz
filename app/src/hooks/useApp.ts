@@ -1,0 +1,661 @@
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Channel, invoke, resolvePaths } from "../lib/native";
+import {
+  formatSkippedFolders,
+  formatIndexProgress,
+  readableFolder,
+  M1_COPY,
+  M2_COPY,
+  providerName,
+  type View,
+  type SkippedFolder,
+  type Progress,
+  type Hit,
+  type SearchReport,
+  type Citation,
+  type SelfTestResult,
+  type Provider,
+  type CloudStatus,
+  type Disclosure,
+} from "../lib/desktop";
+import type { AppClient } from "../AiApps";
+import type { Tab } from "../components/ui/Tabs";
+import { usePicker } from "./usePicker";
+import { useUpdates } from "./useUpdates";
+import { useModels } from "./useModels";
+import { usePublishing } from "./usePublishing";
+
+export function useApp() {
+  const [indexedCount, setIndexedCount] = useState<{ folder: string; count: number; indexedAt: Date }>();
+  const [view, setView] = useState<View>("Home");
+  const focusTarget = useRef<string | undefined>(undefined);
+  const setupOrigin = useRef<{ view: View; id: string }>({ view: "Ask", id: "chooser-api" });
+  const claudeOrigin = useRef<{ view: View; id: string }>({ view: "Ask", id: "chooser-claude" });
+  const [tab, setTab] = useState<Tab>("Answers");
+  const content = useRef<HTMLElement>(null);
+  function navigate(next: View, target?: string, section?: Tab) {
+    setShowFirstRunBrand(false);
+    focusTarget.current = target;
+    if (next === "Settings") setTab(section ?? (models && !models.ready ? "Models" : "Answers"));
+    if (content.current) content.current.scrollTop = 0;
+    setView(next);
+  }
+  // Keep the request until an asynchronously rendered target is available.
+  useLayoutEffect(() => {
+    if (!focusTarget.current) return;
+    const element = document.querySelector<HTMLElement>(focusTarget.current);
+    if (element && !element.closest("[hidden]") && !element.matches(":disabled")) {
+      element.focus();
+      element.scrollIntoView?.({ block: "nearest" });
+      focusTarget.current = undefined;
+    }
+  });
+  function addAnswerModel() {
+    setShowSmaller(true);
+    setAskState("no_answer");
+    navigate("Settings", "[data-answer-tier] button:not(:disabled)", "Models");
+  }
+  function startClaude() {
+    claudeOrigin.current = { view, id: "chooser-claude" };
+    navigate("AI apps");
+    setAppSetup((n) => n + 1);
+  }
+  function finishClaude(connected: boolean) {
+    if (!connected) navigate(claudeOrigin.current.view, `#${claudeOrigin.current.id}`);
+  }
+  const [cleanAvailable, setCleanAvailable] = useState(false);
+  useEffect(() => {
+    // An empty resolution checks availability without opening a panel or reading a folder.
+    let disposed = false;
+    void resolvePaths([])
+      .then(() => {
+        if (!disposed) setCleanAvailable(true);
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+    };
+  }, []);
+  async function importModels() {
+    navigate("Settings", "#model-picker", "Models");
+    setShowImport(true);
+    await modelPicker.choose("folder");
+  }
+  function downloadSearch() {
+    navigate("Settings", "#search-model-cancel, #model-feedback", "Models");
+    void acquireModels("download");
+  }
+
+  const [result, setResult] = useState<SelfTestResult>();
+  const [error, setError] = useState("");
+  const [running, setRunning] = useState(false);
+  const [answerRunning, setAnswerRunning] = useState(false);
+  const answerActive = useRef(false);
+  const [answerStreaming, setAnswerStreaming] = useState(false);
+  const answerGeneration = useRef(0);
+  const activeAnswerPath = useRef<"local" | "api_key" | null>(null);
+  const [answeredBy, setAnsweredBy] = useState<"local" | Provider>("local");
+  const [cloud, setCloud] = useState<CloudStatus>();
+  const [setup, setSetup] = useState(false);
+  const [provider, setProvider] = useState<Provider>("anthropic");
+  const [disclosure, setDisclosure] = useState<Disclosure>();
+  const [confirmed, setConfirmed] = useState(false);
+  const [key, setKey] = useState("");
+  const [keyBusy, setKeyBusy] = useState(false);
+  const [cloudMessage, setCloudMessage] = useState("");
+  const setupActive = useRef(false);
+  const setupGeneration = useRef(0);
+  const [stopping, setStopping] = useState(false);
+  const [indexing, setIndexing] = useState(false);
+  const [selfTestRunning, setSelfTestRunning] = useState(false);
+  const [folder, setFolder] = useState("");
+  const [replaceFolder, setReplaceFolder] = useState(false);
+  const [query, setQuery] = useState("");
+  const [progress, setProgress] = useState("");
+  const [indexError, setIndexError] = useState("");
+  const [indexMeter, setIndexMeter] = useState<Progress>();
+
+  const [searched, setSearched] = useState(false);
+  const [indexProgress, setIndexProgress] = useState("");
+  const [hits, setHits] = useState<Hit[]>([]);
+  const [searchUnavailable, setSearchUnavailable] = useState<string[]>([]);
+  const [lexicalDegraded, setLexicalDegraded] = useState(false);
+  const [appClients, setAppClients] = useState<AppClient[]>();
+  const [claudeDisclosure, setClaudeDisclosure] = useState(false);
+  const [appSetup, setAppSetup] = useState(0);
+  const [answer, setAnswer] = useState("");
+  const [askState, setAskState] = useState("");
+
+  const [citations, setCitations] = useState<Citation[]>([]);
+
+  const modelBusyRef = useRef(false);
+
+  const [selfTestError, setSelfTestError] = useState("");
+  const buttonStyle = "button";
+  const updates = useUpdates(running, modelBusyRef);
+  const { installing } = updates;
+  const publishing = usePublishing(view);
+  const { listingPreview } = publishing;
+  const modelState = useModels({
+    modelBusyRef,
+    installing,
+    view,
+    tab,
+    askState,
+    setAskState,
+    setFolder,
+    refreshCloud,
+    setCloudMessage,
+  });
+  const { models, setShowSmaller, setShowImport, modelPicker, acquireModels, refreshModels } = modelState;
+
+  const pipelineDisabled = running || installing || !models?.ready;
+
+  const [showFirstRunBrand, setShowFirstRunBrand] = useState(false);
+  const brandChecked = useRef(false);
+  useEffect(() => {
+    if (
+      (view !== "Ask" && view !== "Home") ||
+      !models?.ready ||
+      !cloud ||
+      !appClients ||
+      brandChecked.current
+    )
+      return;
+    brandChecked.current = true;
+    if (
+      models.ready &&
+      !models.last_indexed_folder &&
+      !cloud.api_key.enabled &&
+      !cloud.api_key.key_present &&
+      !cloud.cleanup_pending &&
+      !appClients.some((c) => !c.revoked)
+    ) {
+      // Record only when the first-run paragraph can actually be displayed.
+      if (!localStorage.getItem("vectoraiz.brand-introduction-seen")) {
+        setShowFirstRunBrand(true);
+        localStorage.setItem("vectoraiz.brand-introduction-seen", "true");
+      }
+    }
+  }, [view, models, cloud, appClients]);
+
+  const [thirdPartyNotices, setThirdPartyNotices] = useState<string>();
+  const [aboutError, setAboutError] = useState("");
+  async function openAbout(command: "open_product_page" | "third_party_notices") {
+    setAboutError("");
+    try {
+      if (command === "third_party_notices") setThirdPartyNotices(await invoke<string>(command));
+      else await invoke(command);
+    } catch (cause) {
+      setAboutError(String(cause));
+    }
+  }
+
+  function requestIndexFolder() {
+    if (
+      models?.last_indexed_folder &&
+      readableFolder(models.last_indexed_folder).path !== readableFolder(folder).path
+    )
+      setReplaceFolder(true);
+    else void indexFolder();
+  }
+  async function indexFolder() {
+    setIndexMeter(undefined);
+    setSearched(false);
+    setIndexing(true);
+    setRunning(true);
+    setIndexError("");
+    setIndexProgress("Scanning…");
+    if (!answerActive.current) {
+      setAnswer("");
+      setCitations([]);
+      setAskState("");
+    }
+    setHits([]);
+    setSearchUnavailable([]);
+    setLexicalDegraded(false);
+    let active = true;
+    let receivedProgress = false;
+    setIndexedCount(undefined);
+    let counts = { completed: 0, skipped: 0, failed: 0, total: 0 };
+    const channel = new Channel<Progress>();
+    channel.onmessage = (p) => {
+      if (active) {
+        receivedProgress = true;
+        counts = p;
+        setIndexMeter(p);
+        setIndexProgress(formatIndexProgress(p));
+      }
+    };
+    try {
+      const result = await invoke<Progress>("pipeline_index", { folder, progress: channel });
+      active = false;
+      if (typeof result?.path === "string") setIndexProgress(formatIndexProgress(result));
+      const next = await refreshModels();
+      setIndexedCount(
+        result?.failed === 0 &&
+          Number.isInteger(result.completed) &&
+          Number.isInteger(result.skipped) &&
+          result.completed + result.skipped === result.total &&
+          next?.last_indexed_folder
+          ? {
+              folder: next.last_indexed_folder,
+              count: result.completed + result.skipped,
+              indexedAt: new Date(),
+            }
+          : undefined,
+      );
+    } catch (cause) {
+      let detail = String(cause);
+      let skippedFolders: SkippedFolder[] = [];
+      if (
+        typeof cause === "object" &&
+        cause !== null &&
+        "message" in cause &&
+        typeof cause.message === "string" &&
+        "skipped_folders" in cause &&
+        Array.isArray(cause.skipped_folders)
+      ) {
+        detail = cause.message;
+        skippedFolders = cause.skipped_folders;
+      }
+      if (/permission denied|access denied|operation not permitted|access refused/i.test(detail)) {
+        detail += " · Access refused. Check System Settings → Privacy & Security → Files and Folders.";
+      }
+      setIndexError(
+        detail.startsWith("Re-index did not finish") || detail.startsWith("Index published;")
+          ? detail
+          : !receivedProgress
+            ? `Re-index did not finish: ${detail}`
+            : `Re-index did not finish: ${counts.completed} indexed, ${counts.skipped} skipped, ${counts.failed} failed, ${counts.total} total; ${detail}`,
+      );
+      setIndexProgress(skippedFolders.length ? formatSkippedFolders(skippedFolders) : "");
+      if (detail.startsWith("Index published;")) await refreshModels().catch(() => undefined);
+    } finally {
+      active = false;
+      setIndexing(false);
+      setRunning(false);
+    }
+  }
+  async function search() {
+    setShowFirstRunBrand(false);
+    setSearchUnavailable([]);
+    setLexicalDegraded(false);
+    setRunning(true);
+    setError("");
+    setProgress("Searching…");
+    setSearched(false);
+    if (!answerActive.current) {
+      setAnswer("");
+      setCitations([]);
+      setAskState("");
+    }
+    try {
+      const report = await invoke<SearchReport>("pipeline_search", { query });
+      setHits(report.hits);
+      setSearched(true);
+      setSearchUnavailable(report.unavailable);
+      setLexicalDegraded(report.lexical_degraded === true);
+    } catch (cause) {
+      setError(String(cause));
+      setProgress("");
+    } finally {
+      setRunning(false);
+      setProgress("");
+    }
+  }
+  async function ask() {
+    setShowFirstRunBrand(false);
+    if ([...query].length > 2000) {
+      setError(M2_COPY.limit);
+      return;
+    }
+    const cloudAsk = cloud?.default === "api_key";
+    const generation = ++answerGeneration.current;
+    answerActive.current = true;
+    setAnswerStreaming(true);
+    setSearched(false);
+    activeAnswerPath.current = cloudAsk ? "api_key" : "local";
+    if (cloudAsk) setAnswerRunning(true);
+    else setRunning(true);
+    const unrecordedAnswer =
+      !cloudAsk &&
+      models?.answer?.state === "ready" &&
+      models.answer.pin &&
+      !models.files.some((file) => file.sha256 === models.answer?.pin?.sha256 && file.verified);
+    setError("");
+    setAnswer("");
+    setCitations([]);
+    setProgress(unrecordedAnswer ? M1_COPY.checking : "Thinking…");
+    setHits([]);
+    setSearchUnavailable([]);
+    setLexicalDegraded(false);
+    setAskState("");
+    let active = true;
+    const channel = new Channel<string>();
+    channel.onmessage = (token) => {
+      if (!active || generation !== answerGeneration.current) return;
+      if (token) setProgress("");
+      setAnswer((text) => text + token);
+    };
+    try {
+      const result = await invoke<{
+        kind: string;
+        text?: string;
+        citations?: Citation[];
+        reason?: string;
+        message?: string;
+        answered_by?: "local" | Provider;
+      }>("pipeline_ask", { question: query, tokens: channel });
+      if (generation !== answerGeneration.current) return;
+      setAskState(result.kind);
+      if (result.kind === "answer") {
+        setAnswer(result.text ?? "");
+        setCitations(result.citations ?? []);
+        setAnsweredBy(result.answered_by ?? "local");
+      } else {
+        setAnswer("");
+        setCitations([]);
+        if (result.message) setError(result.message);
+      }
+      if (result.reason === "consent_required" && cloud?.api_key.provider)
+        await openSetup(cloud.api_key.provider, true, true);
+    } catch (cause) {
+      if (generation === answerGeneration.current) {
+        setAnswer("");
+        setCitations([]);
+        setError(String(cause));
+      }
+    } finally {
+      active = false;
+      if (generation === answerGeneration.current) {
+        answerActive.current = false;
+        setAnswerStreaming(false);
+        setAnswerRunning(false);
+        if (!cloudAsk) setRunning(false);
+        setProgress("");
+      }
+    }
+  }
+  async function cancelAnswer() {
+    ++answerGeneration.current;
+    answerActive.current = false;
+    setAnswerStreaming(false);
+    setAnswerRunning(false);
+    setAnswer("");
+    setCitations([]);
+    setAskState("cancelled");
+    setProgress("");
+    await invoke("models_cancel", { kind: "cloud" });
+  }
+  async function refreshCloud() {
+    const next = await invoke<CloudStatus>("cloud_status");
+    if (next) setCloud(next);
+    return next;
+  }
+  useEffect(() => {
+    void refreshCloud().catch((cause) => setCloudMessage(String(cause)));
+  }, []);
+  async function openSetup(p: Provider = "anthropic", fromRecovery = false, requireDisclosure = false) {
+    if (!setupActive.current || view === "Ask") {
+      const active = document.activeElement as HTMLElement | null;
+      setupOrigin.current = {
+        view,
+        id:
+          view === "Ask"
+            ? fromRecovery || askState === "cloud_error"
+              ? "cloud-recovery"
+              : "chooser-api"
+            : active?.id || "api-setup",
+      };
+    }
+    navigate("Settings", "#provider", "Answers");
+    const generation = ++setupGeneration.current;
+    setDisclosure(undefined);
+    setSetup(true);
+    setupActive.current = true;
+    setProvider(p);
+    setKey("");
+    setCloudMessage("");
+    setConfirmed(
+      !requireDisclosure &&
+        !!cloud?.api_key.key_present &&
+        cloud.api_key.provider === p &&
+        !!cloud.consent_current,
+    );
+    try {
+      const text = await invoke<Disclosure>("api_key_disclosure", { provider: p });
+      if (generation === setupGeneration.current) setDisclosure(text);
+    } catch (cause) {
+      setCloudMessage(String(cause));
+    }
+  }
+  async function confirmKey() {
+    if (!disclosure) return;
+    const generation = setupGeneration.current;
+    try {
+      const result = await invoke<CloudStatus & { kind?: string; disclosure?: Disclosure }>(
+        "api_key_confirm",
+        { provider, disclosureVersion: disclosure.version },
+      );
+      if (generation !== setupGeneration.current) return;
+      if (result.kind === "cloud_error") {
+        setDisclosure(result.disclosure);
+        setConfirmed(false);
+        return;
+      }
+      setCloud(result);
+      setConfirmed(true);
+      focusTarget.current = "#api-key";
+    } catch (cause) {
+      if (generation === setupGeneration.current && setupActive.current) setCloudMessage(String(cause));
+    }
+  }
+  async function saveKey() {
+    if (keyBusy) return;
+    setKeyBusy(true);
+    setCloudMessage("");
+    try {
+      const result = await invoke<
+        CloudStatus & { kind?: string; reason?: string; answers_switched?: boolean }
+      >("api_key_set", { provider, key });
+      if (result.kind) {
+        if (setupActive.current) {
+          setCloudMessage(result.message ?? result.reason ?? "");
+          if (result.reason === "consent_required") setConfirmed(false);
+        }
+      } else {
+        if (answerActive.current && cloud?.default === "api_key") {
+          ++answerGeneration.current;
+          answerActive.current = false;
+          setAnswerStreaming(false);
+          setAnswerRunning(false);
+          setAnswer("");
+          setCitations([]);
+          setAskState("cancelled");
+          setProgress("");
+        }
+        setCloud(result);
+        setCloudMessage(
+          [M2_COPY.stored, result.answers_switched ? M2_COPY.answersNow(providerName(provider)) : ""]
+            .filter(Boolean)
+            .join(" "),
+        );
+        setSetup(false);
+        setupActive.current = false;
+        focusTarget.current = "#provider-summary";
+      }
+      await refreshCloud();
+    } catch (cause) {
+      if (setupActive.current) setCloudMessage(String(cause));
+    } finally {
+      setKey("");
+      setKeyBusy(false);
+    }
+  }
+  async function closeSetup() {
+    ++setupGeneration.current;
+    setupActive.current = false;
+    setSetup(false);
+    setKey("");
+    try {
+      await invoke("models_cancel", { kind: "cloud_setup" });
+    } catch (cause) {
+      if (String(cause) !== "already finished") setCloudMessage(String(cause));
+    } finally {
+      await refreshCloud();
+      navigate(setupOrigin.current.view, `#${setupOrigin.current.id}`);
+    }
+  }
+  async function cloudAction(command: "api_key_stop" | "api_key_cleanup_retry") {
+    if (command === "api_key_stop" && answerActive.current && activeAnswerPath.current === "api_key") {
+      ++answerGeneration.current;
+      answerActive.current = false;
+      setAnswerStreaming(false);
+      setAnswerRunning(false);
+      setAnswer("");
+      setCitations([]);
+      setAskState("cancelled");
+    }
+    if (command === "api_key_stop") setStopping(true);
+    try {
+      const next = await invoke<CloudStatus>(command);
+      setCloud(next);
+      setCloudMessage(next.message ?? "");
+    } catch (cause) {
+      setCloudMessage(String(cause));
+      await refreshCloud();
+    } finally {
+      setStopping(false);
+    }
+  }
+  async function choosePath(path: "local" | "api_key") {
+    const initiator = document.activeElement as HTMLElement | null;
+    try {
+      setCloud(await invoke<CloudStatus>("answer_path_set", { path }));
+      setAskState("");
+      focusTarget.current =
+        view === "Ask"
+          ? "#question"
+          : initiator?.id
+            ? `#${initiator.id}, #provider-summary`
+            : "#provider-summary";
+    } catch (cause) {
+      if (path === "api_key" && String(cause) === "consent_required" && cloud?.api_key.provider)
+        await openSetup(cloud.api_key.provider, false, true);
+      else {
+        setCloudMessage(String(cause));
+        navigate("Settings", "#provider-summary", "Answers");
+      }
+    }
+  }
+  async function runSelfTest() {
+    setRunning(true);
+    setSelfTestRunning(true);
+    setResult(undefined);
+    setSelfTestError("");
+    try {
+      setResult(await invoke<SelfTestResult>("self_test"));
+    } catch (cause) {
+      setSelfTestError(String(cause));
+    } finally {
+      setRunning(false);
+      setSelfTestRunning(false);
+    }
+  }
+
+  useEffect(() => {
+    if (view === "Publish" && !listingPreview) navigate("Home");
+  }, [view, listingPreview]);
+  const chooserVisible = !!models?.ready && !!(cloud && !cloud.default);
+  const selectFolder = useCallback((path: string) => {
+    setFolder(path);
+    setIndexError("");
+    setIndexProgress("");
+  }, []);
+  const picker = usePicker(
+    selectFolder,
+    view === "Home" || view === "Library",
+    running || installing || replaceFolder,
+  );
+  return {
+    ...updates,
+    ...modelState,
+    ...publishing,
+    view,
+    navigate,
+    content,
+    tab,
+    setTab,
+    picker,
+    indexedCount,
+    indexMeter,
+    result,
+    error,
+    running,
+    answerRunning,
+    answerStreaming,
+    answeredBy,
+    cloud,
+    setup,
+    provider,
+    disclosure,
+    confirmed,
+    key,
+    setKey,
+    keyBusy,
+    cloudMessage,
+    stopping,
+    indexing,
+    selfTestRunning,
+    folder,
+    setFolder,
+    replaceFolder,
+    setReplaceFolder,
+    query,
+    setQuery,
+    progress,
+    indexError,
+    indexProgress,
+    hits,
+    searchUnavailable,
+    lexicalDegraded,
+    appClients,
+    claudeDisclosure,
+    setClaudeDisclosure,
+    appSetup,
+    setAppClients,
+    answer,
+    askState,
+    citations,
+    cleanAvailable,
+    selfTestError,
+    buttonStyle,
+    pipelineDisabled,
+    showFirstRunBrand,
+    thirdPartyNotices,
+    aboutError,
+    searched,
+    chooserVisible,
+    addAnswerModel,
+    startClaude,
+    finishClaude,
+    importModels,
+    downloadSearch,
+    openAbout,
+    requestIndexFolder,
+    indexFolder,
+    search,
+    ask,
+    cancelAnswer,
+    openSetup,
+    confirmKey,
+    saveKey,
+    closeSetup,
+    cloudAction,
+    choosePath,
+    runSelfTest,
+  };
+}
+
+export type AppState = ReturnType<typeof useApp>;

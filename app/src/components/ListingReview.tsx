@@ -1,6 +1,6 @@
 import {EstateAuthority, type EstateMandate, type EstateCustodyEntry} from "./EstateAuthority";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../lib/native";
 
 interface Current { pack_id: string; generation: string; review_hash: string }
 interface Entry { location: string; kind: string; value: string | null; warning: boolean }
@@ -141,7 +141,7 @@ export function ListingReview() {
         {entries.slice(page * PAGE, (page + 1) * PAGE).map((entry, index) => <li key={`${entry.location}:${entry.kind}:${index}`}>
           <strong>{entry.location}</strong> <span>({entry.kind})</span>
           {entry.warning && <p>Warning: identity or confidential-looking content at this location. You may accept it or edit/exclude and rebuild.</p>}
-          <pre tabIndex={0} style={{whiteSpace: "pre-wrap", overflowWrap: "anywhere"}}>{entry.value ?? "Unknown / absent"}</pre>
+          <pre tabIndex={0}>{entry.value ?? "Unknown / absent"}</pre>
           {privateProjection && entry.location.startsWith("projection/") && entry.value !== null && <label><input type="checkbox" checked={!excluded.includes(entry.location)} disabled={busy} onChange={event => {changed(); setExcluded(old => event.target.checked ? old.filter(v => v !== entry.location) : [...old, entry.location]);}} />Retain this projection node (hidden content also requires inclusion above)</label>}
           {editable(entry, sources?.protected_columns) && <button id={`listing-edit-${index}`} disabled={busy} onClick={() => setEditing({entry, index, value: edits[entry.location] ?? entry.value ?? ""})}>Edit {entry.location}</button>}
         </li>)}
@@ -531,8 +531,8 @@ function EstatePackageReview({generation, scanRun}: {generation: string; scanRun
         <button disabled={!!working} onClick={() => void withdraw()}>Confirm withdrawal</button>
         <button disabled={!!working} onClick={() => setWithdrawalRevision(undefined)}>Cancel withdrawal</button>
       </div> : <button disabled={!!working} onClick={() => setWithdrawalRevision(result.review.estate.authority_revision)}>Withdraw local mandate</button>}
-      <details open><summary>Exact data card</summary><pre style={{whiteSpace: "pre-wrap"}}>{JSON.stringify(card, null, 2)}</pre></details>
-      <details><summary>Exact member index</summary><pre style={{whiteSpace: "pre-wrap"}}>{JSON.stringify(result.member_index, null, 2)}</pre></details>
+      <details open><summary>Exact data card</summary><pre>{JSON.stringify(card, null, 2)}</pre></details>
+      <details><summary>Exact member index</summary><pre>{JSON.stringify(result.member_index, null, 2)}</pre></details>
       <label>ZIP member<select value={memberNumber} disabled={!!working} onChange={event => void preview(Number(event.target.value))}>
         {result.member_index.members.map((entry, i) => <option value={i} key={entry.name}>{entry.name}</option>)}
       </select></label>
@@ -543,7 +543,7 @@ function EstatePackageReview({generation, scanRun}: {generation: string; scanRun
       {member && <>
         <h4>{member.name}</h4>
         {member.name === "sample.csv" && <p>{member.sample_transform_count} formula prefixes inserted in this sample.</p>}
-        <pre tabIndex={0} style={{whiteSpace: "pre-wrap", overflowWrap: "anywhere"}}>{member.value}</pre>
+        <pre tabIndex={0}>{member.value}</pre>
       </>}
       <label><input type="checkbox" checked={confirmed} disabled={!!working || !!result.review.accepted_review_hash}
         onChange={event => setConfirmed(event.target.checked)} />I reviewed the exact ZIP contents, data card and sample choice.</label>
