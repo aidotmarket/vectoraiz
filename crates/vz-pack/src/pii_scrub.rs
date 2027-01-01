@@ -87,6 +87,13 @@ pub struct SampleDiff {
     pub after: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DatasetSummary {
+    pub file_kind: String,
+    pub column_keys: Vec<String>,
+    pub entity_counts: Counts,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PiiScrubPreview {
     pub preview_id: String,
@@ -94,6 +101,8 @@ pub struct PiiScrubPreview {
     pub resolved_output_dir: String,
     pub files_scanned: u64,
     pub files_skipped: u64,
+    #[serde(default)]
+    pub datasets: Vec<DatasetSummary>,
     pub detected_columns: Vec<DetectedColumn>,
     pub entity_counts: Counts,
     pub sample_diffs: Vec<SampleDiff>,
@@ -402,6 +411,16 @@ pub fn preview_filtered(
         required_bytes = required_bytes
             .checked_add(output.size)
             .ok_or_else(|| anyhow::anyhow!("insufficient_disk_space"))?;
+        preview.datasets.push(DatasetSummary {
+            file_kind: source.kind.clone(),
+            column_keys: pass
+                .preview
+                .detected_columns
+                .iter()
+                .map(|column| column.column_key.clone())
+                .collect(),
+            entity_counts: pass.preview.entity_counts.clone(),
+        });
         pass.merge(&mut preview);
         preview.files_scanned += 1;
     }

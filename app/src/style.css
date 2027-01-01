@@ -86,7 +86,7 @@ button:disabled { cursor: default; color: #647083; background: var(--color-secon
   height: 100dvh;
   display: grid;
   grid-template-columns: 240px minmax(0, 1fr);
-  grid-template-rows: 64px minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
   overflow: hidden;
   transition: grid-template-columns .2s ease;
 }
@@ -134,6 +134,8 @@ button:disabled { cursor: default; color: #647083; background: var(--color-secon
 .collapsed .collapse-toggle { margin-top: auto; }
 .collapsed .wordmark { padding: 0 13px; }
 .top-bar {
+  min-height: 64px;
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -503,3 +505,21 @@ button.primary:hover:enabled { box-shadow: 0 4px 12px #2563eb26; }
 .ai-prompt { padding: 14px; background: var(--color-secondary); border-radius: 8px; user-select: text; }
 .modal button.ai-browser { padding: 0; text-align: left; color: var(--color-primary); background: transparent; border: none; font-size: 13px; }
 .ai-loaded { color: #166534; font-weight: 600; }
+
+.ai-control {
+  color: var(--color-primary);
+  border: 1px solid currentColor;
+  overflow-wrap: anywhere;
+  max-width: 24rem;
+}
+.ai-activity {
+  flex: 1 0 100%;
+  max-height: 6rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: 8px 12px;
+  margin-bottom: 8px;
+  border-radius: 8px;
+  background: var(--color-secondary);
+}
+.ai-activity strong { margin-right: 8px; }

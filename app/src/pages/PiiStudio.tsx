@@ -7,7 +7,8 @@ import { SourceList } from "../components/SourceList";
 import { EstateInventory } from "../components/EstateInventory";
 import { TabList } from "../components/ui/Tabs";
 import {
-  piiPrepareAiHandoff, type AiGuide, type AiConfig,
+  aiControlStart, aiControlSyncState, aiControlActionResult, piiListSources,
+  type AiControl, type AiStart, type AiConfig,
   onDrop, onPreviewStarted, onScrubProgress, pickPaths, resolvePaths,
   piiScrubCancel, piiScrubPreview, piiScrubReceipt, piiScrubRun,
   type ColumnAction, type PiiScrubPolicy, type PiiScrubPreview,
@@ -120,19 +121,23 @@ function Preview({ preview, policy, change }: {
   );
 }
 
+// Keep clipboard and control replies limited to the public provenance schema.
+function receiptFields(receipt: ScrubProvenanceReceipt) {
+  const fields: (keyof ScrubProvenanceReceipt)[] = [
+    "status", "scrub_receipt_sha256", "source_manifest_sha256", "output_manifest_sha256",
+    "policy_mode", "office_metadata_stripped", "files_processed", "files_skipped",
+    "columns_dropped_count", "tokens_replaced_by_kind", "zero_leak_readback_passed",
+    "remaining_leaks_count", "engine_version", "completed_at", "error",
+  ];
+  return Object.fromEntries(fields.map((field) => [field, receipt[field]]));
+}
+
 function Receipt({ receipt }: { receipt: ScrubProvenanceReceipt }) {
   const [feedback, setFeedback] = useState("");
   const verified = receipt.status === "done" && receipt.zero_leak_readback_passed && receipt.remaining_leaks_count === 0;
   async function copy() {
     try {
-      // Restrict clipboard output to the provenance schema even if IPC gains extra fields.
-      const fields: (keyof ScrubProvenanceReceipt)[] = [
-        "status", "scrub_receipt_sha256", "source_manifest_sha256", "output_manifest_sha256",
-        "policy_mode", "office_metadata_stripped", "files_processed", "files_skipped",
-        "columns_dropped_count", "tokens_replaced_by_kind", "zero_leak_readback_passed",
-        "remaining_leaks_count", "engine_version", "completed_at", "error",
-      ];
-      const provenance = Object.fromEntries(fields.map((field) => [field, receipt[field]]));
+      const provenance = receiptFields(receipt);
       await navigator.clipboard.writeText(JSON.stringify(provenance, null, 2));
       setFeedback("Receipt copied.");
     } catch {
@@ -219,11 +224,15 @@ function watchReceipt(jobId: string) {
   };
 }
 
-export function PiiStudio({ state }: { state: AppState }) {
+export function PiiStudio({ state, control, onStart }: {
+  state: AppState;
+  control?: AiControl;
+  onStart: (control: AiControl) => void;
+}) {
   const { cleanAvailable, selectedSources: sources, setSelectedSources: setSources } = state;
   const [estate, setEstate] = useState(false);
   const [output, setOutput] = useState("");
-  const [guide, setGuide] = useState<AiGuide>();
+  const [guide, setGuide] = useState<AiStart>();
   const [loaded, setLoaded] = useState(false);
   const lastApplied = useRef("");
   const scan = useRef<HTMLButtonElement>(null);
@@ -256,7 +265,9 @@ export function PiiStudio({ state }: { state: AppState }) {
     setBusy("picking");
     setError("");
     try {
-      setGuide(await piiPrepareAiHandoff(state.sources.checkedSources, output || null));
+      const start = await aiControlStart(state.sources.checkedSources, output || null);
+      onStart(start.state);
+      setGuide(start);
     } catch {
       setError("Could not write the guide in ~/.vectoraiz. Check folder access.");
     } finally {
@@ -311,7 +322,7 @@ export function PiiStudio({ state }: { state: AppState }) {
   }, [setSources, sources]);
 
   useEffect(() => {
-    if (estate || busy || guide || !("__TAURI_INTERNALS__" in window)) return;
+    if (state.view !== "Clean data" || estate || busy || guide || !("__TAURI_INTERNALS__" in window)) return;
     let disposed = false;
     const subscription = onDrop((event) => {
       if (disposed) return;
@@ -323,7 +334,7 @@ export function PiiStudio({ state }: { state: AppState }) {
       disposed = true;
       void subscription.then((unlisten) => unlisten()).catch(() => {});
     };
-  }, [busy, choose, estate, guide]);
+  }, [busy, choose, estate, guide, state.view]);
 
   useEffect(() => {
     setPreview(undefined);
@@ -363,9 +374,10 @@ export function PiiStudio({ state }: { state: AppState }) {
         setPreview(undefined);
         unlisten = await onPreviewStarted(started);
         if (!mounted.current) return;
-        setPreview(await piiScrubPreview(state.sources.checkedSources, output, policy, state.sources.excludeFiles));
+        const result = await piiScrubPreview(state.sources.checkedSources, output, policy, state.sources.excludeFiles);
+        setPreview(result);
         setStale(false);
-        return;
+        return result;
       }
       if (!preview || stale) return;
       // The worker can finish before the run command returns its job ID.
@@ -390,6 +402,7 @@ export function PiiStudio({ state }: { state: AppState }) {
       pending.length = 0;
       const result = await receiptWatch.current.result;
       if (result) setReceipt(result);
+      return result;
     } catch (cause) {
       setError(message(cause));
       if (exporting) setStale(true);
@@ -401,6 +414,115 @@ export function PiiStudio({ state }: { state: AppState }) {
       setBusy(undefined);
     }
   }
+
+  const actionId = control?.action_id;
+  const [completion, setCompletion] = useState<{ id: string; result?: unknown; error?: string }>();
+  const current = useRef<string | null>(null);
+  const sent = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (control?.pending_request || control?.agent_name || control?.enabled === false) setGuide(undefined);
+  }, [control?.pending_request, control?.agent_name, control?.enabled]);
+
+  useEffect(() => {
+    const action = control?.action;
+    if (!action || !actionId || current.current === actionId) return;
+    current.current = actionId;
+    let cancel: (() => void) | undefined;
+    async function execute() {
+      if (!action || busy || state.running || state.installing || state.transferBusy) throw new Error("busy");
+      if (action.kind === "navigate") {
+        state.navigate(action.view);
+        return;
+      }
+      if (action.kind === "index") {
+        state.navigate("Library");
+        if (!state.sources.indexFolder || !state.sources.count) throw new Error("select_sources");
+        if (state.models?.last_indexed_folder && state.models.last_indexed_folder !== state.folder) {
+          state.setReplaceFolder(true);
+          throw new Error("replacement_confirmation_required");
+        }
+        if (!state.models?.ready) {
+          cancel = () => void state.cancelModels("transfer");
+          const status = await state.acquireModels("download");
+          cancel = undefined;
+          if (!status?.ready || current.current !== actionId) throw new Error("model_unavailable");
+        }
+        cancel = () => void state.cancelModels("pipeline");
+        const result = await state.indexFolder();
+        cancel = undefined;
+        if (!result) throw new Error("index_failed");
+        const { completed, failed, skipped, total } = result;
+        return { completed, failed, skipped, total };
+      }
+      if (action.kind === "search") {
+        state.navigate("Ask");
+        state.setQuery(action.query);
+        const report = await state.searchLibrary(action.query);
+        if (!report) throw new Error("search_failed");
+        return report;
+      }
+      state.navigate("Clean data");
+      setEstate(false);
+      setError("");
+      if (action.kind === "sources") {
+        const list = await piiListSources(action.sources);
+        if (!Array.isArray(list?.files)) throw new Error("source_listing_failed");
+        if (current.current !== actionId) return;
+        setSources(action.sources, list);
+        setOutput(action.output_folder ?? "");
+        setPreview(undefined);
+        setReceipt(undefined);
+        setProgress(undefined);
+      } else if (action.kind === "policy") {
+        update(action.policy);
+        setBlocklist(action.policy.blocklist_terms.join("\n"));
+        setAllowlist(action.policy.allowlist_terms.join("\n"));
+      } else {
+        const result = await process(action.kind === "scrub");
+        if (!result) throw new Error(action.kind === "scrub" ? "scrub_failed" : "preview_failed");
+      }
+    }
+    void execute().then(
+      (result) => setCompletion({ id: actionId, result }),
+      (cause) => setCompletion({ id: actionId, error: cause instanceof Error ? cause.message : "action_failed" }),
+    );
+    return () => {
+      current.current = null;
+      cancel?.();
+      if (active.current) void piiScrubCancel(active.current).catch(() => {});
+    };
+  }, [actionId]);
+
+  // Acknowledge only after React commits the updated controls and result.
+  // Samples remain in the preview table. Only these summary fields go to IPC.
+  useEffect(() => {
+    if (!control?.enabled) return;
+    const list = state.sources.list;
+    const snapshot = {
+      view: state.view,
+      selected_sources: state.sources.checkedSources,
+      output_folder: output || null,
+      policy,
+      files: list && { total_files: state.sources.count, total_bytes: state.sources.bytes, truncated: list.truncated },
+      preview: preview && !stale ? {
+        preview_id: preview.preview_id, files_scanned: preview.files_scanned, files_skipped: preview.files_skipped,
+        datasets: preview.datasets, detected_columns: preview.detected_columns, entity_counts: preview.entity_counts,
+        warnings: preview.warnings.map((warning) => warning.endsWith("is kept unchanged and excluded from readback.")
+          ? "A kept column is excluded from readback." : warning),
+      } : null,
+      receipt: receipt && { ...receiptFields(receipt), error: null },
+      library: { indexed_folder: state.models?.last_indexed_folder ?? null, indexing: state.indexing },
+      models: { ready: !!state.models?.ready, downloading: state.transferBusy, answer_ready: state.models?.answer?.state === "ready" },
+    };
+    if (completion && completion.id === actionId && sent.current !== actionId) {
+      sent.current = actionId;
+      void aiControlActionResult(completion.id, snapshot, completion.result, completion.error).catch(() => {});
+    } else {
+      void aiControlSyncState(snapshot).catch(() => {});
+    }
+  }, [control?.enabled, completion, actionId, state.view, sources, state.sources.list, state.sources.unchecked,
+    state.models, state.indexing, state.transferBusy, output, policy, preview, stale, receipt]);
 
   return (
     <section className="view stack" aria-label="Clean data">
@@ -418,9 +540,9 @@ export function PiiStudio({ state }: { state: AppState }) {
         <header>
           <div className="actions justify-between">
             <h2 className="page-heading">Auto-Scrub PII</h2>
-            <button className="button primary" disabled={!!busy} onClick={prepareGuide}>Work with my AI</button>
+            <button className="button primary" disabled={!!busy || !!control?.agent_name} onClick={prepareGuide}>Work with my AI</button>
           </div>
-          {guide && <AiHandoff guide={guide} lastApplied={lastApplied} apply={applyConfig} close={() => setGuide(undefined)} />}
+          {guide && !control?.pending_request && !control?.agent_name && <AiHandoff guide={guide} lastApplied={lastApplied} apply={applyConfig} close={() => setGuide(undefined)} />}
           <p className="muted">Your original files are never modified. vectorAIz writes a clean copy to your chosen output folder.</p>
         </header>
         <fieldset className="card stack" disabled={!!busy}>

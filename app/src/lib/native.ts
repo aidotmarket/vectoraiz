@@ -49,6 +49,12 @@ type Command =
   | "pii_pick_output_folder"
   | "pii_resolve_paths"
   | "pii_list_sources"
+  | "ai_control_start"
+  | "ai_control_status"
+  | "ai_control_respond"
+  | "ai_control_disconnect"
+  | "ai_control_sync_state"
+  | "ai_control_action_result"
   | "pii_prepare_ai_handoff"
   | "pii_load_ai_handoff"
   | "pii_scrub_preview"
@@ -128,6 +134,36 @@ export type SourceList = {
 };
 
 export type AiGuide = { guide_path: string; config_path: string; prompt: string; guide_markdown: string };
+export type AiAction =
+  | { kind: "navigate"; view: "Home" | "Library" | "Ask" | "Clean data" | "Settings" }
+  | { kind: "sources"; sources: string[]; output_folder: string | null }
+  | { kind: "policy"; policy: PiiScrubPolicy }
+  | { kind: "preview" | "scrub" | "index" }
+  | { kind: "search"; query: string };
+
+export type AiControl = {
+  enabled: boolean;
+  pending_request: { request_id: string; agent_name: string; summary: string } | null;
+  agent_name: string | null;
+  explanation: string | null;
+  activity: string[];
+  action_id: string | null;
+  action: AiAction | null;
+};
+
+export type AiStart = Omit<AiGuide, "config_path"> & { socket_path: string; state: AiControl };
+export const aiControlStart = (selectedSources: string[], outputFolder: string | null) =>
+  invoke<AiStart>("ai_control_start", { selectedSources, outputFolder });
+export const aiControlStatus = () => invoke<AiControl>("ai_control_status");
+export const aiControlRespond = (requestId: string, allow: boolean) =>
+  invoke<AiControl>("ai_control_respond", { requestId, allow });
+export const aiControlDisconnect = () => invoke<void>("ai_control_disconnect");
+export const aiControlSyncState = (snapshot: object) => invoke<void>("ai_control_sync_state", { snapshot });
+export const aiControlActionResult = (actionId: string, snapshot: object, result?: unknown, error?: string) =>
+  invoke<void>("ai_control_action_result", { actionId, snapshot, result, error });
+export const onAiControl = (handler: (state: AiControl) => void) =>
+  listen<AiControl>("ai-control-state", ({ payload }) => handler(payload));
+
 export type AiConfig = { selected_sources: string[]; output_folder: string; policy: PiiScrubPolicy };
 type AiLoad = { found: false } | { found: true; modified_ms?: number; config: AiConfig };
 
@@ -155,6 +191,7 @@ export type PiiScrubPreview = {
   resolved_output_dir: string;
   files_scanned: number;
   files_skipped: number;
+  datasets: { file_kind: string; column_keys: string[]; entity_counts: Counts }[];
   detected_columns: {
     column_key: string;
     file_kind: string;

@@ -129,7 +129,7 @@ jobs:
       - name: Validate generated MCPB manifest (pinned 2.1.2)
         run: npx --yes @anthropic-ai/mcpb@2.1.2 validate target/mcpb-manifest.json
       - name: Build CLI workers and Tauri debug app
-        run: cargo build --locked --workspace --features vectoraiz/smoke-test,vectoraiz/custom-protocol
+        run: cargo build --locked --workspace --features vectoraiz-native/smoke-test,vectoraiz-native/custom-protocol
       - name: Listing authority handoff harness
         run: cargo test --locked -p vz-pack --features listing-preview-harness --test authority_handoff
       - name: Validate both MCP eras against pinned official schemas
@@ -158,7 +158,7 @@ jobs:
         if: runner.os == 'macOS'
         env:
           CARGO_PROFILE_DEV_STRIP: 'true'
-        run: cargo build --locked --workspace --features vectoraiz/smoke-test,vectoraiz/custom-protocol --bin vz-parser-worker --bin vectoraiz-cli --bin vectoraiz-mcp
+        run: cargo build --locked --workspace --features vectoraiz-native/smoke-test,vectoraiz-native/custom-protocol --bin vz-parser-worker --bin vectoraiz-cli --bin vectoraiz-mcp
       - name: Exercise estate scan worker and denied IPC
         if: runner.os == 'macOS'
         env:
@@ -167,13 +167,13 @@ jobs:
           export VZ_ESTATE_RUNTIME="$RUNNER_TEMP/estate-comparison"
           export VZ_ESTATE_WORKER="$PWD/target/debug/vz-parser-worker"
           cargo test --locked -p vz-pack --lib pii_scrub
-          cargo test --locked -p vectoraiz pii_scrub_worker
+          cargo test --locked -p vectoraiz-native pii_scrub_worker
           cargo test --locked -p vz-core --lib estate_scan_real_worker_canaries -- --ignored
           cargo test --locked -p vz-pack --lib estate_scan_worker_refusals_are_item_exclusions -- --ignored
           cargo test --locked -p vz-pack --lib estate_scan_readback_flags_shifted_xlsx_header_in_both_views -- --ignored
           cargo test --locked -p vz-pack --lib estate_scan_authored_omission_survives_all_source_items_excluded -- --ignored
           cargo test --locked -p vz-pack --features listing-preview-test-switch --lib estate_scan_decisions_round_trip_independent_targets_and_authored_fields
-          cargo test --locked -p vectoraiz --features listing-preview-test-switch estate_ipc_uses_real_handlers_and_restricted_capability
+          cargo test --locked -p vectoraiz-native --features listing-preview-test-switch estate_ipc_uses_real_handlers_and_restricted_capability
       - name: Prepare stage 1 bundle inputs
         run: python scripts/native-package.py prepare --estate-runtime "$RUNNER_TEMP/estate-comparison"
       # This debug installer supports first-run UI acceptance.
@@ -210,7 +210,7 @@ jobs:
         if: runner.os == 'macOS' && ((github.event_name == 'push' && github.ref == 'refs/heads/native') || steps.release-scope.outputs.packaging == 'true')
         env:
           CARGO_PROFILE_RELEASE_STRIP: 'true'
-        run: cargo build --locked --release --workspace --features vectoraiz/custom-protocol --bin vz-parser-worker --bin vectoraiz-cli --bin vectoraiz-mcp
+        run: cargo build --locked --release --workspace --features vectoraiz-native/custom-protocol --bin vz-parser-worker --bin vectoraiz-cli --bin vectoraiz-mcp
       - name: Prepare release bundle inputs
         if: runner.os == 'macOS' && ((github.event_name == 'push' && github.ref == 'refs/heads/native') || steps.release-scope.outputs.packaging == 'true')
         # Estate scanning/listing preview needs debug assertions.
@@ -342,7 +342,7 @@ jobs:
         working-directory: app
         run: npm run tauri -- build --debug --ci --features ui-test,custom-protocol --bundles app --config src-tauri/ui-test/tauri.conf.json
       - name: Lint UI test Rust code
-        run: cargo clippy --locked -p vectoraiz --all-targets --features ui-test,custom-protocol -- -D warnings
+        run: cargo clippy --locked -p vectoraiz-native --all-targets --features ui-test,custom-protocol -- -D warnings
       - name: Native first-run UI smoke
         working-directory: app
         run: npx wdio run wdio.conf.mjs

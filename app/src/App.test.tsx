@@ -228,10 +228,11 @@ it("hides purchaser review when the exposure flag is off or managed policy denie
 });
 
 const { invoke, modelsInvoke, cloudInvoke, appInvoke, modelEvents, appEvents } = vi.hoisted(() => ({ invoke: vi.fn(), appInvoke: vi.fn(), modelsInvoke: vi.fn(), cloudInvoke: vi.fn(), appEvents: { callback: undefined as undefined | (() => void) }, modelEvents: { callback: undefined as undefined | (() => void) } }));
-const { piiInvoke, scrubEvents, dragEvents } = vi.hoisted(() => ({
+const { piiInvoke, scrubEvents, dragEvents, controlEvent } = vi.hoisted(() => ({
   dragEvents: new Set<(event: { payload: { type: string; paths: string[] } }) => void>(),
   piiInvoke: vi.fn(),
   scrubEvents: new Map<string, (event: { payload: unknown }) => void>(),
+  controlEvent: { callback: undefined as undefined | ((event: { payload: unknown }) => void) },
 }));
 vi.mock("@tauri-apps/api/webview", () => ({
   getCurrentWebview: () => ({
@@ -243,6 +244,10 @@ vi.mock("@tauri-apps/api/webview", () => ({
 }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: async (event: string, callback: () => void) => {
+    if (event === "ai-control-state") {
+      controlEvent.callback = callback;
+      return () => { if (controlEvent.callback === callback) controlEvent.callback = undefined; };
+    }
     if (event.startsWith("pii-")) {
       scrubEvents.set(event, callback);
       return () => scrubEvents.delete(event);
@@ -253,7 +258,7 @@ vi.mock("@tauri-apps/api/event", () => ({
   },
 }));
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: (command: string, args: unknown) => command.startsWith("pii_") ? piiInvoke(command, args) : command.startsWith("app_") ? appInvoke(command, args) : command === "cloud_status" || command.startsWith("api_key_") || command === "answer_path_set" ? cloudInvoke(command, args) : command.startsWith("models_") ? modelsInvoke(command, args) : invoke(command, args),
+  invoke: (command: string, args: unknown) => command.startsWith("pii_") || command.startsWith("ai_control_") ? piiInvoke(command, args) : command.startsWith("app_") ? appInvoke(command, args) : command === "cloud_status" || command.startsWith("api_key_") || command === "answer_path_set" ? cloudInvoke(command, args) : command.startsWith("models_") ? modelsInvoke(command, args) : invoke(command, args),
   Channel: class { onmessage = (_: unknown) => {}; },
 }));
 const readyModels = { ready: true, files: [] };
@@ -2790,7 +2795,7 @@ it("shows policy help on hover and focus and opens the matching rule from Learn 
 
 it.each(["saved", "pasted"])("prepares the AI guide and validates %s JSON before filling PII Studio", async source => {
   const user = userEvent.setup();
-  const prompt = "Read ~/.vectoraiz/WORK_WITH_MY_AI.md to see how vectorAIz works on my Mac. Ask me the short questions needed to set up my data cleaning and replacement policy, then save the finished configuration to ~/.vectoraiz/ai-config.json so vectorAIz fills everything in.";
+  const prompt = "Read ~/.vectoraiz/WORK_WITH_MY_AI.md and connect to ~/.vectoraiz/control.sock to help me configure and run vectorAIz.";
   const config = {
     selected_sources: ["/reports/one.csv"], output_folder: "/clean",
     policy: {
@@ -2802,7 +2807,7 @@ it.each(["saved", "pasted"])("prepares the AI guide and validates %s JSON before
   const picker = piiInvoke.getMockImplementation()!;
   let blocked = true;
   piiInvoke.mockImplementation(async (command, args) => {
-    if (command === "pii_prepare_ai_handoff") return { prompt, guide_markdown: "Guide" };
+    if (command === "ai_control_start") return { prompt, guide_markdown: "Guide", state: { enabled: true } };
     if (command === "pii_load_ai_handoff") return { found: true, config, modified_ms: 10 };
     if (command === "pii_resolve_paths" && args.validateOutput) {
       if (blocked) throw new Error("output_overlap");
@@ -2814,11 +2819,11 @@ it.each(["saved", "pasted"])("prepares the AI guide and validates %s JSON before
   fireEvent.click(screen.getByRole("link", { name: "Clean data" }));
   fireEvent.click(screen.getByRole("button", { name: "Work with my AI" }));
   const dialog = within(await screen.findByRole("dialog", { name: "Work with my AI" }));
-  expect(piiInvoke).toHaveBeenCalledWith("pii_prepare_ai_handoff", { selectedSources: [], outputFolder: null });
+  expect(piiInvoke).toHaveBeenCalledWith("ai_control_start", { selectedSources: [], outputFolder: null });
   expect(await navigator.clipboard.readText()).toBe(prompt);
   const pastedJson = JSON.stringify(config);
+  fireEvent.click(dialog.getByText("Browser AI and saved configuration"));
   if (source === "pasted") {
-    fireEvent.click(dialog.getByText("Paste JSON from browser AI"));
     fireEvent.change(dialog.getByLabelText("Paste JSON from browser AI"), { target: { value: pastedJson } });
   }
   const load = dialog.getByRole("button", { name: source === "pasted" ? "Apply" : "Load from my AI" });
@@ -3123,4 +3128,88 @@ it("pages through indexed files and previews sheets, rows, truncated text and un
   expect(await screen.findByText("Preview truncated")).toBeVisible();
   expect(screen.getByText("<b>literal</b>")).toBeVisible();
   expect(invoke).toHaveBeenCalledWith("library_files", { offset: 50, limit: 50 });
+});
+it("authorizes local control, applies live actions and revokes access from the top bar", async () => {
+  mockSourceList();
+  const picker = piiInvoke.getMockImplementation()!;
+  const connected = { enabled: true, agent_name: "Scout", pending_request: null };
+  const emit = (payload: unknown) => act(() => controlEvent.callback!({ payload }));
+  const request = { request_id: "r1", agent_name: "Scout", summary: "Preview reports" };
+  const prompt = "Read ~/.vectoraiz/WORK_WITH_MY_AI.md and connect to ~/.vectoraiz/control.sock to help me configure and run vectorAIz.";
+  const user = userEvent.setup();
+  invoke.mockImplementation(async (command) => {
+    if (command === "pipeline_index") return { completed: 2, skipped: 0, failed: 0, total: 2 };
+    if (command === "pipeline_search") return {
+      hits: [{ chunk: { chunk_id: "c", doc_id: "doc", page: 1, text: "Library search result" }, score: 1 }],
+      unavailable: [],
+    };
+    return { available: false };
+  });
+  piiInvoke.mockImplementation(async (command, args) => {
+    if (command === "ai_control_start") return { prompt, state: { enabled: true }, guide_markdown: "Guide" };
+    if (command === "ai_control_respond") emit(args.allow ? connected : { enabled: true });
+    if (command === "ai_control_disconnect") emit({ enabled: false });
+    if (command === "pii_scrub_preview") return {
+      preview_id: "preview", files_scanned: 2, files_skipped: 0, entity_counts: { EMAIL: 1 },
+      detected_columns: [], warnings: [],
+      sample_diffs: [{ before: "private@example.invalid", after: "[EMAIL]", entity_kind: "EMAIL" }],
+    };
+    if (command === "pii_scrub_run") return { job_id: "export" };
+    if (command === "pii_scrub_receipt") return {
+      status: "done", zero_leak_readback_passed: true, remaining_leaks_count: 0,
+      files_processed: 2, files_skipped: 0, columns_dropped_count: 0, office_metadata_stripped: true,
+      tokens_replaced_by_kind: { EMAIL: 1 }, error: null, engine_version: "1", completed_at: "2026-01-01",
+      policy_mode: "category_tags", scrub_receipt_sha256: "a", source_manifest_sha256: "b", output_manifest_sha256: "c",
+      blocklist_terms: ["hidden-term"], before: "private@example.invalid",
+    };
+    return picker(command, args);
+  });
+  render(<App />);
+  await user.click(screen.getByRole("link", { name: "Clean data" }));
+  await user.click(screen.getByRole("button", { name: "Work with my AI" }));
+  expect(await screen.findByText(prompt)).toBeVisible();
+  expect(await navigator.clipboard.readText()).toBe(prompt);
+  emit({ enabled: true, pending_request: request });
+  expect(screen.getByText("Allow Scout to control vectorAIz?")).toBeVisible();
+  expect(screen.getByText("Preview reports")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Deny" }));
+  expect(piiInvoke).toHaveBeenCalledWith("ai_control_respond", { requestId: "r1", allow: false });
+  emit({ enabled: true, pending_request: { ...request, request_id: "r2" } });
+  await user.click(screen.getByRole("button", { name: "Allow AI Control" }));
+  expect(piiInvoke).toHaveBeenCalledWith("ai_control_respond", { requestId: "r2", allow: true });
+  const disconnect = screen.getByRole("button", { name: "Controlled by Scout · Disconnect" });
+  async function action(id: string, value: object) {
+    emit({ ...connected, action_id: id, action: value, explanation: "Preparing reports" });
+    await waitFor(() => expect(piiInvoke).toHaveBeenCalledWith("ai_control_action_result", expect.objectContaining({ actionId: id })));
+    emit({ ...connected, explanation: "Preparing reports" });
+  }
+  await action("1", { kind: "navigate", view: "Library" });
+  expect(screen.getByRole("heading", { name: "Library", level: 1 })).toBeVisible();
+  expect(screen.getByText("Preparing reports")).toBeVisible();
+  await action("2", { kind: "sources", sources: ["/reports"], output_folder: "/clean" });
+  expect(screen.getByText("/reports")).toBeVisible();
+  expect(screen.getByText("/clean")).toBeVisible();
+  await action("3", { kind: "policy", policy: {
+    mode: "category_tags", blocklist_terms: ["project"], allowlist_terms: [], column_actions: {},
+    locale: null, strip_office_metadata: true, neutralize_filenames: true,
+  } });
+  expect(screen.getByRole("radio", { name: "Category Tags" })).toBeChecked();
+  expect(screen.getByRole("textbox", { name: "Corporate Blocklist" })).toHaveValue("project");
+  await action("4", { kind: "preview" });
+  expect(screen.getByText("private@example.invalid")).toBeVisible();
+  await action("5", { kind: "scrub" });
+  expect(screen.getByText("Zero-Leak Verified")).toBeVisible();
+  expect(piiInvoke).toHaveBeenCalledWith("pii_scrub_run", expect.objectContaining({ previewId: "preview" }));
+  await action("6", { kind: "index" });
+  expect(invoke).toHaveBeenCalledWith("pipeline_index", expect.objectContaining({ folder: "/reports" }));
+  await action("7", { kind: "search", query: "reports" });
+  expect(invoke).toHaveBeenCalledWith("pipeline_search", { query: "reports" });
+  expect(screen.getByText("Library search result")).toBeVisible();
+  const replies = piiInvoke.mock.calls.filter(([name]) => name.startsWith("ai_control_"));
+  expect(JSON.stringify(replies)).not.toContain("private@example.invalid");
+  expect(JSON.stringify(replies)).not.toContain("hidden-term");
+  await user.click(disconnect);
+  expect(piiInvoke).toHaveBeenCalledWith("ai_control_disconnect", undefined);
+  expect(screen.queryByText("Preparing reports")).toBeNull();
+  expect(disconnect).not.toBeInTheDocument();
 });

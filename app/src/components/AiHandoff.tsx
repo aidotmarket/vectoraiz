@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
-import { piiLoadAiHandoff, resolvePaths, type AiConfig, type AiGuide } from "../lib/native";
+import { piiLoadAiHandoff, resolvePaths, type AiConfig, type AiStart } from "../lib/native";
 import { Dialog } from "./ui/Dialog";
 
 const errors: Record<string, string> = {
@@ -14,7 +14,7 @@ const errors: Record<string, string> = {
 };
 
 export function AiHandoff({ guide, lastApplied, apply, close }: {
-  guide: AiGuide;
+  guide: AiStart;
   lastApplied: RefObject<string>;
   apply: (config: AiConfig) => void;
   close: () => void;
@@ -87,18 +87,20 @@ export function AiHandoff({ guide, lastApplied, apply, close }: {
       <h2>Work with my AI</h2>
       <button className="button" onClick={close}>Close</button>
     </div>
-    <p>Paste this prompt into your AI. vectorAIz checks for the saved configuration while this dialog is open.</p>
+    <p>Paste this prompt into your local AI. You’ll be asked to approve its request.</p>
     <p className="ai-prompt">{guide.prompt}</p>
     <div className="actions">
       <button className="button primary" onClick={() => copy(guide.prompt)}>Copy prompt</button>
-      <button className="button" disabled={loading} onClick={() => load(true)}>Load from my AI</button>
       <span role="status">{feedback}</span>
     </div>
-    <button className="ai-browser" onClick={() => copy(guide.prompt + "\n\n" + guide.guide_markdown)}>
-      Using a browser AI without local file access? Copy self-contained prompt
-    </button>
     <details>
-      <summary>Paste JSON from browser AI</summary>
+      <summary>Browser AI and saved configuration</summary>
+      <button className="ai-browser" onClick={() => copy(
+        "Ask me the four questions below, then return only the finished JSON for me to paste into vectorAIz.\n\n" +
+        guide.guide_markdown.replace(/## Live local control[\s\S]*?## Current paths/, "## Current paths")
+      )}>Copy self-contained browser prompt</button>
+      <button className="button" disabled={loading} onClick={() => load(true)}>Load from my AI</button>
+      <div>Paste JSON from browser AI</div>
       <textarea className="w-full mt-2" aria-label="Paste JSON from browser AI" rows={6}
         value={pasted} onChange={(event) => setPasted(event.target.value)} />
       <button className="button" disabled={!pasted.trim() || loading} onClick={() => load(true, pasted)}>Apply</button>

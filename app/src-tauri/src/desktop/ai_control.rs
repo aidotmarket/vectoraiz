@@ -1,0 +1,1236 @@
+use super::pii;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::VecDeque,
+    fs::{self, File},
+    io::{self, ErrorKind},
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt, PermissionsExt},
+        net::UnixStream as Probe,
+    },
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tauri::{Emitter, Manager, Runtime};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+    sync::{oneshot, watch, Semaphore},
+    time::timeout,
+};
+use tokio_util::sync::CancellationToken;
+use vz_core::estate_inventory::open_inventory_source;
+use vz_pack::pii_scrub::{
+    handoff, DatasetSummary, DetectedColumn, PiiScrubPolicy, ScrubProvenanceReceipt,
+};
+
+const MAX_HEADER: usize = 16 * 1024;
+const MAX_BODY: usize = 1024 * 1024;
+const SESSION: Duration = Duration::from_secs(7200);
+const PENDING: Duration = Duration::from_secs(300);
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const ACTION_TIMEOUT: Duration = Duration::from_secs(1800);
+const EVENT: &str = "ai-control-state";
+
+type Reply = Result<Value, (u16, &'static str)>;
+const BAD: (u16, &str) = (400, "invalid_request");
+const UNAUTHORIZED: (u16, &str) = (401, "authorization_required");
+const CONFLICT: (u16, &str) = (409, "busy");
+const MISSING: (u16, &str) = (404, "not_found");
+
+struct Socket {
+    path: PathBuf,
+    identity: (u64, u64),
+    _lock: File,
+}
+
+fn identity(meta: &fs::Metadata) -> (u64, u64) {
+    (meta.dev(), meta.ino())
+}
+
+impl Socket {
+    fn bind(path: &Path) -> io::Result<(Self, UnixListener)> {
+        let dir = path.parent().unwrap();
+        let meta = fs::symlink_metadata(dir)?;
+        if !meta.is_dir() || meta.mode() & 0o777 != 0o700 {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        // Serialize stale-socket checks and binding across app instances.
+        let lock = File::open(dir)?;
+        lock.try_lock().map_err(io::Error::from)?;
+        match fs::symlink_metadata(path) {
+            Ok(old) => {
+                if !old.file_type().is_socket() || old.uid() != meta.uid() {
+                    return Err(ErrorKind::AlreadyExists.into());
+                }
+                if !matches!(Probe::connect(path), Err(e) if e.kind() == ErrorKind::ConnectionRefused)
+                    || identity(&fs::symlink_metadata(path)?) != identity(&old)
+                {
+                    return Err(ErrorKind::AddrInUse.into());
+                }
+                fs::remove_file(path)?;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+        let listener = UnixListener::bind(path)?;
+        let socket = Self {
+            path: path.into(),
+            identity: identity(&fs::symlink_metadata(path)?),
+            _lock: lock,
+        };
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        Ok((socket, listener))
+    }
+}
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        if fs::symlink_metadata(&self.path).is_ok_and(|m| identity(&m) == self.identity) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct Request {
+    method: String,
+    path: String,
+    bearer: String,
+    body: Vec<u8>,
+}
+
+async fn read_request(stream: &mut UnixStream) -> Result<Request, (u16, &'static str)> {
+    let mut buffer = Vec::with_capacity(4096);
+    let mut chunk = [0; 4096];
+    let end = loop {
+        let n = stream.read(&mut chunk).await.map_err(|_| BAD)?;
+        if n == 0 {
+            return Err(BAD);
+        }
+        buffer.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buffer.windows(4).position(|s| s == b"\r\n\r\n") {
+            if pos + 4 > MAX_HEADER {
+                return Err((431, "headers_too_large"));
+            }
+            break pos + 4;
+        }
+        if buffer.len() >= MAX_HEADER {
+            return Err((431, "headers_too_large"));
+        }
+    };
+    let mut lines = std::str::from_utf8(&buffer[..end - 4])
+        .map_err(|_| BAD)?
+        .split("\r\n");
+    let mut first = lines.next().ok_or(BAD)?.split(' ');
+    let method = first.next().ok_or(BAD)?.to_owned();
+    let path = first.next().ok_or(BAD)?.to_owned();
+    if first.next() != Some("HTTP/1.1")
+        || first.next().is_some()
+        || !path.starts_with('/')
+        || !path.bytes().all(|c| c.is_ascii_graphic())
+    {
+        return Err(BAD);
+    }
+    let mut length = None;
+    let mut auth = None;
+    for line in lines {
+        let (key, value) = line.split_once(':').ok_or(BAD)?;
+        if key.is_empty()
+            || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            || value.contains(['\r', '\n', '\0'])
+        {
+            return Err(BAD);
+        }
+        let value = value.trim();
+        if key.eq_ignore_ascii_case("content-length") {
+            if length.is_some() || !value.bytes().all(|c| c.is_ascii_digit()) {
+                return Err(BAD);
+            }
+            length = Some(value.parse::<usize>().map_err(|_| BAD)?);
+        } else if key.eq_ignore_ascii_case("authorization") {
+            if auth.is_some() {
+                return Err(BAD);
+            }
+            auth = Some(value.strip_prefix("Bearer ").unwrap_or_default().to_owned());
+        } else if key.eq_ignore_ascii_case("transfer-encoding")
+            || key.eq_ignore_ascii_case("origin")
+        {
+            // Reject ambiguous framing and browser-originated local requests.
+            return Err(BAD);
+        }
+    }
+    let length = length.unwrap_or_default();
+    if length > MAX_BODY {
+        return Err((413, "body_too_large"));
+    }
+    if buffer.len() - end > length || (method == "GET" && length != 0) {
+        return Err(BAD);
+    }
+    let mut body = buffer.split_off(end);
+    let received = body.len();
+    body.resize(length, 0);
+    stream
+        .read_exact(&mut body[received..])
+        .await
+        .map_err(|_| BAD)?;
+    Ok(Request {
+        method,
+        path,
+        bearer: auth.unwrap_or_default(),
+        body,
+    })
+}
+
+async fn write_reply(stream: &mut UnixStream, reply: Reply) -> io::Result<()> {
+    let (status, value) = match reply {
+        Ok(value) => (200, value),
+        Err((code, message)) => (code, json!({"error":message})),
+    };
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        504 => "Gateway Timeout",
+        _ => "Error",
+    };
+    let bytes = serde_json::to_vec(&value)?;
+    let header = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", bytes.len());
+    stream.write_all(header.as_bytes()).await?;
+    stream.write_all(&bytes).await?;
+    stream.shutdown().await
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct PreviewSummary {
+    preview_id: String,
+    files_scanned: u64,
+    files_skipped: u64,
+    #[serde(default)]
+    datasets: Vec<DatasetSummary>,
+    detected_columns: Vec<DetectedColumn>,
+    entity_counts: std::collections::BTreeMap<String, u64>,
+    warnings: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Snapshot {
+    view: String,
+    selected_sources: Vec<PathBuf>,
+    output_folder: Option<PathBuf>,
+    policy: PiiScrubPolicy,
+    files: Option<FileSummary>,
+    preview: Option<PreviewSummary>,
+    receipt: Option<ScrubProvenanceReceipt>,
+    library: Library,
+    models: Models,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+struct FileSummary {
+    total_files: u64,
+    total_bytes: u64,
+    truncated: bool,
+}
+
+#[derive(Deserialize, Serialize, Clone, Default)]
+struct Library {
+    indexed_folder: Option<PathBuf>,
+    indexing: bool,
+}
+
+#[derive(Deserialize, Serialize, Clone, Default)]
+struct Models {
+    ready: bool,
+    downloading: bool,
+    answer_ready: bool,
+}
+
+#[derive(Clone, Serialize)]
+struct Pending {
+    request_id: String,
+    agent_name: String,
+    summary: String,
+}
+
+struct Secret([u8; 64]);
+
+impl Secret {
+    fn generate() -> Option<Self> {
+        let mut bytes = [0; 32];
+        getrandom::fill(&mut bytes).ok()?;
+        let mut secret = Self([0; 64]);
+        let hex = b"0123456789abcdef";
+        for (pair, byte) in secret.0.chunks_exact_mut(2).zip(bytes) {
+            pair[0] = hex[(byte >> 4) as usize];
+            pair[1] = hex[(byte & 15) as usize];
+        }
+        bytes.fill(0);
+        std::hint::black_box(&bytes);
+        Some(secret)
+    }
+
+    fn matches(&self, token: &str) -> bool {
+        if token.len() != self.0.len() {
+            return false;
+        }
+        let mut diff = 0;
+        for (a, b) in self.0.iter().zip(token.bytes()) {
+            diff |= std::hint::black_box(a ^ b);
+        }
+        std::hint::black_box(diff) == 0
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::hint::black_box(&self.0);
+    }
+}
+
+enum Decision {
+    Pending,
+    Denied,
+    Approved(Secret),
+}
+
+struct Authorization {
+    request: Pending,
+    decision: Decision,
+    expires: Instant,
+}
+
+struct Action {
+    id: String,
+    payload: Value,
+    sender: oneshot::Sender<Reply>,
+}
+
+#[derive(Default)]
+struct Inner {
+    socket: Option<Socket>,
+    stop: CancellationToken,
+    private: Vec<PathBuf>,
+    auth: Option<Authorization>,
+    activity: VecDeque<String>,
+    action: Option<Action>,
+    snapshot: Snapshot,
+    emit: Option<Arc<dyn Fn(Value) + Send + Sync>>,
+    changed: watch::Sender<u64>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct AiControlState(Arc<Mutex<Inner>>);
+
+impl Inner {
+    fn status(&self) -> Value {
+        let pending = self
+            .auth
+            .as_ref()
+            .filter(|a| matches!(a.decision, Decision::Pending));
+        let agent = self
+            .auth
+            .as_ref()
+            .filter(|a| matches!(a.decision, Decision::Approved(_)));
+        json!({
+            "enabled": self.socket.is_some(),
+            "pending_request": pending.map(|a| &a.request),
+            "agent_name": agent.map(|a| &a.request.agent_name),
+            "activity": self.activity,
+            "explanation": self.activity.back(),
+            "action_id": self.action.as_ref().map(|a| &a.id),
+            "action": self.action.as_ref().map(|a| &a.payload),
+        })
+    }
+
+    fn publish(&self) {
+        self.changed.send_modify(|n| *n += 1);
+        if let Some(emit) = &self.emit {
+            emit(self.status());
+        }
+    }
+
+    fn expire(&mut self) {
+        if self
+            .auth
+            .as_ref()
+            .is_some_and(|a| a.expires <= Instant::now())
+        {
+            self.auth = None;
+            self.activity.clear();
+            self.action = None;
+            self.publish();
+        }
+    }
+
+    fn authorized(&self, bearer: &str) -> bool {
+        matches!(&self.auth, Some(Authorization {decision: Decision::Approved(secret), ..}) if secret.matches(bearer))
+    }
+
+    fn stop(&mut self) {
+        self.stop.cancel();
+        self.socket = None;
+        self.auth = None;
+        self.action = None;
+        self.activity.clear();
+        self.publish();
+        self.emit = None;
+    }
+}
+
+impl AiControlState {
+    fn start(
+        &self,
+        path: &Path,
+        private: Vec<PathBuf>,
+        emit: impl Fn(Value) + Send + Sync + 'static,
+    ) -> io::Result<Value> {
+        let mut inner = self.0.lock().unwrap();
+        if inner.socket.is_none() {
+            let (socket, listener) = Socket::bind(path)?;
+            inner.socket = Some(socket);
+            inner.private = private;
+            inner.stop = CancellationToken::new();
+            inner.emit = Some(Arc::new(emit));
+            let state = self.clone();
+            let stop = inner.stop.clone();
+            tokio::spawn(async move { state.serve(listener, stop).await });
+        }
+        inner.publish();
+        Ok(inner.status())
+    }
+
+    pub(super) fn stop(&self) {
+        self.0.lock().unwrap().stop();
+    }
+
+    async fn serve(&self, listener: UnixListener, stop: CancellationToken) {
+        let slots = Arc::new(Semaphore::new(16));
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => break,
+                _ = tick.tick() => self.0.lock().unwrap().expire(),
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else {
+                        if !stop.is_cancelled() { self.stop(); }
+                        break;
+                    };
+                    let Ok(slot) = slots.clone().try_acquire_owned() else { continue; };
+                    let state = self.clone();
+                    let stop = stop.clone();
+                    tokio::spawn(async move {
+                        let _slot = slot;
+                        let response = match timeout(IO_TIMEOUT, read_request(&mut stream)).await {
+                            Ok(Ok(req)) => state.route(req, &stop).await,
+                            Ok(Err(err)) => Err(err),
+                            Err(_) => Err((408, "read_timeout")),
+                        };
+                        let _ = timeout(IO_TIMEOUT, write_reply(&mut stream, response)).await;
+                    });
+                }
+            }
+        }
+    }
+
+    fn respond(&self, id: &str, allow: bool) -> Result<Value, String> {
+        let mut inner = self.0.lock().unwrap();
+        inner.expire();
+        let auth = inner
+            .auth
+            .as_mut()
+            .filter(|a| a.request.request_id == id && matches!(a.decision, Decision::Pending))
+            .ok_or("authorization_not_pending")?;
+        if allow {
+            auth.decision = Decision::Approved(Secret::generate().ok_or("randomness_unavailable")?);
+            auth.expires = Instant::now() + SESSION;
+        } else {
+            auth.decision = Decision::Denied;
+        }
+        inner.publish();
+        Ok(inner.status())
+    }
+
+    async fn poll(&self, id: &str, wait: bool, stop: &CancellationToken) -> Reply {
+        let mut changed = self.0.lock().unwrap().changed.subscribe();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+        loop {
+            {
+                let mut inner = self.0.lock().unwrap();
+                inner.expire();
+                if stop.is_cancelled() {
+                    return Err(MISSING);
+                }
+                let auth = inner
+                    .auth
+                    .as_ref()
+                    .filter(|a| a.request.request_id == id)
+                    .ok_or(MISSING)?;
+                match &auth.decision {
+                    Decision::Denied => return Ok(json!({"status":"denied"})),
+                    Decision::Approved(secret) => {
+                        return Ok(
+                            json!({"status":"approved","token":std::str::from_utf8(&secret.0).unwrap()}),
+                        )
+                    }
+                    Decision::Pending if !wait => return Ok(json!({"status":"pending"})),
+                    Decision::Pending => (),
+                }
+            }
+            if tokio::time::timeout_at(deadline, changed.changed())
+                .await
+                .is_err()
+            {
+                return Ok(json!({"status":"pending"}));
+            }
+        }
+    }
+
+    async fn route(&self, req: Request, stop: &CancellationToken) -> Reply {
+        if stop.is_cancelled() {
+            return Err(UNAUTHORIZED);
+        }
+        let path = req.path.as_str();
+        if req.method == "GET" {
+            if let Some(id) = path.strip_prefix("/v1/authorize/") {
+                let (id, wait) = id
+                    .strip_suffix("?wait=true")
+                    .map_or((id, false), |s| (s, true));
+                return self.poll(id, wait, stop).await;
+            }
+        }
+        let (private, snapshot) = {
+            let mut inner = self.0.lock().unwrap();
+            if stop.is_cancelled() {
+                return Err(UNAUTHORIZED);
+            }
+            inner.expire();
+            match (req.method.as_str(), path) {
+                ("GET", "/v1/guide") => {
+                    let snap = &inner.snapshot;
+                    return Ok(json!({
+                        "socket_path": inner.socket.as_ref().map(|s| &s.path),
+                        "selected_sources": snap.selected_sources,
+                        "output_folder": snap.output_folder,
+                        "guide_markdown": handoff::markdown(&snap.selected_sources, snap.output_folder.as_deref()),
+                    }));
+                }
+                ("POST", "/v1/authorize") => {
+                    if inner
+                        .auth
+                        .as_ref()
+                        .is_some_and(|a| !matches!(a.decision, Decision::Denied))
+                    {
+                        return Err(CONFLICT);
+                    }
+                    let request: Authorize = serde_json::from_slice(&req.body).map_err(|_| BAD)?;
+                    let id = uuid::Uuid::new_v4().to_string();
+                    inner.auth = Some(Authorization {
+                        request: Pending {
+                            request_id: id.clone(),
+                            agent_name: clean_text(&request.agent_name, 64)?,
+                            summary: clean_text(&request.summary, 500)?,
+                        },
+                        decision: Decision::Pending,
+                        expires: Instant::now() + PENDING,
+                    });
+                    inner.publish();
+                    return Ok(json!({"request_id":id,"status":"pending"}));
+                }
+                _ => (),
+            }
+            if !inner.authorized(&req.bearer) {
+                return Err(UNAUTHORIZED);
+            }
+            match (req.method.as_str(), path) {
+                ("GET", "/v1/state") => {
+                    let mut state = json!(inner.snapshot);
+                    state["agent_name"] = json!(inner.auth.as_ref().unwrap().request.agent_name);
+                    state["activity"] = json!(inner.activity);
+                    return Ok(state);
+                }
+                ("POST", "/v1/disconnect") => {
+                    inner.stop();
+                    return Ok(json!({"disconnected":true}));
+                }
+                ("POST", _) => (),
+                _ => return Err((405, "method_not_allowed")),
+            }
+            if inner.action.is_some() {
+                return Err(CONFLICT);
+            }
+            (inner.private.clone(), inner.snapshot.clone())
+        };
+        let mut body: serde_json::Map<String, Value> =
+            serde_json::from_slice(&req.body).map_err(|_| BAD)?;
+        let explanation = body.remove("explanation").ok_or(BAD)?;
+        let explanation = clean_text(explanation.as_str().ok_or(BAD)?, 500)?;
+        let payload = match path {
+            "/v1/navigate" => {
+                let view = body.remove("view").ok_or(BAD)?;
+                if !matches!(
+                    view.as_str(),
+                    Some("Home" | "Library" | "Ask" | "Clean data" | "Settings")
+                ) || !body.is_empty()
+                {
+                    return Err(BAD);
+                }
+                json!({"kind":"navigate","view":view})
+            }
+            "/v1/sources" => {
+                let input: Sources =
+                    serde_json::from_value(Value::Object(body)).map_err(|_| BAD)?;
+                let output = input
+                    .output_folder
+                    .or_else(|| snapshot.output_folder.clone());
+                let (sources, output) = tokio::task::spawn_blocking(move || {
+                    resolve_sources(&private, input.sources, output)
+                })
+                .await
+                .map_err(|_| (500, "resolution_failed"))??;
+                json!({"kind":"sources","sources":sources,"output_folder":output})
+            }
+            "/v1/policy" => {
+                if body.is_empty() {
+                    return Err(BAD);
+                }
+                let mut policy = json!(snapshot.policy);
+                policy.as_object_mut().unwrap().extend(body);
+                let policy: PiiScrubPolicy = serde_json::from_value(policy).map_err(|_| BAD)?;
+                handoff::validate_policy(&policy).map_err(|_| BAD)?;
+                json!({"kind":"policy","policy":policy})
+            }
+            "/v1/library/search" => {
+                let query = body.remove("query").ok_or(BAD)?;
+                let query = clean_text(query.as_str().ok_or(BAD)?, 2000)?;
+                if !body.is_empty() {
+                    return Err(BAD);
+                }
+                json!({"kind":"search","query":query})
+            }
+            "/v1/preview" | "/v1/scrub" | "/v1/library/index" => {
+                if !body.is_empty() {
+                    return Err(BAD);
+                }
+                if path == "/v1/scrub" && snapshot.preview.is_none() {
+                    return Err((409, "preview_required"));
+                }
+                if path == "/v1/preview"
+                    && (snapshot.selected_sources.is_empty() || snapshot.output_folder.is_none())
+                {
+                    return Err((409, "sources_and_output_required"));
+                }
+                json!({"kind":path.rsplit('/').next().unwrap()})
+            }
+            _ => return Err(MISSING),
+        };
+        // Recheck the grant after filesystem validation. Disconnect can run while paths are being resolved.
+        let (id, receiver) = {
+            let mut inner = self.0.lock().unwrap();
+            inner.expire();
+            if stop.is_cancelled() || !inner.authorized(&req.bearer) {
+                return Err(UNAUTHORIZED);
+            }
+            if inner.action.is_some() {
+                return Err(CONFLICT);
+            }
+            let id = uuid::Uuid::new_v4().to_string();
+            let (sender, receiver) = oneshot::channel();
+            inner.action = Some(Action {
+                id: id.clone(),
+                payload,
+                sender,
+            });
+            inner.activity.push_back(explanation);
+            if inner.activity.len() > 20 {
+                inner.activity.pop_front();
+            }
+            inner.publish();
+            (id, receiver)
+        };
+        let limit = match path {
+            "/v1/preview" | "/v1/scrub" | "/v1/library/index" | "/v1/sources" => ACTION_TIMEOUT,
+            _ => Duration::from_secs(30),
+        };
+        match timeout(limit, receiver).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(_)) => Err(UNAUTHORIZED),
+            Err(_) => {
+                let mut inner = self.0.lock().unwrap();
+                if inner.action.as_ref().is_some_and(|a| a.id == id) {
+                    inner.action = None;
+                    inner.publish();
+                }
+                Err((504, "action_timeout"))
+            }
+        }
+    }
+
+    fn finish(
+        &self,
+        id: &str,
+        snapshot: Snapshot,
+        result: Option<Value>,
+        error: Option<String>,
+    ) -> Result<(), String> {
+        let mut inner = self.0.lock().unwrap();
+        inner.expire();
+        if inner.action.as_ref().is_none_or(|a| a.id != id) {
+            return Err("action_expired".into());
+        }
+        let action = inner.action.take().unwrap();
+        inner.snapshot = snapshot;
+        let snap = &inner.snapshot;
+        let reply = if let Some(error) = error {
+            let code = match error.as_str() {
+                "busy" => "busy",
+                "select_sources" => "select_sources",
+                "source_listing_failed" => "source_listing_failed",
+                "replacement_confirmation_required" => "replacement_confirmation_required",
+                "model_unavailable" => "model_unavailable",
+                "index_failed" => "index_failed",
+                "search_failed" => "search_failed",
+                "preview_failed" => "preview_failed",
+                "scrub_failed" => "scrub_failed",
+                _ => "action_failed",
+            };
+            Err((409, code))
+        } else {
+            match action.payload["kind"].as_str().unwrap() {
+                "navigate" => Ok(json!({"view":snap.view})),
+                "sources" => Ok(
+                    json!({"sources":snap.selected_sources,"output_folder":snap.output_folder,"files":snap.files}),
+                ),
+                "policy" => Ok(json!({"policy":snap.policy})),
+                "preview" => snap
+                    .preview
+                    .as_ref()
+                    .map(|p| json!(p))
+                    .ok_or((409, "preview_failed")),
+                "scrub" => snap
+                    .receipt
+                    .as_ref()
+                    .filter(|r| {
+                        r.status == "done"
+                            && r.zero_leak_readback_passed
+                            && r.remaining_leaks_count == 0
+                    })
+                    .map(|r| json!(r))
+                    .ok_or((409, "verification_failed")),
+                "index" | "search" => result.ok_or((409, "library_operation_failed")),
+                _ => Err(BAD),
+            }
+        };
+        inner.publish();
+        let _ = action.sender.send(reply);
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Authorize {
+    agent_name: String,
+    summary: String,
+}
+
+fn clean_text(value: &str, max: usize) -> Result<String, (u16, &'static str)> {
+    if value.chars().count() > max {
+        return Err(BAD);
+    }
+    let text = value
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    if text.is_empty() {
+        return Err(BAD);
+    }
+    Ok(text)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sources {
+    sources: Vec<PathBuf>,
+    output_folder: Option<PathBuf>,
+}
+
+fn resolve_sources(
+    private: &[PathBuf],
+    mut sources: Vec<PathBuf>,
+    output: Option<PathBuf>,
+) -> Result<(Vec<PathBuf>, Option<PathBuf>), (u16, &'static str)> {
+    let invalid = (400, "invalid_source_selection");
+    if sources.is_empty() || sources.len() > 1024 {
+        return Err(invalid);
+    }
+    if let Some(path) = output.as_ref() {
+        sources.push(path.clone());
+    }
+    for path in &sources {
+        // Canonicalization alone would silently follow links in the submitted path.
+        open_inventory_source(path, path.is_dir(), None).map_err(|_| invalid)?;
+        if private.iter().any(|dir| dir.starts_with(path)) {
+            return Err(invalid);
+        }
+    }
+    let mut resolved =
+        pii::resolve_paths(private, sources, Some(output.is_some())).map_err(|code| {
+            (
+                400,
+                match code.as_str() {
+                    "output_not_empty" => "output_not_empty",
+                    "output_overlap" => "output_overlap",
+                    "private_storage" => "private_storage",
+                    _ => "invalid_source_selection",
+                },
+            )
+        })?;
+    if !resolved.rejected.is_empty() {
+        return Err(invalid);
+    }
+    let output = output.and_then(|_| resolved.resolved.pop());
+    let mut sorted = resolved.resolved.clone();
+    sorted.sort();
+    if sorted.windows(2).any(|p| p[1].starts_with(&p[0])) {
+        return Err(invalid);
+    }
+    Ok((resolved.resolved, output))
+}
+
+#[tauri::command]
+pub(super) async fn ai_control_start<R: Runtime>(
+    app: tauri::AppHandle<R>,
+    selected_sources: Vec<PathBuf>,
+    output_folder: Option<PathBuf>,
+) -> Result<Value, String> {
+    let guide =
+        pii::pii_prepare_ai_handoff(app.clone(), selected_sources.clone(), output_folder.clone())
+            .await?;
+    let dir = guide.guide_path.parent().ok_or("ai_guide_unavailable")?;
+    let path = dir.join("control.sock");
+    let mut private = pii::private_paths(&app)?;
+    private.push(dir.to_owned());
+    let control = app.state::<AiControlState>();
+    {
+        let mut inner = control.0.lock().unwrap();
+        if inner.socket.is_none() {
+            inner.snapshot = Snapshot::default();
+            inner.snapshot.selected_sources = selected_sources;
+            inner.snapshot.output_folder = output_folder;
+        }
+    }
+    let handle = app.clone();
+    let state = control
+        .start(&path, private, move |status| {
+            let _ = handle.emit_to("main", EVENT, status);
+        })
+        .map_err(|_| "ai_control_socket_unavailable")?;
+    Ok(
+        json!({"socket_path":path,"guide_path":guide.guide_path,"prompt":handoff::LIVE_PROMPT,
+        "guide_markdown":guide.guide_markdown,"state":state}),
+    )
+}
+
+#[tauri::command]
+pub(super) fn ai_control_status(control: tauri::State<'_, AiControlState>) -> Value {
+    let mut inner = control.0.lock().unwrap();
+    inner.expire();
+    inner.status()
+}
+
+#[tauri::command]
+pub(super) fn ai_control_respond(
+    control: tauri::State<'_, AiControlState>,
+    request_id: String,
+    allow: bool,
+) -> Result<Value, String> {
+    control.respond(&request_id, allow)
+}
+
+#[tauri::command]
+pub(super) fn ai_control_disconnect(control: tauri::State<'_, AiControlState>) {
+    control.stop();
+}
+
+#[tauri::command]
+pub(super) fn ai_control_sync_state(control: tauri::State<'_, AiControlState>, snapshot: Snapshot) {
+    control.0.lock().unwrap().snapshot = snapshot;
+}
+
+#[tauri::command]
+pub(super) fn ai_control_action_result(
+    control: tauri::State<'_, AiControlState>,
+    action_id: String,
+    snapshot: Snapshot,
+    result: Option<Value>,
+    error: Option<String>,
+) -> Result<(), String> {
+    control.finish(&action_id, snapshot, result, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use tempfile::TempDir;
+
+    struct Fixture {
+        state: AiControlState,
+        path: PathBuf,
+        home: PathBuf,
+        _temp: TempDir,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.state.stop();
+        }
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().canonicalize().unwrap();
+            let guide = handoff::prepare(&home, &[], None).unwrap();
+            let dir = guide.guide_path.parent().unwrap();
+            let path = dir.join("control.sock");
+            let state = AiControlState::default();
+            state.start(&path, vec![dir.to_owned()], |_| {}).unwrap();
+            Self {
+                state,
+                path,
+                home,
+                _temp: temp,
+            }
+        }
+
+        async fn exchange(&self, request: &str) -> (u16, Value) {
+            let mut socket = UnixStream::connect(&self.path).await.unwrap();
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            timeout(Duration::from_secs(5), socket.read_to_end(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            let response = String::from_utf8(response).unwrap();
+            let (header, bytes) = response.split_once("\r\n\r\n").unwrap();
+            assert!(header.contains("Connection: close"));
+            assert!(header.contains(&format!("Content-Length: {}", bytes.len())));
+            (
+                header.split(' ').nth(1).unwrap().parse().unwrap(),
+                serde_json::from_str(bytes).unwrap(),
+            )
+        }
+
+        async fn call(&self, path: &str, body: Option<Value>, token: &str) -> (u16, Value) {
+            let method = if body.is_some() { "POST" } else { "GET" };
+            let body = body.map(|v| v.to_string()).unwrap_or_default();
+            self.exchange(&format!("{method} /v1/{path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",body.len())).await
+        }
+
+        async fn authorize(&self) -> String {
+            let (status, body) = self
+                .call(
+                    "authorize",
+                    Some(json!({"agent_name":"Test","summary":"Preview sample files"})),
+                    "",
+                )
+                .await;
+            assert_eq!(status, 200);
+            assert_eq!(body["status"], "pending");
+            let request = body["request_id"].as_str().unwrap();
+            assert_eq!(
+                self.state.0.lock().unwrap().status()["pending_request"]["request_id"],
+                request
+            );
+            request.to_owned()
+        }
+
+        async fn allow(&self) -> String {
+            let id = self.authorize().await;
+            let path = format!("authorize/{id}");
+            assert_eq!(
+                self.call(&path, None, "").await.1,
+                json!({"status":"pending"})
+            );
+            let ui = self.state.respond(&id, true).unwrap();
+            assert_eq!(ui["agent_name"], "Test");
+            assert!(ui.get("token").is_none());
+            let (status, approved) = self.call(&path, None, "").await;
+            assert_eq!(status, 200);
+            assert_eq!(approved["status"], "approved");
+            let token = approved["token"].as_str().unwrap();
+            assert_eq!(token.len(), 64);
+            token.to_owned()
+        }
+    }
+
+    #[tokio::test]
+    async fn private_socket_guide_and_authentication() {
+        let f = Fixture::new();
+        assert_eq!(
+            fs::metadata(f.path.parent().unwrap()).unwrap().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(fs::metadata(&f.path).unwrap().mode() & 0o777, 0o600);
+        assert!(Socket::bind(&f.path).is_err());
+        let (status, guide) = f.call("guide", None, "").await;
+        assert_eq!(status, 200);
+        assert!(guide["guide_markdown"]
+            .as_str()
+            .unwrap()
+            .contains("Ask me four questions"));
+        assert_eq!(f.call("state", None, "").await.0, 401);
+        assert_eq!(
+            f.call("policy", Some(json!({"mode":"category_tags"})), "")
+                .await
+                .0,
+            401
+        );
+        let token = f.allow().await;
+        assert_eq!(f.call("state", None, &token).await.1["agent_name"], "Test");
+        assert_eq!(f.call("state", None, &"0".repeat(64)).await.0, 401);
+        assert_eq!(
+            f.call(
+                "authorize",
+                Some(json!({"agent_name":"Other","summary":"Index"})),
+                ""
+            )
+            .await
+            .0,
+            409
+        );
+        assert_eq!(
+            f.call("policy", Some(json!({"mode":"category_tags"})), &token)
+                .await
+                .0,
+            400
+        );
+        assert_eq!(
+            f.call(
+                "policy",
+                Some(json!({"extra":true,"explanation":"Adjust policy"})),
+                &token
+            )
+            .await
+            .0,
+            400
+        );
+        assert_eq!(
+            f.call("disconnect", Some(json!({})), &token).await.1,
+            json!({"disconnected":true})
+        );
+        assert!(!f.path.exists());
+        f.state.start(&f.path, vec![], |_| {}).unwrap();
+        assert_eq!(f.call("state", None, &token).await.0, 401);
+        f.state.stop();
+        assert!(!f.path.exists());
+    }
+
+    #[tokio::test]
+    async fn denial_and_expiry_revoke_access() {
+        let f = Fixture::new();
+        let id = f.authorize().await;
+        f.state.respond(&id, false).unwrap();
+        assert_eq!(
+            f.call(&format!("authorize/{id}?wait=true"), None, "")
+                .await
+                .1,
+            json!({"status":"denied"})
+        );
+        let token = f.allow().await;
+        f.state.0.lock().unwrap().auth.as_mut().unwrap().expires = Instant::now();
+        assert_eq!(f.call("state", None, &token).await.0, 401);
+        assert!(f.state.0.lock().unwrap().auth.is_none());
+        f.authorize().await;
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_and_ambiguous_requests() {
+        let f = Fixture::new();
+        for (headers, code) in [
+            ("Content-Length: 1048577", 413),
+            ("Content-Length: 1\r\nContent-Length: 1", 400),
+            ("Transfer-Encoding: chunked", 400),
+            ("Origin: https://example.invalid", 400),
+        ] {
+            assert_eq!(
+                f.exchange(&format!("POST /v1/authorize HTTP/1.1\r\n{headers}\r\n\r\n"))
+                    .await
+                    .0,
+                code
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_links_private_paths_and_parent_components() {
+        let f = Fixture::new();
+        let token = f.allow().await;
+        let input = f.home.join("input");
+        fs::create_dir(&input).unwrap();
+        let link = f.home.join("link");
+        symlink(&input, &link).unwrap();
+        for source in [
+            link,
+            f.home.join(".vectoraiz"),
+            input.join(".."),
+            PathBuf::from("relative"),
+        ] {
+            assert_eq!(
+                f.call(
+                    "sources",
+                    Some(json!({"sources":[source],"explanation":"Select input"})),
+                    &token
+                )
+                .await
+                .0,
+                400
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_summary_excludes_sample_values() {
+        let f = Fixture::new();
+        let token = f.allow().await;
+        let input = f.home.join("input");
+        let output = f.home.join("output");
+        fs::create_dir(&input).unwrap();
+        fs::create_dir(&output).unwrap();
+        let sample = "secret.person@example.invalid";
+        fs::write(input.join("test.csv"), format!("Email\n{sample}\n")).unwrap();
+        let mut snapshot = Snapshot {
+            selected_sources: vec![input.clone()],
+            output_folder: Some(output.clone()),
+            ..Default::default()
+        };
+        f.state.0.lock().unwrap().snapshot = snapshot.clone();
+        let plan = vz_pack::pii_scrub::preview(&[input], &output, Default::default(), &[]).unwrap();
+        assert!(plan
+            .preview
+            .sample_diffs
+            .iter()
+            .any(|d| d.before.contains(sample)));
+        let mut changed = f.state.0.lock().unwrap().changed.subscribe();
+        let reply = f.call(
+            "preview",
+            Some(json!({"explanation":"Check the data"})),
+            &token,
+        );
+        let acknowledge = async {
+            changed.changed().await.unwrap();
+            let status = f.state.0.lock().unwrap().status();
+            assert_eq!(status["action"]["kind"], "preview");
+            let mut summary = json!(plan.preview);
+            let fields = summary.as_object_mut().unwrap();
+            for key in [
+                "resolved_source_roots",
+                "resolved_output_dir",
+                "sample_diffs",
+            ] {
+                fields.remove(key);
+            }
+            snapshot.preview = Some(serde_json::from_value(summary).unwrap());
+            f.state
+                .finish(status["action_id"].as_str().unwrap(), snapshot, None, None)
+                .unwrap();
+        };
+        let ((code, response), ()) = tokio::join!(reply, acknowledge);
+        assert_eq!(code, 200);
+        assert_eq!(response["files_scanned"], 1);
+        assert_eq!(response["datasets"][0]["file_kind"], "csv");
+        assert!(!response.to_string().contains(sample));
+        assert!(!f
+            .call("state", None, &token)
+            .await
+            .1
+            .to_string()
+            .contains(sample));
+    }
+
+    #[tokio::test]
+    async fn polling_and_action_acknowledgement_are_scoped_to_the_request() {
+        let f = Fixture::new();
+        let id = f.authorize().await;
+        let path = format!("authorize/{id}?wait=true");
+        let (approved, ()) = tokio::join!(f.call(&path, None, ""), async {
+            tokio::task::yield_now().await;
+            f.state.respond(&id, true).unwrap();
+        });
+        let token = approved.1["token"].as_str().unwrap();
+        assert_eq!(f.call("authorize/unrelated", None, "").await.0, 404);
+        let mut changed = f.state.0.lock().unwrap().changed.subscribe();
+        let request = f.call(
+            "policy",
+            Some(json!({"mode":"category_tags","explanation":"Use categories"})),
+            token,
+        );
+        let ack = async {
+            changed.changed().await.unwrap();
+            let status = f.state.0.lock().unwrap().status();
+            assert_eq!(status["explanation"], "Use categories");
+            assert_eq!(status["action"]["policy"]["neutralize_filenames"], true);
+            assert!(f
+                .state
+                .finish("unrelated", Snapshot::default(), None, None)
+                .is_err());
+            assert_eq!(
+                f.call(
+                    "navigate",
+                    Some(json!({"view":"Ask","explanation":"Go to search"})),
+                    token
+                )
+                .await
+                .0,
+                409
+            );
+            let snapshot = Snapshot {
+                policy: serde_json::from_value(status["action"]["policy"].clone()).unwrap(),
+                ..Default::default()
+            };
+            f.state
+                .finish(status["action_id"].as_str().unwrap(), snapshot, None, None)
+                .unwrap();
+        };
+        let ((code, reply), ()) = tokio::join!(request, ack);
+        assert_eq!(code, 200);
+        assert_eq!(reply["policy"]["mode"], "category_tags");
+        let state = f.call("state", None, token).await.1;
+        assert_eq!(state["activity"], json!(["Use categories"]));
+        assert_eq!(state["policy"], reply["policy"]);
+    }
+
+    #[tokio::test]
+    async fn stale_socket_and_non_socket_files() {
+        let f = Fixture::new();
+        f.state.stop();
+        drop(UnixListener::bind(&f.path).unwrap());
+        f.state.start(&f.path, vec![], |_| {}).unwrap();
+        f.state.stop();
+        fs::write(&f.path, "keep").unwrap();
+        assert!(Socket::bind(&f.path).is_err());
+        assert_eq!(fs::read_to_string(&f.path).unwrap(), "keep");
+    }
+}

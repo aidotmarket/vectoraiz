@@ -1,6 +1,8 @@
 use crate::{cloud, desktop_pipeline, mcp_apps, mcp_channel, mcp_tools, models, settings};
 use cloud::{cloud_failure, lifecycle_failure};
 use vz_core::cloud_gate::{self, Provider, SendError};
+mod ai_control;
+use ai_control::*;
 mod pii;
 use pii::*;
 
@@ -351,6 +353,7 @@ fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R>
         .manage(mcp_apps::Apps::default())
         .manage(PendingUpdate::default())
         .manage(EstateJobs::default())
+        .manage(AiControlState::default())
         .manage(PiiJobs::default())
         .on_window_event(|window, event| {
             use tauri::Manager;
@@ -407,6 +410,12 @@ fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R>
         pii_pick_output_folder,
         pii_resolve_paths,
         pii_list_sources,
+        ai_control_start,
+        ai_control_status,
+        ai_control_respond,
+        ai_control_disconnect,
+        ai_control_sync_state,
+        ai_control_action_result,
         pii_prepare_ai_handoff,
         pii_load_ai_handoff,
         pii_scrub_preview,
@@ -559,6 +568,7 @@ pub(crate) fn run() {
             app.state::<models::Operations>().cancel();
             app.state::<models::Operations>().cancel_transfer();
             app.state::<mcp_apps::Apps>().channel.stop.cancel();
+            app.state::<AiControlState>().stop();
             app.state::<PiiJobs>().cancel_active();
             if let Some(job) = app.state::<EstateJobs>().current.lock().unwrap().as_ref() {
                 job.cancel.cancel();

@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def cargo_features(values):
     """Normalize Tauri/CLI feature lists, including workspace-qualified names."""
-    return {feature.removeprefix("vectoraiz/")
+    return {feature.removeprefix("vectoraiz-native/")
             for value in values for feature in re.split(r"[,\s]+", value) if feature}
 
 
@@ -26,7 +26,7 @@ def shipping_cli_features(content):
             packages = re.findall(r"(?:^|\s)(?:-p|--package)[ =]+([\w-]+)(?=\s|$)", command)
             # Only omit standalone tests explicitly selecting other packages.
             # Unscoped/workspace/app tests and compound commands stay checked.
-            if (packages and "vectoraiz" not in packages
+            if (packages and "vectoraiz-native" not in packages
                     and "--workspace" not in args):
                 continue
         yield from re.findall(r"--features[ =]+([\w,/-]+)", line)
@@ -69,7 +69,7 @@ def main():
         effective = config_features | cargo_features([cli_features])
         assert "ui-test" not in effective, f"Shipping build enables ui-test: {label}"
         features = ",".join(sorted(effective))
-        args = ["cargo", "tree", "--locked", "-p", "vectoraiz", "-e", "features", "--prefix", "none"]
+        args = ["cargo", "tree", "--locked", "-p", "vectoraiz-native", "-e", "features", "--prefix", "none"]
         if features:
             args += ["--features", features]
         result = subprocess.run(args, cwd=ROOT, text=True, capture_output=True, check=True)

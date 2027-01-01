@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { piiListSources, type SourceList } from "../lib/native";
 
 function indexRoot(paths: string[], list?: SourceList) {
@@ -17,15 +17,18 @@ export function useSources() {
   const [list, setList] = useState<SourceList>();
   const [error, setError] = useState("");
   const [unchecked, setUnchecked] = useState<string[]>([]);
-  const setSelectedSources = useCallback((paths: string[]) => {
-    setPaths([...new Set(paths)]);
-    setList(undefined);
+  const listed = useRef<string[]>(undefined);
+  const setSelectedSources = useCallback((paths: string[], initialList?: SourceList) => {
+    const next = [...new Set(paths)];
+    listed.current = initialList ? next : undefined;
+    setPaths(next);
+    setList(initialList);
     setError("");
     setUnchecked([]);
   }, []);
 
   useEffect(() => {
-    if (!selectedSources.length) return;
+    if (!selectedSources.length || listed.current === selectedSources) return;
     let current = true;
     void piiListSources(selectedSources).then((result) => {
       if (!current) return;

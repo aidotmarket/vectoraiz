@@ -32,7 +32,7 @@ impl PiiJobs {
     }
 }
 
-fn private_paths<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<Vec<PathBuf>, String> {
+pub(super) fn private_paths<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<Vec<PathBuf>, String> {
     let local = app
         .path()
         .app_local_data_dir()
@@ -54,8 +54,8 @@ fn private_paths<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<Vec<PathBuf>, 
 
 #[derive(serde::Serialize)]
 pub(super) struct Resolved {
-    resolved: Vec<PathBuf>,
-    rejected: Vec<PathBuf>,
+    pub(super) resolved: Vec<PathBuf>,
+    pub(super) rejected: Vec<PathBuf>,
     rejection_reasons: Vec<String>,
 }
 
@@ -65,14 +65,21 @@ pub(super) fn pii_resolve_paths<R: Runtime>(
     paths: Vec<PathBuf>,
     validate_output: Option<bool>,
 ) -> Result<Resolved, String> {
-    let private = private_paths(&app)?;
+    resolve_paths(&private_paths(&app)?, paths, validate_output)
+}
+
+pub(super) fn resolve_paths(
+    private: &[PathBuf],
+    paths: Vec<PathBuf>,
+    validate_output: Option<bool>,
+) -> Result<Resolved, String> {
     let mut result = Resolved {
         resolved: vec![],
         rejected: vec![],
         rejection_reasons: vec![],
     };
     for path in paths {
-        match pii_scrub::resolve_source(&path, &private) {
+        match pii_scrub::resolve_source(&path, private) {
             Ok(valid) => result.resolved.push(valid),
             Err(error) => {
                 result.rejected.push(path);
@@ -84,7 +91,7 @@ pub(super) fn pii_resolve_paths<R: Runtime>(
     }
     if validate_output == Some(true) && result.rejected.is_empty() {
         let (output, sources) = result.resolved.split_last().ok_or("invalid_output")?;
-        pii_scrub::validate_selection(sources, output, &private)
+        pii_scrub::validate_selection(sources, output, private)
             .map_err(|error| pii_scrub::access_error(&error))?;
     }
     Ok(result)

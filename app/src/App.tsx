@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { aiControlDisconnect, aiControlRespond, aiControlStatus, onAiControl, type AiControl } from "./lib/native";
 import {
   LayoutDashboard,
   Database,
@@ -92,13 +93,27 @@ function Sidebar({ state, collapsed, toggle }: { state: AppState; collapsed: boo
   );
 }
 
-function TopBar({ state }: { state: AppState }) {
+function TopBar({ state, control }: { state: AppState; control?: AiControl }) {
+  const request = control?.pending_request;
+  const [error, setError] = useState("");
+  async function respond(allow: boolean) {
+    if (!request) return;
+    setError("");
+    try {
+      await aiControlRespond(request.request_id, allow);
+    } catch {
+      setError("The authorization request expired. Ask your AI to reconnect.");
+    }
+  }
   const { view, models, modelError, indexing, indexMeter, availableVersion, transferBusy, navigate } = state;
   const done = indexMeter && indexMeter.completed + indexMeter.failed + indexMeter.skipped;
   return (
     <header className="top-bar">
       <h1>{view}</h1>
       <div className="status" aria-live="polite">
+        {control?.agent_name && <button className="chip ai-control" onClick={() => void aiControlDisconnect()}>
+          Controlled by {control.agent_name} · Disconnect
+        </button>}
         {availableVersion && (
           <span className="chip">
             <RefreshCw />
@@ -141,6 +156,19 @@ function TopBar({ state }: { state: AppState }) {
           </span>
         )}
       </div>
+      {control?.agent_name && control.explanation && <p className="ai-activity" role="status">
+        <strong>AI activity</strong> {control.explanation}
+      </p>}
+      {request && <Dialog label="Allow AI Control" onCancel={() => void respond(false)}>
+        <h2>Allow {request.agent_name} to control vectorAIz?</h2>
+        <p className="break-words">{request.summary}</p>
+        <p className="muted">This agent can select files, run cleaning and indexing, and read library search results for up to two hours. Disconnect at any time.</p>
+        <div className="actions">
+          <button className="button primary" onClick={() => void respond(true)}>Allow AI Control</button>
+          <button className="button" onClick={() => void respond(false)}>Deny</button>
+        </div>
+        {error && <p role="alert">{error}</p>}
+      </Dialog>}
     </header>
   );
 }
@@ -278,6 +306,23 @@ function Dialogs({ state }: { state: AppState }) {
 
 export default function App() {
   const state = useApp();
+  const [control, setControl] = useState<AiControl>();
+  useEffect(() => {
+    let disposed = false;
+    let received = false;
+    const subscription = onAiControl((next) => {
+      received = true;
+      if (!disposed) setControl(next);
+    });
+    void subscription.then(async () => {
+      const current = await aiControlStatus();
+      if (!disposed && !received) setControl(current);
+    }).catch(() => {});
+    return () => {
+      disposed = true;
+      void subscription.then((unlisten) => unlisten()).catch(() => {});
+    };
+  }, []);
   const [collapsed, setCollapsed] = useState(false);
   const {
     view,
@@ -303,7 +348,7 @@ export default function App() {
   return (
     <div className={collapsed ? "app-shell collapsed" : "app-shell"}>
       <Sidebar state={state} collapsed={collapsed} toggle={() => setCollapsed(!collapsed)} />
-      <TopBar state={state} />
+      <TopBar state={state} control={control} />
       <main className="content" ref={content}>
         {listingTestSwitch && (
           <div className="listing-test-switch" role="status">
@@ -344,7 +389,9 @@ export default function App() {
         {view === "Home" && <Home state={state} />}
         {view === "Library" && <Library state={state} />}
         {view === "Ask" && <Ask state={state} />}
-        {view === "Clean data" && <PiiStudio state={state} />}
+        {(view === "Clean data" || control?.enabled) && <div hidden={view !== "Clean data"}>
+          <PiiStudio state={state} control={control} onStart={setControl} />
+        </div>}
         <section className="view" hidden={view !== "AI apps"} aria-label="AI apps">
           <AiApps
             chooserOpen={chooserVisible}

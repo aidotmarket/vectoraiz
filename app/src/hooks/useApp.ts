@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Channel, invoke, resolvePaths } from "../lib/native";
+import { Channel, invoke, resolvePaths, type SourceList } from "../lib/native";
 import {
   formatSkippedFolders,
   formatIndexProgress,
@@ -265,6 +265,7 @@ export function useApp() {
             }
           : undefined,
       );
+      return result;
     } catch (cause) {
       let detail = String(cause);
       let skippedFolders: SkippedFolder[] = [];
@@ -297,7 +298,7 @@ export function useApp() {
       setRunning(false);
     }
   }
-  async function search() {
+  async function searchLibrary(query: string) {
     setShowFirstRunBrand(false);
     setSearchUnavailable([]);
     setLexicalDegraded(false);
@@ -316,6 +317,7 @@ export function useApp() {
       setSearched(true);
       setSearchUnavailable(report.unavailable);
       setLexicalDegraded(report.lexical_degraded === true);
+      return report;
     } catch (cause) {
       setError(String(cause));
       setProgress("");
@@ -594,8 +596,8 @@ export function useApp() {
     setIndexError("");
     setIndexProgress("");
   }, [setSelectedSources]);
-  const selectSources = useCallback((paths: string[]) => {
-    setSelectedSources(paths);
+  const selectSources = useCallback((paths: string[], list?: SourceList) => {
+    setSelectedSources(paths, list);
     setIndexError("");
     setIndexProgress("");
   }, [setSelectedSources]);
@@ -676,7 +678,9 @@ export function useApp() {
     openAbout,
     requestIndexFolder,
     indexFolder,
-    search,
+    search: () => searchLibrary(query),
+    searchLibrary,
+    acquireModels,
     ask,
     cancelAnswer,
     openSetup,

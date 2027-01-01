@@ -11046,7 +11046,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "vectoraiz"
+name = "vectoraiz-native"
 version = "0.0.33"
 dependencies = [
  "anyhow",
