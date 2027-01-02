@@ -3,13 +3,13 @@ use anyhow::{ensure, Context, Result};
 use arrow_array::{Array, ArrayRef, GenericStringArray, OffsetSizeTrait, RecordBatch};
 use arrow_cast::display::ArrayFormatter;
 use arrow_schema::{DataType, Field, Schema};
-use bytes::Bytes;
 use parquet::arrow::{
     arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder},
     ArrowWriter,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::File,
     io::{Read, Seek, Write},
     sync::Arc,
 };
@@ -37,7 +37,6 @@ pub fn supported(kind: &str) -> bool {
 impl Pass<'_> {
     pub fn process(&mut self, data: Vec<u8>) -> Result<Vec<u8>> {
         match self.kind {
-            "parquet" => self.parquet(data),
             "docx" | "xlsx" | "pptx" => self.office(data),
             "eml" => self.mail(&data),
             "html" | "htm" => {
@@ -146,12 +145,21 @@ impl Pass<'_> {
         Ok(())
     }
 
-    fn parquet(&mut self, data: Vec<u8>) -> Result<Vec<u8>> {
-        let data = Bytes::from(data);
+    pub(super) fn parquet_stream(
+        &mut self,
+        file: &mut File,
+        mut output: impl Write + Send,
+    ) -> Result<()> {
         let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
-        let reader =
-            ParquetRecordBatchReaderBuilder::try_new_with_options(data.clone(), options.clone())?;
-        let fields = reader.schema().fields().clone();
+        let mut reader = || {
+            file.rewind()?;
+            ParquetRecordBatchReaderBuilder::try_new_with_options(
+                file.try_clone()?,
+                options.clone(),
+            )
+        };
+        let mut builder = reader()?;
+        let fields = builder.schema().fields().clone();
         let names = fields
             .iter()
             .map(|field| field.name().to_owned())
@@ -170,9 +178,7 @@ impl Pass<'_> {
                     .filter(|col| col.hint.is_some())
                     .map(|col| col.index),
             );
-            let inspection = ParquetRecordBatchReaderBuilder::try_new_with_options(data, options)?
-                .with_batch_size(1024)
-                .build()?;
+            let inspection = builder.with_batch_size(1024).build()?;
             for batch in inspection {
                 check(self.cancel)?;
                 let batch = batch?;
@@ -194,6 +200,8 @@ impl Pass<'_> {
                     }
                 }
             }
+            // File clones share a cursor. Finish inspection before rewinding.
+            builder = reader()?;
         }
         let mut output_fields = Vec::new();
         for col in &columns {
@@ -221,8 +229,8 @@ impl Pass<'_> {
             output_fields.push(Field::new(&col.heading, output_type, field.is_nullable()));
         }
         let schema = Arc::new(Schema::new(output_fields));
-        let mut writer = ArrowWriter::try_new(Vec::new(), schema.clone(), None)?;
-        for batch in reader.with_batch_size(1024).build()? {
+        let mut writer = ArrowWriter::try_new(&mut output, schema.clone(), None)?;
+        for batch in builder.with_batch_size(1024).build()? {
             check(self.cancel)?;
             let batch = batch?;
             let mut arrays = Vec::new();
@@ -256,7 +264,8 @@ impl Pass<'_> {
             }
             writer.write(&RecordBatch::try_new(schema.clone(), arrays)?)?;
         }
-        Ok(writer.into_inner()?)
+        writer.close()?;
+        Ok(())
     }
 
     fn strings<O: OffsetSizeTrait>(&mut self, array: &ArrayRef, col: &Column) -> Result<ArrayRef> {

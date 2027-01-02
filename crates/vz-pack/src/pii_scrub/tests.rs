@@ -536,6 +536,12 @@ const PHONE_CASES: &[(&str, &str)] = &[
     ("Tel: 030/12-12-1234", "Tel: [PHONE]"),
     ("030 12-12-1234", "[PHONE]"),
     ("030 901820 030/12-12-1234", "[PHONE] [PHONE]"),
+    // The first phone absorbs the trailing 030, but the date and time stay separate.
+    ("030 901820 030/2024-12-12", "[PHONE]/2024-12-12"),
+    (
+        "030 901820 030/12-12-1234 10:30",
+        "[PHONE]/12-12-1234 10:30",
+    ),
     ("Tel: 030 901820 030/12-12-1234", "Tel: [PHONE] [PHONE]"),
     ("Tel: 030-12-12-1234 030 12-12-1234", "Tel: [PHONE] [PHONE]"),
     ("030-12-12-1234 030/12-12-1234", "[PHONE] [PHONE]"),
@@ -906,6 +912,94 @@ fn pii_scrub_exports_many_staged_files() {
     let receipt = run(preview(&[input], &output, Default::default(), &[]).unwrap());
     assert_eq!(receipt.files_processed, 80);
     assert_eq!(fs::read_dir(output).unwrap().count(), 80);
+}
+
+#[test]
+fn pii_scrub_streaming_parquet_round_trip_and_refusals() {
+    use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+    use parquet::arrow::{arrow_reader::ParquetRecordBatchReaderBuilder, ArrowWriter};
+    use std::{io::Write, sync::Arc};
+
+    let (_dir, input, output) = fixture();
+    let path = input.join("records.parquet");
+    let write = |file: &mut fs::File, batch: &RecordBatch| {
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(batch).unwrap();
+        writer.close().unwrap();
+    };
+    // Only the second batch contains a card number in an unhinted numeric column.
+    let mut values = vec![42; 1024];
+    values.push(4111111111111111);
+    let batch = RecordBatch::try_from_iter(vec![
+        (
+            "drop",
+            Arc::new(Int64Array::from(vec![1; 1025])) as ArrayRef,
+        ),
+        ("reference", Arc::new(Int64Array::from(values))),
+    ])
+    .unwrap();
+    write(&mut fs::File::create(&path).unwrap(), &batch);
+    let policy = PiiScrubPolicy {
+        mode: Mode::CategoryTags,
+        column_actions: BTreeMap::from([("drop".into(), Action::Drop)]),
+        ..anonymous()
+    };
+    let plan = preview(&[input], &output, policy, &[]).unwrap();
+    let source = &plan.scope.sources[0];
+    let cancel = AtomicBool::new(false);
+    let mut detector = Detector::new(&plan.policy).unwrap();
+    let mut staged = tempfile::tempfile().unwrap();
+    let mut scrub = Pass::new(&mut detector, &plan.policy, source, &cancel, 0);
+    scrub.process_source(source, &mut staged).unwrap();
+    let mut receipt = plan.panic_receipt();
+    let mut verify = Pass::new(&mut detector, &plan.policy, source, &cancel, 0);
+    verify.verify_file(&mut staged, 0, &mut receipt).unwrap();
+    assert_eq!(receipt.remaining_leaks_count, 0);
+
+    let result = ParquetRecordBatchReaderBuilder::try_new(staged)
+        .unwrap()
+        .with_batch_size(1025)
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.num_columns(), 1);
+    assert_eq!(result.schema().field(0).name(), "reference");
+    let values = result
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(values.value(0), "42");
+    assert_eq!(values.value(1024), "[CARD]");
+
+    let leak = RecordBatch::try_from_iter(vec![(
+        "reference",
+        Arc::new(StringArray::from(vec!["4111111111111111"])) as ArrayRef,
+    )])
+    .unwrap();
+    let mut injected = tempfile::tempfile().unwrap();
+    write(&mut injected, &leak);
+    let mut verify = Pass::new(&mut detector, &plan.policy, source, &cancel, 0);
+    assert!(verify.verify_file(&mut injected, 0, &mut receipt).is_err());
+    assert_eq!(receipt.remaining_leaks_count, 1);
+    assert_eq!(
+        receipt.error.as_deref(),
+        Some("readback_failed: dataset-000001, column 1")
+    );
+
+    fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(b"changed")
+        .unwrap();
+    let mut scrub = Pass::new(&mut detector, &plan.policy, source, &cancel, 0);
+    let mut output = Vec::new();
+    let error = scrub.process_source(source, &mut output).unwrap_err();
+    assert_eq!(error.to_string(), "Source changed");
+    assert!(output.is_empty());
 }
 
 #[test]

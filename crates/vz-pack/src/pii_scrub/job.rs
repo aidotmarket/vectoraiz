@@ -576,6 +576,8 @@ impl Pass<'_> {
         if self.kind == "csv" {
             let separator = formats::delimiter(&mut file)?;
             self.csv(&mut file, separator, std::io::sink())?;
+        } else if self.kind == "parquet" {
+            self.parquet_stream(file, std::io::sink())?;
         } else {
             let mut data = Vec::new();
             file.read_to_end(&mut data)?;

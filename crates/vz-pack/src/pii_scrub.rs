@@ -21,6 +21,7 @@ use scope::{open_preview_source, Scope, Source};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::Seek,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -235,18 +236,29 @@ impl<'a> Pass<'a> {
         }
     }
 
-    fn process_source(&mut self, source: &Source, mut output: impl std::io::Write) -> Result<()> {
-        if self.kind == "csv" {
-            let mut file = source.open()?;
+    fn process_source(
+        &mut self,
+        source: &Source,
+        mut output: impl std::io::Write + Send,
+    ) -> Result<()> {
+        if matches!(self.kind, "csv" | "parquet") {
             use sha2::Digest;
-            let separator = formats::delimiter(&mut file)?;
             let mut reader = scope::HashReader {
-                file,
+                file: source.open()?,
                 cancel: self.cancel,
                 hash: sha2::Sha256::new(),
             };
-            self.csv(&mut reader, separator, &mut output)?;
+            if self.kind == "csv" {
+                let separator = formats::delimiter(&mut reader.file)?;
+                self.csv(&mut reader, separator, &mut output)?;
+            } else {
+                reader.file.rewind()?;
+                std::io::copy(&mut reader, &mut std::io::sink())?;
+            }
             source.verify(&format!("{:x}", reader.hash.finalize()))?;
+            if self.kind == "parquet" {
+                self.parquet_stream(&mut reader.file, &mut output)?;
+            }
         } else {
             let bytes = self.process(source.read(self.cancel)?)?;
             output.write_all(&bytes)?;
