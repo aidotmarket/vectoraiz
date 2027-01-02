@@ -1,4 +1,5 @@
 import type { View } from "./desktop";
+import type { Tab } from "../components/ui/Tabs";
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
@@ -147,12 +148,23 @@ export type SourceList = {
 };
 
 export type AiGuide = { guide_path: string; config_path: string; prompt: string; guide_markdown: string };
+export type PublishDraft = {
+  title: string;
+  brief: string;
+  description: string;
+  category: string;
+  tags: string;
+};
+
 export type AiAction =
-  | { kind: "navigate"; view: View }
+  | { kind: "navigate"; view: "Manage Data"; tab?: "Raw" | "Fixed" | "Published" }
+  | { kind: "navigate"; view: "Settings"; tab?: Tab }
+  | { kind: "navigate"; view: Exclude<View, "Manage Data" | "Settings">; tab?: never }
+  | { kind: "publish_draft"; draft: PublishDraft }
   | { kind: "sources"; sources: string[]; output_folder: string | null }
   | { kind: "policy"; policy: PiiScrubPolicy }
   | { kind: "preview" | "scrub" | "index" }
-  | { kind: "search"; query: string };
+  | { kind: "search"; query: string; indexed_folder: string };
 
 export type AiControl = {
   enabled: boolean;
@@ -241,6 +253,7 @@ export type ScrubProvenanceReceipt = {
   files_skipped: number;
   columns_dropped_count: number;
   kept_columns_count?: number;
+  allowlist_terms_count?: number | null;
   verification_scope?: VerificationScope;
   catalog_warning?: string;
   tokens_replaced_by_kind: Counts;
@@ -257,6 +270,7 @@ export type CleanedOutput = Pick<ScrubProvenanceReceipt,
 > & {
   id: string;
   kept_columns_count?: number;
+  allowlist_terms_count?: number | null;
   verification_scope?: VerificationScope;
   output_folder: string;
   source_roots: string[];

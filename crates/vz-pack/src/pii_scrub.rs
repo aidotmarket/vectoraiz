@@ -139,6 +139,8 @@ pub struct ScrubProvenanceReceipt {
     pub columns_dropped_count: u64,
     #[serde(default)]
     pub kept_columns_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowlist_terms_count: Option<u64>,
     #[serde(default)]
     pub verification_scope: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

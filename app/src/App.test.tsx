@@ -3261,6 +3261,7 @@ it.each(["event", "single leak", "delayed", "missing", "cancel returned false", 
 it.each(["resolve", "disconnect"])("protects a manual export during an AI source change (%s)", async scenario => {
   const picker = mockScrubPicker();
   const listing = deferred();
+  const receipt = deferred();
   cleanedListInvoke.mockResolvedValue([cleanedBatch]);
   piiInvoke.mockImplementation((command, args) => {
     if (command === "pii_scrub_preview") return Promise.resolve({
@@ -3268,6 +3269,7 @@ it.each(["resolve", "disconnect"])("protects a manual export during an AI source
       entity_counts: {}, detected_columns: [], sample_diffs: [],
     });
     if (command === "pii_scrub_run") return Promise.resolve({ job_id: "manual" });
+    if (command === "pii_scrub_receipt") return receipt.promise;
     if (command === "pii_list_sources" && args.paths[0] === "/dataset-b") return listing.promise;
     return picker(command, args);
   });
@@ -3304,6 +3306,18 @@ it.each(["resolve", "disconnect"])("protects a manual export during an AI source
     expect(screen.getByText("/canonical/input.csv")).toBeVisible();
     expect(screen.queryByText("/dataset-b")).toBeNull();
     expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
+    act(() => scrubEvents.get("pii-scrub-progress")!({
+      payload: { job_id: "manual", phase: "done", files_done: 1, files_total: 1, replacements_done: 1 },
+    }));
+    expect(piiInvoke).toHaveBeenCalledWith("pii_scrub_receipt", { jobId: "manual" });
+    await act(async () => receipt.resolve({
+      status: "done", zero_leak_readback_passed: true, remaining_leaks_count: 0,
+      files_processed: 1, files_skipped: 0, columns_dropped_count: 0,
+      tokens_replaced_by_kind: { EMAIL: 1 }, source_manifest_sha256: "dataset-a-manifest",
+    }));
+    expect(within(await screen.findByRole("region", { name: "Scrub receipt" })).getByText("dataset-a-manifest")).toBeVisible();
+    expect(scan).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
     return;
   }
   at("Fixed");
@@ -3794,6 +3808,116 @@ it("pages through indexed files and previews sheets, rows, truncated text and un
   expect(screen.getByText("<b>literal</b>")).toBeVisible();
   expect(invoke).toHaveBeenCalledWith("library_files", { offset: 50, limit: 50 });
 });
+async function aiAction(id: string, action: object) {
+  const connected = { enabled: true, agent_name: "Scout" };
+  act(() => controlEvent.callback!({ payload: { ...connected, action_id: id, action } }));
+  await waitFor(() => expect(piiInvoke).toHaveBeenCalledWith("ai_control_action_result",
+    expect.objectContaining({ actionId: id, error: undefined })));
+  act(() => controlEvent.callback!({ payload: connected }));
+}
+
+it("switches data and settings tabs through AI navigation and syncs readiness", async () => {
+  modelsInvoke.mockResolvedValue({ ...readyModels, search: { verified: true, pin: missingModels.files[0] }, answer: { state: "ready", pin: missingModels.files[0] }, needs_reindex: true });
+  mockListing();
+  render(<App />);
+  await waitFor(() => expect(controlEvent.callback).toBeDefined());
+  for (const tab of ["Raw", "Fixed", "Published"]) {
+    await aiAction(tab, { kind: "navigate", view: "Manage Data", tab });
+    expect(screen.getByRole("tab", { name: tab })).toHaveAttribute("aria-selected", "true");
+  }
+  for (const tab of ["Prerequisites & Connections", "General & About", "Install Models"]) {
+    await aiAction(tab, { kind: "navigate", view: "Settings", tab });
+    expect(screen.getByRole("tab", { name: tab })).toHaveAttribute("aria-selected", "true");
+  }
+  await waitFor(() => expect(piiInvoke).toHaveBeenCalledWith("ai_control_sync_state", {
+    snapshot: expect.objectContaining({
+      data_tab: "Published", settings_tab: "Install Models",
+      publish: { listing_preview: true, estate_preview: false, reason: "Review required", draft: null },
+      models: { ready: true, downloading: false, answer_ready: true, search_model_verified: true, answer_state: "ready", needs_reindex: true },
+    }),
+  }));
+});
+
+const localDraft = { title: "Quarterly reports", brief: "Summary", description: "Clean data", category: "Finance", tags: "2026" };
+
+it("reports a rejected verified AI search with its native error and a friendly message", async () => {
+  modelsInvoke.mockResolvedValue({ ...readyModels, last_indexed_folder: "/clean" });
+  invoke.mockImplementation(async command => {
+    if (command === "pipeline_search") throw "unverified_index";
+    return { available: false };
+  });
+  render(<App />);
+  await waitFor(() => expect(controlEvent.callback).toBeDefined());
+  act(() => controlEvent.callback!({ payload: {
+    enabled: true, agent_name: "Scout", action_id: "stale",
+    action: { kind: "search", query: "reports", indexed_folder: "/clean" },
+  } }));
+  expect(await screen.findByText("Index a verified clean export (without kept columns or allowlist exemptions) before searching from your AI.")).toBeVisible();
+  expect(invoke).toHaveBeenCalledWith("pipeline_search", { query: "reports", expectedIndexedFolder: "/clean" });
+  await waitFor(() => expect(piiInvoke).toHaveBeenCalledWith("ai_control_action_result",
+    expect.objectContaining({ actionId: "stale", error: "unverified_index" })));
+});
+
+it("clears the AI draft when the indexed folder changes", async () => {
+  modelsInvoke.mockResolvedValue({ ...readyModels, last_indexed_folder: "/first" });
+  render(<App />);
+  await waitFor(() => expect(controlEvent.callback).toBeDefined());
+  await aiAction("draft", { kind: "publish_draft", draft: localDraft });
+  expect(screen.getByRole("region", { name: "Local listing draft" })).toBeVisible();
+  modelsInvoke.mockResolvedValue({ ...readyModels, last_indexed_folder: "/second" });
+  await act(async () => { modelEvents.callback?.(); });
+  expect(screen.queryByRole("region", { name: "Local listing draft" })).toBeNull();
+  await waitFor(() => expect(piiInvoke).toHaveBeenCalledWith("ai_control_sync_state", {
+    snapshot: expect.objectContaining({
+      library: expect.objectContaining({ indexed_folder: "/second" }),
+      publish: expect.objectContaining({ draft: null }),
+    }),
+  }));
+});
+
+it("shows an AI draft locally even when listing preview is disabled", async () => {
+  render(<App />);
+  await waitFor(() => expect(controlEvent.callback).toBeDefined());
+  await aiAction("draft", { kind: "publish_draft", draft: localDraft });
+  const summary = within(screen.getByRole("region", { name: "Local listing draft" }));
+  for (const value of Object.values(localDraft)) expect(summary.getByText(value)).toBeVisible();
+  expect(summary.getByText(/click to submit/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Review what your buyer receives" })).toBeNull();
+  expect(invoke.mock.calls.some(([name]) => name === "get_listing_handoff" || name === "listing_review")).toBe(false);
+  expect(piiInvoke).toHaveBeenCalledWith("ai_control_action_result", expect.objectContaining({
+    snapshot: expect.objectContaining({ view: "Published Data", publish: expect.objectContaining({ draft: localDraft }) }),
+  }));
+});
+
+it("prefills an accepted listing and resets the handoff and attestation on AI changes", async () => {
+  mockListing();
+  const original = invoke.getMockImplementation()!;
+  invoke.mockImplementation((command, args) => command === "get_listing_handoff" ? { handoff: "old-handoff" } : original(command, args));
+  const review = within(await openListing());
+  fireEvent.click(await review.findByRole("checkbox", { name: /Include unsupported.pdf/ }));
+  fireEvent.click(review.getByRole("button", { name: "Rebuild purchaser preview" }));
+  const accept = await review.findByRole("button", { name: "Accept this exact generation" });
+  fireEvent.click(review.getByRole("checkbox", { name: /I reviewed/ }));
+  fireEvent.click(accept);
+  await review.findByRole("region", { name: "ai.market draft" });
+  await aiAction("prefill", { kind: "publish_draft", draft: localDraft });
+  const draft = within(review.getByRole("region", { name: "ai.market draft" }));
+  for (const [field, value] of Object.entries(localDraft)) {
+    expect(draft.getByLabelText(new RegExp(field, "i"))).toHaveValue(value);
+  }
+  expect(draft.getByRole("checkbox", { name: /rights/ })).not.toBeChecked();
+  expect(invoke.mock.calls.some(([name]) => name === "get_listing_handoff")).toBe(false);
+  fireEvent.click(draft.getByRole("checkbox", { name: /rights/ }));
+  fireEvent.click(draft.getByRole("button", { name: "Prepare listing handoff" }));
+  expect(await draft.findByDisplayValue("old-handoff")).toBeVisible();
+  await aiAction("update", { kind: "publish_draft", draft: { ...localDraft, title: "Revised" } });
+  const updated = within(review.getByRole("region", { name: "ai.market draft" }));
+  expect(updated.getByLabelText("Title")).toHaveValue("Revised");
+  expect(updated.queryByDisplayValue("old-handoff")).toBeNull();
+  expect(updated.getByRole("checkbox", { name: /rights/ })).not.toBeChecked();
+  expect(invoke.mock.calls.filter(([name]) => name === "get_listing_handoff")).toHaveLength(1);
+});
+
 it("authorizes local control, applies live actions and revokes access from the top bar", async () => {
   mockSourceList();
   const picker = piiInvoke.getMockImplementation()!;
@@ -3871,8 +3995,8 @@ it("authorizes local control, applies live actions and revokes access from the t
   expect(piiInvoke).toHaveBeenCalledWith("pii_scrub_run", expect.objectContaining({ previewId: "preview" }));
   await action("6", { kind: "index" });
   expect(invoke).toHaveBeenCalledWith("pipeline_index", expect.objectContaining({ folder: "/reports" }));
-  await action("7", { kind: "search", query: "reports" });
-  expect(invoke).toHaveBeenCalledWith("pipeline_search", { query: "reports" });
+  await action("7", { kind: "search", query: "reports", indexed_folder: "/clean" });
+  expect(invoke).toHaveBeenCalledWith("pipeline_search", { query: "reports", expectedIndexedFolder: "/clean" });
   expect(screen.getByText("Library search result")).toBeVisible();
   const replies = piiInvoke.mock.calls.filter(([name]) => name.startsWith("ai_control_"));
   expect(JSON.stringify(replies)).not.toContain("private@example.invalid");

@@ -33,6 +33,8 @@ pub struct Batch {
     #[serde(default)]
     pub(super) kept_columns_count: u64,
     #[serde(default)]
+    pub allowlist_terms_count: Option<u64>,
+    #[serde(default)]
     verification_scope: String,
     scrub_receipt_sha256: String,
     pub(super) output_manifest_sha256: String,
@@ -45,7 +47,25 @@ pub struct Tracked {
     pub exists: bool,
 }
 
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VerifiedExport {
+    pub batch_id: String,
+    pub output_folder: PathBuf,
+    pub output_manifest_sha256: String,
+    pub scrub_receipt_sha256: String,
+    pub verification_scope: String,
+    pub kept_columns_count: u64,
+    pub allowlist_terms_count: Option<u64>,
+}
+
 impl Batch {
+    pub fn eligible_for_ai_search(&self) -> bool {
+        self.verification_scope == "readback_passed"
+            && self.kept_columns_count == 0
+            && self.allowlist_terms_count == Some(0)
+    }
+
     fn available(&self) -> bool {
         open_inventory_source(&self.output_folder, true, None).is_ok()
     }
@@ -126,6 +146,7 @@ pub fn record(
         tokens_replaced_by_kind: receipt.tokens_replaced_by_kind.clone(),
         policy_mode: receipt.policy_mode.clone(),
         kept_columns_count: receipt.kept_columns_count,
+        allowlist_terms_count: receipt.allowlist_terms_count,
         verification_scope: receipt.verification_scope.clone(),
         scrub_receipt_sha256: receipt.scrub_receipt_sha256.clone(),
         output_manifest_sha256: receipt.output_manifest_sha256.clone(),
@@ -154,10 +175,32 @@ pub fn list(home: &Path) -> Result<Vec<Tracked>> {
         .collect())
 }
 
+pub fn verified_export_for_folder(home: &Path, folder: &Path) -> Option<VerifiedExport> {
+    let dir = handoff::directory(home, false).ok()??;
+    let mut matches = read(&dir)
+        .ok()?
+        .into_iter()
+        .filter(|batch| batch.output_folder == folder);
+    let batch = matches.next()?;
+    if matches.next().is_some() || !batch.eligible_for_ai_search() || !batch.available() {
+        return None;
+    }
+    Some(VerifiedExport {
+        batch_id: batch.id,
+        output_folder: batch.output_folder,
+        output_manifest_sha256: batch.output_manifest_sha256,
+        scrub_receipt_sha256: batch.scrub_receipt_sha256,
+        verification_scope: batch.verification_scope,
+        kept_columns_count: batch.kept_columns_count,
+        allowlist_terms_count: batch.allowlist_terms_count,
+    })
+}
+
 pub fn summary(home: &Path) -> Result<Vec<serde_json::Value>> {
     Ok(list(home)?.into_iter().map(|Tracked { batch, exists }| serde_json::json!({
         "id": batch.id, "output_folder": batch.output_folder, "completed_at": batch.completed_at,
         "files_processed": batch.files_processed, "kept_columns_count": batch.kept_columns_count,
+        "allowlist_terms_count": batch.allowlist_terms_count,
         "verification_scope": batch.verification_scope, "policy_mode": batch.policy_mode, "exists": exists
     })).collect())
 }

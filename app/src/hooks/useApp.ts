@@ -200,7 +200,6 @@ export function useApp() {
   const buttonStyle = "button";
   const updates = useUpdates(running, modelBusyRef);
   const { installing } = updates;
-  const publishing = usePublishing(view);
   const modelState = useModels({
     modelBusyRef,
     installing,
@@ -213,6 +212,7 @@ export function useApp() {
     setCloudMessage,
   });
   const { models, setShowSmaller, setShowImport, modelPicker, acquireModels, refreshModels } = modelState;
+  const publishing = usePublishing(view, models?.last_indexed_folder);
 
   const pipelineDisabled = running || installing || !models?.ready;
 
@@ -391,7 +391,7 @@ export function useApp() {
       setRunning(false);
     }
   }
-  async function searchLibrary(query: string) {
+  async function searchLibrary(query: string, expectedIndexedFolder?: string) {
     setShowFirstRunBrand(false);
     setSearchUnavailable([]);
     setLexicalDegraded(false);
@@ -405,15 +405,20 @@ export function useApp() {
       setAskState("");
     }
     try {
-      const report = await invoke<SearchReport>("pipeline_search", { query });
+      const report = await invoke<SearchReport>("pipeline_search", { query, expectedIndexedFolder });
       setHits(report.hits);
       setSearched(true);
       setSearchUnavailable(report.unavailable);
       setLexicalDegraded(report.lexical_degraded === true);
-      return report;
+      return { report };
     } catch (cause) {
+      if (String(cause) === "unverified_index") {
+        setHits([]);
+        setError("Index a verified clean export (without kept columns or allowlist exemptions) before searching from your AI.");
+        return { error: "unverified_index" };
+      }
       setError(String(cause));
-      setProgress("");
+      return { error: "search_failed" };
     } finally {
       setRunning(false);
       setProgress("");

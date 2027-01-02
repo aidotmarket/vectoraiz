@@ -156,6 +156,30 @@ impl Catalog {
         Ok(Self { db, dir })
     }
 
+    pub fn latest_run_matches_binding(
+        &self,
+        binding: &super::cleaned_outputs::VerifiedExport,
+    ) -> Result<bool> {
+        let folder = binding.output_folder.to_str().context("invalid_output")?;
+        let folder = folder
+            .strip_prefix(r"\\?\")
+            .unwrap_or(folder)
+            .trim_end_matches('/');
+        // Select the latest run before testing eligibility, including failed runs.
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM (
+                SELECT * FROM runs
+                WHERE rtrim(CASE WHEN substr(output_dir,1,4)='\\\\?\' THEN substr(output_dir,5)
+                                 ELSE output_dir END, '/')=?1
+                ORDER BY rowid DESC LIMIT 1
+            ) WHERE run_id=?2 AND status='completed' AND readback_passed=1
+                AND verification_scope='readback_passed' AND kept_columns_count=0 AND allowlist_count=0
+                AND output_manifest_sha256=?3 AND scrub_receipt_sha256=?4)",
+            params![folder, binding.batch_id, binding.output_manifest_sha256, binding.scrub_receipt_sha256],
+            |row| row.get(0),
+        )?)
+    }
+
     // Only startup takes the exclusive lock. A second desktop instance must
     // leave another process's live export alone.
     fn run_lock(&self) -> Result<File> {
@@ -565,7 +589,8 @@ fn absent_state(root: &Path) -> &'static str {
     }
 }
 
-const MAX_OPEN_PARENTS: usize = 256;
+// Leave room for the app and SQLite under macOS's default soft descriptor limit.
+const MAX_OPEN_PARENTS: usize = 32;
 
 #[derive(Default)]
 struct ParentCache {
@@ -647,11 +672,36 @@ const FILES: &str = "SELECT f.*,r.output_dir,r.policy_mode,r.completed_at,r.acto
     FROM run_files f JOIN runs r USING(run_id)";
 
 impl Catalog {
+    /// Recorded issues only. Live file checks belong to the attention view.
+    pub fn ai_stage_counts(&self) -> Result<(u64, u64)> {
+        Ok(self.db.query_row(
+            "SELECT (SELECT count(*) FROM runs),
+                    (SELECT count(*) FROM run_files WHERE outcome <> 'cleaned'
+                     OR kept_columns_count > 0 OR verification_scope <> 'readback_passed')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
     pub fn runs(&self, page: &Page) -> Result<Vec<Value>> {
+        self.search_runs(page, false)
+    }
+
+    pub fn runs_redacted(&self, page: &Page) -> Result<Vec<Value>> {
+        self.search_runs(page, true)
+    }
+
+    fn search_runs(&self, page: &Page, redacted: bool) -> Result<Vec<Value>> {
         let (offset, limit, search) = page.bounds();
-        let mut stmt=self.db.prepare("SELECT * FROM runs WHERE ?1='' OR instr(lower(run_id),lower(?1)) OR
-            instr(lower(output_dir),lower(?1)) OR instr(lower(source_roots_json),lower(?1)) OR instr(lower(actor),lower(?1))
-            ORDER BY completed_at DESC,rowid DESC LIMIT ?2 OFFSET ?3")?;
+        let fields = if redacted {
+            "instr(lower(scrub_receipt_sha256),lower(?1)) OR instr(lower(output_manifest_sha256),lower(?1))"
+        } else {
+            "instr(lower(output_dir),lower(?1)) OR instr(lower(source_roots_json),lower(?1)) OR instr(lower(actor),lower(?1))"
+        };
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT * FROM runs WHERE ?1='' OR instr(lower(run_id),lower(?1)) OR
+            {fields} ORDER BY completed_at DESC,rowid DESC LIMIT ?2 OFFSET ?3"
+        ))?;
         let rows = stmt.query_map(params![search, limit, offset], row_value)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -661,6 +711,25 @@ impl Catalog {
         run: Option<&str>,
         filter: Option<&str>,
         page: &Page,
+    ) -> Result<Vec<Value>> {
+        self.search_files(run, filter, page, false)
+    }
+
+    pub fn files_redacted(
+        &self,
+        run: Option<&str>,
+        filter: Option<&str>,
+        page: &Page,
+    ) -> Result<Vec<Value>> {
+        self.search_files(run, filter, page, true)
+    }
+
+    fn search_files(
+        &self,
+        run: Option<&str>,
+        filter: Option<&str>,
+        page: &Page,
+        redacted: bool,
     ) -> Result<Vec<Value>> {
         let filter = filter.unwrap_or("all");
         ensure!(
@@ -677,8 +746,13 @@ impl Catalog {
         } else {
             "(?2='all' OR f.outcome=?2)"
         };
-        let matching = "(?1 IS NULL OR f.run_id=?1)
-            AND (?3='' OR instr(lower(f.source_path),lower(?3)) OR instr(lower(f.output_path),lower(?3)))";
+        let fields = if redacted {
+            "instr(lower(f.run_id),lower(?3)) OR instr(lower(f.source_sha256),lower(?3))
+                OR instr(lower(f.output_sha256),lower(?3)) OR CAST(f.id AS TEXT)=?3"
+        } else {
+            "instr(lower(f.source_path),lower(?3)) OR instr(lower(f.output_path),lower(?3))"
+        };
+        let matching = format!("(?1 IS NULL OR f.run_id=?1) AND (?3='' OR {fields})");
         let sql = format!(
             "{FILES} WHERE {matching} AND {condition} ORDER BY f.id DESC LIMIT ?4 OFFSET ?5"
         );
@@ -826,6 +900,8 @@ pub struct Verification {
     pub verified: bool,
     #[serde(skip)]
     pub outputs: vz_core::index::VerifiedOutputs,
+    #[serde(skip)]
+    pub verified_export: Option<super::cleaned_outputs::VerifiedExport>,
     pub mixed_relational_runs: bool,
     pub run_ids: BTreeSet<String>,
     pub files: Vec<CheckedFile>,
@@ -923,6 +999,10 @@ impl Catalog {
             self.verify_into(&root, &batches, &mut result)?;
         }
         result.finalize(all_absent);
+        // Only a direct scan of one export can bind its verified run.
+        if !result.verified || result.outputs.roots.as_slice() != [folder.as_path()] {
+            result.verified_export = None;
+        }
         Ok(Some(result))
     }
 
@@ -941,12 +1021,15 @@ impl Catalog {
         report: &mut Verification,
     ) -> Result<()> {
         let root = folder.to_str().context("invalid_output")?;
-        let run=self.db.query_row("SELECT run_id,status,policy_mode,kept_columns_count FROM runs
+        let run=self.db.query_row("SELECT run_id,status,policy_mode,kept_columns_count,
+            CASE WHEN readback_passed=1 AND verification_scope='readback_passed' AND kept_columns_count=0 AND allowlist_count=0
+                THEN output_manifest_sha256 END, scrub_receipt_sha256 FROM runs
             WHERE output_dir=?1 AND status IN ('completed','running','interrupted') ORDER BY rowid DESC LIMIT 1",
-            [root],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,u64>(3)?))).optional()?;
+            [root],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,u64>(3)?,
+                r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?))).optional()?;
         let mut expected = BTreeMap::new();
         let mut legacy = None;
-        if let Some((id, status, mode, kept)) = run {
+        if let Some((id, status, mode, kept, manifest, receipt)) = run {
             if status != "completed" {
                 report.record(folder.to_owned(), "unverified");
                 return Ok(());
@@ -955,6 +1038,17 @@ impl Catalog {
                 report.run_ids.insert(id.clone());
             }
             report.kept_columns_count += kept;
+            if let (Some(manifest), Some(receipt)) = (manifest, receipt) {
+                report.verified_export = Some(super::cleaned_outputs::VerifiedExport {
+                    batch_id: id.clone(),
+                    output_folder: folder.to_owned(),
+                    output_manifest_sha256: manifest,
+                    scrub_receipt_sha256: receipt,
+                    verification_scope: "readback_passed".into(),
+                    kept_columns_count: 0,
+                    allowlist_terms_count: Some(0),
+                });
+            }
             let mut stmt=self.db.prepare("SELECT output_path,output_sha256 FROM run_files WHERE run_id=?1
                 AND outcome='cleaned' AND verification_scope IN ('readback_passed','passed_with_exclusions')")?;
             let rows = stmt.query_map([id], |r| {

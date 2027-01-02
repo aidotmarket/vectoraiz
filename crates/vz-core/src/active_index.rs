@@ -50,10 +50,12 @@ pub fn selection_fence(data: &Path, exclusive: bool) -> Result<SelectionFence> {
 
 /// Review validation must never recreate a lock removed since capture.
 pub fn existing_selection_fence(data: &Path) -> Result<SelectionFence> {
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(data.join("index-selection.lock"))?;
+    let path = data.join("index-selection.lock");
+    ensure!(
+        path.symlink_metadata()?.is_file(),
+        "invalid index selection lock"
+    );
+    let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
     fs2::FileExt::try_lock_shared(&file)
         .context("native index is in use; retry after indexing/search")?;
     Ok(SelectionFence(file))
@@ -1146,9 +1148,13 @@ pub(crate) async fn scan_candidate(
         .as_deref()
         .is_some_and(|p| same_source(&identity, Path::new(p)));
     let populated = State::has_persisted_documents(&active).unwrap_or(true);
+    let mut previous_export = None;
+    let mut published_snapshot_bound = false;
     let published = if same_recipe && active.join("state.sqlite").exists() {
         {
             let db = State::review_connection(&active)?;
+            previous_export = State::metadata_value(&db, "verified_export")?;
+            published_snapshot_bound = previous_export.is_some() && State::snapshot_bound(&db)?;
             let cleanup = remove_unreferenced(&active, &db, &mut cleanup_report);
             defer_cleanup(&mut cleanup_report, &active, "generation", cleanup);
             ScanRow::read(&db, "documents")?
@@ -1175,6 +1181,9 @@ pub(crate) async fn scan_candidate(
         crate::index::initialize_recipe(root, &engines.recipe, || Ok(()))?;
         workspace.initialize()?;
     }
+    let verified_export = verified
+        .as_ref()
+        .and_then(|approval| approval.verified_export.clone());
     let outcome = {
         let run = crate::index::scan(
             &mut workspace,
@@ -1186,6 +1195,7 @@ pub(crate) async fn scan_candidate(
             include_files,
             exclude_files,
             verified,
+            published_snapshot_bound,
         );
         let mut run = Box::pin(run);
         futures::future::poll_fn(|cx| {
@@ -1232,6 +1242,8 @@ pub(crate) async fn scan_candidate(
                     !outcome.succeeded.contains(path) && !outcome.retain.contains(path)
                 }));
             let staged = workspace.staged()?;
+            // A retained row may have bypassed digest verification.
+            let verified_export = verified_export.filter(|_| outcome.retain.is_empty());
             let changed = !staged.is_empty()
                 || !outcome.jobs.is_empty()
                 || published.iter().any(|r| {
@@ -1242,7 +1254,9 @@ pub(crate) async fn scan_candidate(
                     .iter()
                     .any(|r| !workspace.matches_published(r))
                 || previous.as_deref() != Some(source)
-                || candidate.is_some();
+                || candidate.is_some()
+                || previous_export != verified_export
+                || (verified_export.is_some() && !published_snapshot_bound);
             if changed {
                 if same_recipe {
                     if cancelled() {
@@ -1293,6 +1307,13 @@ pub(crate) async fn scan_candidate(
                     )?;
                 }
                 tx.execute("INSERT INTO index_metadata VALUES('selected_folder',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[source])?;
+                tx.execute("DELETE FROM index_metadata WHERE key IN ('verified_export','verified_export_snapshot_bound')", [])?;
+                if let Some(binding) = verified_export {
+                    tx.execute(
+                        "INSERT INTO index_metadata VALUES('verified_export',?1),('verified_export_snapshot_bound','1')",
+                        [binding],
+                    )?;
+                }
                 publication_step(data, "before sqlite commit")?;
                 tx.commit()?;
                 let after_commit = publication_step(data, "after sqlite commit");
@@ -1411,6 +1432,7 @@ pub(crate) async fn scan_candidate(
                     let db = State::publication_connection(&active)?;
                     let tx = db.unchecked_transaction()?;
                     State::initialize_schema(&tx)?;
+                    tx.execute("DELETE FROM index_metadata WHERE key IN ('verified_export','verified_export_snapshot_bound')", [])?;
                     for path in &revoked {
                         tx.execute("DELETE FROM documents WHERE path=?1", [path])?;
                     }

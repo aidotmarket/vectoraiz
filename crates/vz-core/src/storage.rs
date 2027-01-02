@@ -197,7 +197,23 @@ impl State {
         Self::selected_folder(&db)
     }
 
-    pub(crate) fn selected_folder(db: &Connection) -> Result<Option<PathBuf>> {
+    pub fn read_verified_export(index_root: &Path) -> Option<String> {
+        let db = Self::review_connection(index_root).ok()?;
+        if !Self::snapshot_bound(&db).ok()? {
+            return None;
+        }
+        let value = Self::metadata_value(&db, "verified_export").ok()??;
+        serde_json::from_str::<serde_json::Value>(&value)
+            .ok()?
+            .is_object()
+            .then_some(value)
+    }
+
+    pub(crate) fn snapshot_bound(db: &Connection) -> Result<bool> {
+        Ok(Self::metadata_value(db, "verified_export_snapshot_bound")?.as_deref() == Some("1"))
+    }
+
+    pub(crate) fn metadata_value(db: &Connection, key: &str) -> Result<Option<String>> {
         let exists: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='index_metadata')",
             [], |row| row.get(0),
@@ -205,14 +221,17 @@ impl State {
         if !exists {
             return Ok(None);
         }
-        let selected: Option<String> = db
+        Ok(db
             .query_row(
-                "SELECT value FROM index_metadata WHERE key='selected_folder'",
-                [],
+                "SELECT value FROM index_metadata WHERE key=?1",
+                [key],
                 |row| row.get(0),
             )
-            .optional()?;
-        selected
+            .optional()?)
+    }
+
+    pub(crate) fn selected_folder(db: &Connection) -> Result<Option<PathBuf>> {
+        Self::metadata_value(db, "selected_folder")?
             .map(|selected| {
                 let path = PathBuf::from(selected);
                 anyhow::ensure!(path.is_absolute(), "invalid selected source folder");
@@ -311,7 +330,10 @@ impl State {
     pub fn open(root: &Path) -> Result<Self> {
         let location = crate::active_index::state_location(root);
         let resolved = crate::active_index::resolve_state(root);
-        let root = resolved.as_path();
+        Self::open_resolved(&resolved, location)
+    }
+
+    fn open_resolved(root: &Path, location: PathBuf) -> Result<Self> {
         create_generations_if_missing(root)?;
         let lock = std::fs::OpenOptions::new()
             .create(true)
@@ -400,13 +422,27 @@ impl State {
             "active index pointer invalid; re-index required"
         );
         let root = crate::active_index::resolve_state(root);
+        Self::open_selected(&root, location, selected)
+    }
+
+    pub fn open_index_at_root(
+        root: &Path,
+        selected: &crate::engine::Recipe,
+    ) -> Result<(Self, crate::engine::Recipe)> {
+        Self::open_selected(root, root.to_owned(), selected)
+    }
+
+    fn open_selected(
+        root: &Path,
+        location: PathBuf,
+        selected: &crate::engine::Recipe,
+    ) -> Result<(Self, crate::engine::Recipe)> {
         // Querying an interrupted first migration must not create an empty legacy index.
         anyhow::ensure!(
             root.join("recipe.json").is_file(),
             "index recipe missing; re-index required"
         );
-        let mut state = Self::open(&root)?;
-        state.location = location;
+        let state = Self::open_resolved(root, location)?;
         let recipe = state.validate_recipe(selected)?;
         Ok((state, recipe))
     }
@@ -528,6 +564,9 @@ impl State {
     pub fn commit(&mut self, doc: &Document, mtime: &str, generation: &str) -> Result<()> {
         let table = self.table();
         let tx = self.db.transaction()?;
+        if table == "documents" {
+            tx.execute("DELETE FROM index_metadata WHERE key IN ('verified_export','verified_export_snapshot_bound')", [])?;
+        }
         tx.execute(&format!("INSERT INTO {table} VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(doc_id) DO UPDATE SET path=excluded.path,size=excluded.size,mtime=excluded.mtime,sha256=excluded.sha256,generation=excluded.generation"), params![doc.doc_id, doc.path, doc.bytes, mtime, doc.sha256, generation])?;
         tx.commit()?;
         Ok(())

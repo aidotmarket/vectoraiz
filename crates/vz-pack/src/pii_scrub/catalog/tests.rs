@@ -20,6 +20,25 @@ fn export(home: &Path, source: &Path, id: &str) -> PathBuf {
 }
 
 #[test]
+fn ai_stage_counts_only_include_recorded_issues() {
+    let (_temp, home, source) = setup();
+    let db = Catalog::open(&home).unwrap();
+    assert_eq!(db.ai_stage_counts().unwrap(), (0, 0));
+    fs::write(source.join("one.txt"), "fixture").unwrap();
+    fs::write(source.join("unknown.bin"), "unsupported").unwrap();
+    let output = export(&home, &source, "one");
+    assert_eq!(db.ai_stage_counts().unwrap(), (1, 1));
+    fs::remove_dir_all(output).unwrap();
+    assert_eq!(db.ai_stage_counts().unwrap(), (1, 1));
+    assert_eq!(
+        db.files(None, Some("needs_attention"), &Page::default())
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
 fn catalog_privacy_kept_columns_and_skips() {
     let (_temp, home, source) = setup();
     let mut db = Catalog::open(&home).unwrap();
@@ -82,6 +101,7 @@ fn catalog_privacy_kept_columns_and_skips() {
     assert_eq!(files[0]["verification_scope"], "passed_with_exclusions");
     let skips = db.files(None, Some("skipped"), &Page::default()).unwrap();
     assert_eq!(skips.len(), 4);
+    assert_eq!(db.ai_stage_counts().unwrap(), (1, 5));
     for code in [
         "unsupported_format",
         "symlink_refused",

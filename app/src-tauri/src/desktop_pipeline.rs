@@ -65,7 +65,22 @@ pub(crate) fn catalog_gate(
         Some(report) if !report.verified => Err(tauri::ipc::InvokeError::from(
             serde_json::json!({"error":"catalog_verification_failed","verification":report}),
         )),
-        report => Ok(report.map(|report| report.outputs)),
+        None => Ok(None),
+        Some(mut report) => {
+            if let Some(run) = report.verified_export {
+                let export = vz_pack::pii_scrub::cleaned_outputs::verified_export_for_folder(
+                    home,
+                    &run.output_folder,
+                );
+                if export.as_ref() == Some(&run) {
+                    report.outputs.verified_export =
+                        Some(serde_json::to_string(&run).map_err(|_| {
+                            tauri::ipc::InvokeError::from("Catalog verification unavailable")
+                        })?);
+                }
+            }
+            Ok(Some(report.outputs))
+        }
     }
 }
 

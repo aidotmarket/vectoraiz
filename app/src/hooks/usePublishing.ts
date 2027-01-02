@@ -1,8 +1,16 @@
-import { useEffect, useState } from "react";
-import { invoke } from "../lib/native";
+import { useEffect, useRef, useState } from "react";
+import { invoke, type PublishDraft } from "../lib/native";
 import type { View } from "../lib/desktop";
 
-export function usePublishing(view: View) {
+export function usePublishing(view: View, indexedFolder?: string | null) {
+  const [publishDraft, setPublishDraft] = useState<PublishDraft>();
+  const previousFolder = useRef(indexedFolder);
+  useEffect(() => {
+    if (previousFolder.current && previousFolder.current !== indexedFolder) {
+      setPublishDraft(undefined);
+    }
+    previousFolder.current = indexedFolder;
+  }, [indexedFolder]);
   const [draftFolder, setDraftFolder] = useState<string>();
   const [listingReason, setListingReason] = useState(
     "Listing availability could not be checked. Try reopening Settings.",
@@ -55,6 +63,8 @@ export function usePublishing(view: View) {
     };
   }, [view]);
   return {
+    publishDraft,
+    setPublishDraft,
     draftFolder,
     setDraftFolder,
     listingReason,
