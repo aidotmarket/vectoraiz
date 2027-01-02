@@ -203,6 +203,7 @@ impl Pass<'_> {
             // File clones share a cursor. Finish inspection before rewinding.
             file.rewind()?;
             builder = reader(file)?;
+            ensure!(builder.schema().fields() == &fields, "Source changed");
         }
         let mut output_fields = Vec::new();
         for col in &columns {

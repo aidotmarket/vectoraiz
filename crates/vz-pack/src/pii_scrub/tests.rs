@@ -1002,11 +1002,15 @@ fn pii_scrub_streaming_parquet_round_trip_and_refusals() {
 }
 
 fn write_parquet_rows(path: &Path, rows: usize) {
+    write_parquet_column(path, "value", rows);
+}
+
+fn write_parquet_column(path: &Path, name: &str, rows: usize) {
     use arrow_array::{ArrayRef, Int64Array, RecordBatch};
     use parquet::arrow::ArrowWriter;
 
     let values = std::sync::Arc::new(Int64Array::from(vec![42; rows])) as ArrayRef;
-    let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
+    let batch = RecordBatch::try_from_iter([(name, values)]).unwrap();
     let mut writer =
         ArrowWriter::try_new(fs::File::create(path).unwrap(), batch.schema(), None).unwrap();
     writer.write(&batch).unwrap();
@@ -1044,6 +1048,41 @@ fn pii_scrub_parquet_refuses_rewrite_during_output() {
 }
 
 #[test]
+fn pii_scrub_parquet_refuses_restore_during_verification_hash() {
+    use std::os::unix::fs::FileExt;
+
+    let (_dir, input, output) = fixture();
+    let path = input.join("records.parquet");
+    write_parquet_column(&path, &"a".repeat(64 * 1024), 1);
+    let plan = preview(&[input], &output, anonymous(), &[]).unwrap();
+    let source = &plan.scope.sources[0];
+    let cancel = AtomicBool::new(false);
+    let mut detector = Detector::new(&plan.policy).unwrap();
+    let mut pass = Pass::new(&mut detector, &plan.policy, source, &cancel, 0);
+    let reader = scope::HashReader {
+        file: source.open().unwrap(),
+        cancel: &cancel,
+        hash: Default::default(),
+    };
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let mut chunks = 0;
+    let error = pass
+        .parquet_with_verify(source, reader, std::io::sink(), || {
+            chunks += 1;
+            if chunks == 1 {
+                // Restore the unread footer before the next chunk so the digest still matches.
+                file.write_all_at(b"FAIL", source.size - 4).unwrap();
+                file.write_all_at(b"PAR1", source.size - 4).unwrap();
+                file.set_modified(std::time::UNIX_EPOCH).unwrap();
+            }
+        })
+        .unwrap_err();
+    assert!(chunks > 1);
+    source.verify(&sha256(&fs::read(path).unwrap())).unwrap();
+    assert_eq!(error.to_string(), "Source changed");
+}
+
+#[test]
 fn pii_scrub_parquet_bounds_row_groups_and_skips_corrupt_input() {
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
@@ -1056,6 +1095,23 @@ fn pii_scrub_parquet_bounds_row_groups_and_skips_corrupt_input() {
     let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
     assert!(reader.metadata().num_row_groups() >= 2);
     assert_eq!(reader.metadata().file_metadata().num_rows(), 17_000);
+}
+
+fn stage_clean_sibling(
+    plan: &Prepared,
+    cancel: &AtomicBool,
+    detector: &mut Detector,
+) -> job::Directory {
+    let mut dir = job::Directory::open(&plan.scope.output).unwrap();
+    let clean = &plan.scope.sources[0];
+    let pass = Pass::new(detector, &plan.policy, clean, cancel, 0);
+    let staged = dir
+        .stage(0, pass, &mut Default::default(), |pass, output| {
+            pass.process_source(clean, output)
+        })
+        .unwrap();
+    assert!(staged.is_some());
+    dir
 }
 
 #[test]
@@ -1077,15 +1133,7 @@ fn pii_scrub_parquet_disk_full_aborts_staging() {
     let plan = preview(&[input], &output, anonymous(), &[]).unwrap();
     let cancel = AtomicBool::new(false);
     let mut detector = Detector::new(&plan.policy).unwrap();
-    let mut dir = job::Directory::open(&output).unwrap();
-    let clean = &plan.scope.sources[0];
-    let pass = Pass::new(&mut detector, &plan.policy, clean, &cancel, 0);
-    let staged = dir
-        .stage(0, pass, &mut Default::default(), |pass, output| {
-            pass.process_source(clean, output)
-        })
-        .unwrap();
-    assert!(staged.is_some());
+    let mut dir = stage_clean_sibling(&plan, &cancel, &mut detector);
 
     let parquet = &plan.scope.sources[1];
     let pass = Pass::new(&mut detector, &plan.policy, parquet, &cancel, 0);
@@ -1099,6 +1147,69 @@ fn pii_scrub_parquet_disk_full_aborts_staging() {
         error.downcast_ref::<parquet::errors::ParquetError>(),
         Some(parquet::errors::ParquetError::External(_))
     ));
+    assert_eq!(access_error(&error), "insufficient_disk_space");
+    drop(dir);
+    assert!(!output.exists());
+}
+
+#[test]
+fn pii_scrub_parquet_metadata_disk_full_aborts_staging() {
+    struct FailOnMetadata {
+        file: fs::File,
+        name: String,
+    }
+
+    impl std::io::Write for FailOnMetadata {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes == self.name.as_bytes() {
+                return Err(rustix::io::Errno::NOSPC.into());
+            }
+            self.file.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.file.flush()
+        }
+    }
+
+    let (_dir, input, output) = fixture();
+    fs::write(input.join("a.txt"), "clean").unwrap();
+    // A name larger than Parquet's buffer reaches the sink in a single Thrift write.
+    let name = "a".repeat(64 * 1024);
+    write_parquet_column(&input.join("b.parquet"), &name, 1);
+    let plan = preview(&[input], &output, anonymous(), &[]).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut detector = Detector::new(&plan.policy).unwrap();
+    let mut dir = stage_clean_sibling(&plan, &cancel, &mut detector);
+
+    let parquet = &plan.scope.sources[1];
+    let pass = Pass::new(&mut detector, &plan.policy, parquet, &cancel, 0);
+    let error = dir
+        .stage_with_output(
+            1,
+            pass,
+            &mut Default::default(),
+            |file| FailOnMetadata { file, name },
+            |pass, output| {
+                let error = pass.process_source(parquet, output).unwrap_err();
+                assert!(matches!(
+                    error.downcast_ref::<parquet::errors::ParquetError>(),
+                    Some(parquet::errors::ParquetError::External(_))
+                ));
+                assert_eq!(error.root_cause().to_string(), "transport error");
+                assert!(scope::find_io_error(&error).is_none());
+                Err(error)
+            },
+        )
+        .err()
+        .expect("metadata disk full must abort staging");
+    assert_eq!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .raw_os_error(),
+        Some(rustix::io::Errno::NOSPC.raw_os_error())
+    );
     assert_eq!(access_error(&error), "insufficient_disk_space");
     drop(dir);
     assert!(!output.exists());

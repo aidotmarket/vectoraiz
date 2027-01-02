@@ -260,27 +260,39 @@ impl<'a> Pass<'a> {
                 cancel: self.cancel,
                 hash: sha2::Sha256::new(),
             };
-            let result = if self.kind == "csv" {
-                let separator = formats::delimiter(&mut reader.file)?;
-                self.csv(&mut reader, separator, &mut output)?;
-                Ok(())
-            } else {
-                let before = fingerprint(&reader.file)?;
-                let result = self.parquet_stream(&mut reader.file, &mut output);
-                ensure!(fingerprint(&reader.file)? == before, "Source changed");
-                // Verify even on parse failure so a concurrent rewrite takes precedence.
-                reader.file.rewind()?;
-                let mut buf = [0u8; 64 * 1024];
-                while reader.read(&mut buf)? != 0 {}
-                result
-            };
+            if self.kind == "parquet" {
+                return self.parquet_with_verify(source, reader, output, || {});
+            }
+            let separator = formats::delimiter(&mut reader.file)?;
+            self.csv(&mut reader, separator, &mut output)?;
             source.verify(&format!("{:x}", reader.hash.finalize()))?;
-            result?;
         } else {
             let bytes = self.process(source.read(self.cancel)?)?;
             output.write_all(&bytes)?;
         }
         Ok(())
+    }
+
+    fn parquet_with_verify(
+        &mut self,
+        source: &Source,
+        mut reader: scope::HashReader<'_>,
+        mut output: impl std::io::Write + Send,
+        mut on_hash_chunk: impl FnMut(),
+    ) -> Result<()> {
+        use sha2::Digest;
+        let before = fingerprint(&reader.file)?;
+        let result = self.parquet_stream(&mut reader.file, &mut output);
+        ensure!(fingerprint(&reader.file)? == before, "Source changed");
+        // Verify even on parse failure so a concurrent rewrite takes precedence.
+        reader.file.rewind()?;
+        let mut buf = [0u8; 64 * 1024];
+        while reader.read(&mut buf)? != 0 {
+            on_hash_chunk();
+        }
+        ensure!(fingerprint(&reader.file)? == before, "Source changed");
+        source.verify(&format!("{:x}", reader.hash.finalize()))?;
+        result
     }
 
     fn text(
