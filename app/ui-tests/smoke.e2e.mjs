@@ -43,12 +43,14 @@ describe('native first launch (offline)', () => {
       await browser.setWindowSize(width, 800);
       await $('nav a[href="#connect-to-my-ai"]').click();
       const advanced = await $('main > .view[aria-label="Connect to My AI"] > details');
-      if (!await advanced.getAttribute('open')) await advanced.$('summary').click();
+      if ((await advanced.getAttribute('open')) === null) await advanced.$('summary').click();
       await $('#connect-other').click();
+      await $('[role="dialog"]').waitForDisplayed();
       await assertDialogActions(browser);
       await $('[role="dialog"] input').setValue('Layout test');
       await $('[role="dialog"] button').click();
       await $('#app-confirm').waitForDisplayed();
+      await $('[role="dialog"]').waitForDisplayed();
       await assertDialogActions(browser);
       await $('#app-done').click();
     }

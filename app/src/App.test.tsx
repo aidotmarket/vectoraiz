@@ -6,6 +6,7 @@ import userEvent from "@testing-library/user-event";
 import App, { readableFolder, formatIndexProgress } from "./App";
 import { version } from "../package.json";
 import { licenceName } from "./licence";
+import { readFileSync } from "node:fs";
 
 const listingCurrent = {pack_id: "550e8400-e29b-41d4-a716-446655440000", generation: "550e8400-e29b-41d4-a716-446655440001", review_hash: "a".repeat(64)};
 function listingFixture() {
@@ -49,7 +50,7 @@ it("keeps Published Data available without preview and reflects the current inde
   render(<App />);
   const link = screen.getByRole("link", {name: "Published Data"});
   fireEvent.click(link);
-  expect(await screen.findByText("Indexed — ready to prepare")).toBeVisible();
+  expect(await screen.findByText("Indexed — ready when publishing is enabled")).toBeVisible();
   expect(screen.getByText(/Live listing submission opens when enabled/)).toBeVisible();
   expect(screen.queryByRole("button", {name: /submit|publish/i})).not.toBeInTheDocument();
   expect(invoke).not.toHaveBeenCalledWith("listing_sources", undefined);
@@ -60,6 +61,11 @@ it("keeps Published Data available without preview and reflects the current inde
   fireEvent.click(await screen.findByRole("button", {name: "Review what your buyer receives"}));
   fireEvent.click(await screen.findByRole("checkbox", {name: /Include unsupported.pdf/}));
   fireEvent.click(screen.getByRole("button", {name: "Rebuild purchaser preview"}));
+  const accept = await screen.findByRole("button", {name: "Accept this exact generation"});
+  expect(screen.getByText("Indexed — ready to prepare")).toBeVisible();
+  expect(screen.queryByText("Draft staged")).toBeNull();
+  fireEvent.click(screen.getByRole("checkbox", {name: /I reviewed/}));
+  fireEvent.click(accept);
   expect(await screen.findByText("Draft staged")).toBeVisible();
   expect(at("Published").getByText("Draft staged")).toBeVisible();
   expect(screen.getByRole("table", {name: "Indexed folder"})).toBeVisible();
@@ -68,14 +74,24 @@ it("keeps Published Data available without preview and reflects the current inde
 
 it("offers the browser prompt independently of local control and keeps advanced setup collapsed", async () => {
   const user = userEvent.setup();
-  piiInvoke.mockResolvedValue({ guide_markdown: "Questions\n## Live local control\nPrivate\n## Current paths" });
+  const guideDir = "../crates/vz-pack/src/pii_scrub";
+  const guideTemplate = readFileSync(guideDir + "/handoff.rs", "utf8");
+  const guideSchema = readFileSync(guideDir + "/handoff-schema.json", "utf8");
+  const template = guideTemplate.split('r#"')[1].split('"#,')[0];
+  const guide_markdown = template
+    .replaceAll("{{", "{").replaceAll("}}", "}").replace("{schema}", guideSchema);
+  piiInvoke.mockResolvedValue({ guide_markdown });
   render(<App />);
   await user.click(screen.getByRole("link", {name: "Connect to My AI"}));
   expect(screen.getByText(/Advanced: Claude Desktop/).closest("details")!.open).toBe(false);
   await user.click(screen.getByText("Browser AI and saved configuration"));
   await user.click(screen.getByRole("button", {name: "Copy self-contained browser prompt"}));
   await screen.findByText("Prompt copied.");
-  expect(await navigator.clipboard.readText()).toContain("Questions\n## Current paths");
+  const prompt = await navigator.clipboard.readText();
+  expect(prompt).toContain("## Session paths");
+  expect(prompt).toContain("## Ask me four questions");
+  expect(prompt).toContain(guideSchema.trim());
+  expect(prompt).not.toMatch(/live API|Live local control|control\.sock|\/v1\/|authorize|bearer|token in memory/i);
   expect(piiInvoke).toHaveBeenCalledWith("pii_prepare_ai_handoff", undefined);
   expect(piiInvoke).not.toHaveBeenCalledWith("ai_control_start", expect.anything());
 });
@@ -2922,16 +2938,18 @@ it("shows policy help on hover and focus and opens the matching rule from Learn 
   expect(rule).toHaveFocus();
 });
 
+const aiConfig = {
+  selected_sources: ["/reports/one.csv"], output_folder: "/clean",
+  policy: {
+    mode: "category_tags", blocklist_terms: ["wh2"], allowlist_terms: ["Brand"],
+    locale: "fr-FR", strip_office_metadata: false, neutralize_filenames: true, column_actions: { Email: "keep", Private: "drop" },
+  },
+};
+
 it.each(["saved", "pasted"])("prepares the AI guide and validates %s JSON before filling PII Studio", async source => {
   const user = userEvent.setup();
   const prompt = "Read ~/.vectoraiz/WORK_WITH_MY_AI.md and connect to ~/.vectoraiz/control.sock to help me configure and run vectorAIz.";
-  const config = {
-    selected_sources: ["/reports/one.csv"], output_folder: "/clean",
-    policy: {
-      mode: "category_tags", blocklist_terms: ["wh2"], allowlist_terms: ["Brand"],
-      locale: "fr-FR", strip_office_metadata: false, neutralize_filenames: true, column_actions: { Email: "keep", Private: "drop" },
-    },
-  };
+  const config = aiConfig;
   mockSourceList();
   const picker = piiInvoke.getMockImplementation()!;
   let blocked = true;
@@ -2941,7 +2959,8 @@ it.each(["saved", "pasted"])("prepares the AI guide and validates %s JSON before
       preview_id: args.policy.column_actions.key1 ? "overridden" : "initial",
       files_scanned: 1, files_skipped: 0, warnings: [], entity_counts: {}, sample_diffs: [],
       detected_columns: [
-        { name: "Email", column_key: "key1", file_kind: "csv", entity_counts: {}, action: args.policy.column_actions.key1 ?? "keep" },
+        { name: "Email", column_key: "key1", file_kind: "csv", entity_counts: {},
+          action: args.policy.column_actions.key1 ?? args.policy.column_actions.Email ?? "replace" },
         { name: "Private", column_key: "key2", file_kind: "csv", entity_counts: {}, action: "drop" },
       ],
     };
@@ -2992,6 +3011,84 @@ it.each(["saved", "pasted"])("prepares the AI guide and validates %s JSON before
   })));
   expect(screen.getByRole("combobox", { name: /Action for Email/ })).toHaveValue("replace");
   expect(screen.getByRole("combobox", { name: /Action for Private/ })).toHaveValue("drop");
+  await user.click(screen.getByRole("button", { name: "Choose Folder…" }));
+  await screen.findByText("/reports");
+  await user.click(screen.getByRole("button", { name: "Scan & Preview" }));
+  expect(await screen.findByRole("combobox", { name: /Action for Email/ })).toHaveValue("replace");
+  expect(piiInvoke).toHaveBeenCalledWith("pii_scrub_preview", expect.objectContaining({
+    sourceRoots: ["/reports"], policy: expect.objectContaining({ column_actions: {} }),
+  }));
+});
+
+async function watchAiConfig() {
+  await act(async () => { fireEvent.click(screen.getByRole("link", { name: "Connect to My AI" })); });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Copy one line" })); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+}
+
+it.each(["pre-existing", "already applied"])("ignores an unchanged %s AI file across watches but allows manual loads", async scenario => {
+  mockSourceList();
+  const picker = piiInvoke.getMockImplementation()!;
+  const file = { found: true, config: aiConfig, modified_ms: Date.now() + (scenario === "pre-existing" ? -1000 : 60000) };
+  piiInvoke.mockImplementation(async (command, args) => {
+    if (command === "ai_control_start") return { prompt: "Connect", state: { enabled: true } };
+    if (command === "pii_load_ai_handoff") return file;
+    return picker(command, args);
+  });
+  render(<App />);
+  vi.useFakeTimers();
+  try {
+    const manual = async () => {
+      fireEvent.click(screen.getByText("Browser AI and saved configuration"));
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Load from my AI" })); });
+      expect(screen.getByRole("textbox", { name: "Corporate Blocklist" })).toHaveValue("wh2");
+    };
+    if (scenario === "already applied") {
+      await watchAiConfig();
+      expect(screen.getByRole("textbox", { name: "Corporate Blocklist" })).toHaveValue("wh2");
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      fireEvent.click(screen.getByRole("link", { name: "Prepare Data" }));
+      fireEvent.change(screen.getByRole("textbox", { name: "Corporate Blocklist" }), { target: { value: "my edits" } });
+      await watchAiConfig();
+      expect(screen.getByRole("region", { name: "Connect to My AI" })).toBeVisible();
+      fireEvent.click(screen.getByRole("link", { name: "Prepare Data" }));
+      expect(screen.getByRole("textbox", { name: "Corporate Blocklist" })).toHaveValue("my edits");
+    }
+    expect(piiInvoke.mock.calls.filter(([name]) => name === "pii_load_ai_handoff")).toHaveLength(
+      scenario === "pre-existing" ? 2 : 3,
+    );
+    fireEvent.click(screen.getByRole("link", { name: "Connect to My AI" }));
+    await manual();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(["pii_load_ai_handoff", "pii_resolve_paths"])("discards automatic loads suspended in %s when authorization changes", async delayed => {
+  const pending = deferred();
+  const file = { found: true, config: aiConfig, modified_ms: Date.now() + 1000 };
+  const paths = { resolved: ["/reports/one.csv", "/clean"], rejected: [] };
+  piiInvoke.mockImplementation(async command => {
+    if (command === "ai_control_start") return { prompt: "Connect", state: { enabled: true } };
+    if (command === delayed) return pending.promise;
+    if (command === "pii_load_ai_handoff") return file;
+    if (command === "pii_resolve_paths") return paths;
+    return null;
+  });
+  render(<App />);
+  vi.useFakeTimers();
+  try {
+    await watchAiConfig();
+    expect(piiInvoke.mock.calls.some(([name]) => name === delayed)).toBe(true);
+    act(() => controlEvent.callback!({ payload: { enabled: true, agent_name: "Scout" } }));
+    await act(async () => pending.resolve(delayed === "pii_load_ai_handoff" ? file : paths));
+    expect(screen.getByRole("region", { name: "Connect to My AI" })).toBeVisible();
+    fireEvent.click(screen.getByRole("link", { name: "Prepare Data" }));
+    expect(screen.getByRole("textbox", { name: "Corporate Blocklist" })).toHaveValue("");
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("opens Auto-Scrub PII from the six-link sidebar and exposes the available estate inventory", async () => {
@@ -3151,6 +3248,54 @@ it.each(["event", "single leak", "delayed", "missing", "cancel returned false", 
     expect(screen.queryByText("Zero-Leak Verified")).toBeNull();
   }
   expect(scrubEvents.size).toBe(0);
+});
+
+it("blocks source switches during a scan and discards a preview overtaken by a pending source change", async () => {
+  const picker = mockScrubPicker();
+  const scan = deferred();
+  const listing = deferred();
+  cleanedListInvoke.mockResolvedValue([cleanedBatch]);
+  piiInvoke.mockImplementation((command, args) => {
+    if (command === "pii_scrub_preview") return scan.promise;
+    if (command === "pii_list_sources" && args.paths[0] === "/dataset-b") return listing.promise;
+    return picker(command, args);
+  });
+  render(<App />);
+  fireEvent.click(screen.getByRole("link", { name: "Prepare Data" }));
+  fireEvent.click(screen.getByRole("button", { name: "Choose Files…" }));
+  await screen.findByText("/canonical/input.csv");
+  fireEvent.click(screen.getByRole("button", { name: "Choose Clean Output Folder…" }));
+  await screen.findByText("/output");
+  // The live source change is already waiting for its file listing when the user starts a scan.
+  act(() => controlEvent.callback!({ payload: {
+    enabled: true, agent_name: "Scout", action_id: "switch",
+    action: { kind: "sources", sources: ["/dataset-b"], output_folder: "/output" },
+  } }));
+  expect(piiInvoke).toHaveBeenCalledWith("pii_list_sources", { paths: ["/dataset-b"] });
+  fireEvent.click(screen.getByRole("button", { name: "Scan & Preview" }));
+  await waitFor(() => expect(piiInvoke).toHaveBeenCalledWith("pii_scrub_preview", expect.objectContaining({
+    sourceRoots: ["/canonical/input.csv"],
+  })));
+  expect(screen.getByRole("button", { name: "Choose Files…" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Remove /canonical/input.csv" })).toBeDisabled();
+  at("Fixed");
+  const index = await screen.findByRole("button", { name: "Index cleaned output" });
+  expect(index).toBeDisabled();
+  fireEvent.click(index);
+  expect(invoke).not.toHaveBeenCalledWith("pipeline_index", expect.anything());
+  fireEvent.click(screen.getByRole("link", { name: "Prepare Data" }));
+  await act(async () => listing.resolve({ files: [], total_files: 1, total_bytes: 100, truncated: false }));
+  expect(screen.getByText("/dataset-b")).toBeVisible();
+  await act(async () => scan.resolve({
+    preview_id: "dataset-a", files_scanned: 1, files_skipped: 0, warnings: [],
+    entity_counts: {}, detected_columns: [], sample_diffs: [],
+  }));
+  expect(screen.getByRole("button", { name: "Scan & Preview" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Run Clean Export" })).toBeDisabled();
+  expect(piiInvoke).toHaveBeenCalledWith("ai_control_action_result", expect.objectContaining({
+    actionId: "switch",
+    snapshot: expect.objectContaining({ selected_sources: ["/dataset-b"], preview_id: null }),
+  }));
 });
 
 it("cancels the active native preview using its start event", async () => {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Home } from "./Home";
 import { AiApps } from "../AiApps";
 import type { AppState } from "../hooks/useApp";
@@ -266,6 +266,10 @@ export function PiiStudio({ state, control, onStart }: {
   const [jobId, setJobId] = useState<string>();
   const [progress, setProgress] = useState<ScrubProgress>();
   const active = useRef<string | undefined>(undefined);
+  const previewGen = useRef(0);
+  const currentSources = useRef(sources);
+  const applyingConfig = useRef(false);
+  const lastApplied = useRef<string | undefined>(undefined);
   const mounted = useRef(true);
   const dispose = useRef<(() => void) | undefined>(undefined);
   const receiptWatch = useRef<ReturnType<typeof watchReceipt> | undefined>(undefined);
@@ -274,6 +278,7 @@ export function PiiStudio({ state, control, onStart }: {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      previewGen.current++;
       dispose.current?.();
       if (active.current) void piiScrubCancel(active.current).catch(() => {});
     };
@@ -284,6 +289,7 @@ export function PiiStudio({ state, control, onStart }: {
   }, [state.appSetup]);
 
   function applyConfig(config: AiConfig) {
+    applyingConfig.current = true;
     setSources(config.selected_sources);
     setOutput(config.output_folder);
     setPolicy(config.policy);
@@ -320,11 +326,19 @@ export function PiiStudio({ state, control, onStart }: {
     }
   }
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    previewGen.current++;
+    currentSources.current = sources;
+    if (!applyingConfig.current) {
+      setPolicy(previous => Object.keys(previous.column_actions).length
+        ? { ...previous, column_actions: {} } : previous);
+      setLoaded(false);
+    }
+    applyingConfig.current = false;
     setPreview(undefined);
     setReceipt(undefined);
     setProgress(undefined);
-  }, [state.sources.unchecked]);
+  }, [sources, state.sources.unchecked]);
 
   function update(changes: Partial<PiiScrubPolicy>) {
     setLoaded(false);
@@ -341,6 +355,8 @@ export function PiiStudio({ state, control, onStart }: {
   }
 
   async function process(exporting: boolean, aiActionId?: string) {
+    const gen = ++previewGen.current;
+    const previewCurrent = () => mounted.current && gen === previewGen.current && sources === currentSources.current;
     setLoaded(false);
     setBusy(exporting ? "exporting" : "scanning");
     setError("");
@@ -357,9 +373,13 @@ export function PiiStudio({ state, control, onStart }: {
     try {
       if (!exporting) {
         setPreview(undefined);
-        unlisten = await onPreviewStarted(started);
-        if (!mounted.current) return;
+        unlisten = await onPreviewStarted(job => {
+          if (previewCurrent()) started(job);
+          else void piiScrubCancel(job.job_id).catch(() => {});
+        });
+        if (!previewCurrent()) return;
         const result = await piiScrubPreview(state.sources.checkedSources, output, policy, state.sources.excludeFiles);
+        if (!previewCurrent()) return;
         setPreview(result);
         setStale(false);
         return result;
@@ -417,7 +437,7 @@ export function PiiStudio({ state, control, onStart }: {
     current.current = actionId;
     let cancel: (() => void) | undefined;
     async function execute() {
-      if (!action || busy || state.running || state.installing || state.transferBusy) throw new Error("busy");
+      if (!action || busy || state.picker.busy || state.running || state.installing || state.transferBusy) throw new Error("busy");
       if (action.kind === "navigate") {
         state.navigate(action.view);
         return;
@@ -476,7 +496,10 @@ export function PiiStudio({ state, control, onStart }: {
     return () => {
       current.current = null;
       cancel?.();
-      if (active.current) void piiScrubCancel(active.current).catch(() => {});
+      if (active.current) {
+        previewGen.current++;
+        void piiScrubCancel(active.current).catch(() => {});
+      }
     };
   }, [actionId]);
 
@@ -614,6 +637,7 @@ export function PiiStudio({ state, control, onStart }: {
             <button className="button" disabled={!!busy || state.picker.busy || !preview?.files_scanned || stale} onClick={() => process(true)}>Run Clean Export</button>
             {(busy === "scanning" || busy === "exporting") &&
               <button className="button" disabled={!jobId} onClick={() => {
+                previewGen.current++;
                 if (jobId) void piiScrubCancel(jobId).then((cancelled) => {
                   if (!cancelled && active.current === jobId) receiptWatch.current?.progress(true);
                 }).catch((cause) => setError(message(cause)));
@@ -626,7 +650,7 @@ export function PiiStudio({ state, control, onStart }: {
       <section className="view stack" hidden={state.view !== "Connect to My AI"} aria-label="Connect to My AI">
         {state.view === "Connect to My AI" && <AiHandoff
           sources={state.sources.checkedSources} output={output} control={control}
-          onStart={onStart} apply={applyConfig} disabled={!!busy}
+          onStart={onStart} apply={applyConfig} disabled={!!busy || state.picker.busy} lastApplied={lastApplied}
         />}
         <details className="card stack" open={advanced} onToggle={(event) => setAdvanced(event.currentTarget.open)}>
           <summary>Advanced: Claude Desktop &amp; local MCP extensions</summary>

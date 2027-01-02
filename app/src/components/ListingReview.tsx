@@ -141,7 +141,7 @@ export function ListingReview({ onStaged }: { onStaged: (staged: boolean) => voi
       await invalidation.current;
       const result = await invoke<Built>("listing_rebuild", {packId: sources.pack_id, changes: {edits, exclusions: excluded, identity_terms: terms.split(/\r?\n/).map(term => term.trim()).filter(Boolean), origin: built?.current ?? null, include_hidden: includeHidden}});
       if (!alive.current || version !== mutation.current) return;
-      onStaged(true);
+      onStaged(result.review.accepted_review_hash === result.current.review_hash);
       setBuilt(result); setDirty(false); setPage(0); setWarningPage(0); setSearch(""); setMessage("Preview rebuilt from delivered bytes. Review the full inventory before accepting.");
     } catch (cause) { if (alive.current) {onStaged(false); setDirty(true); setError(failure(cause));} }
     finally { if (alive.current) setBusy(false); }
@@ -152,7 +152,12 @@ export function ListingReview({ onStaged }: { onStaged: (staged: boolean) => voi
     setBusy(true); setError("");
     try {
       const review = await invoke<Review>("listing_review", {current: built.current, accept: true});
-      if (alive.current && version === mutation.current) { setBuilt({...built, review}); setMessage("This exact generation is accepted for transfer. Destination checks still apply."); }
+      if (alive.current && version === mutation.current) {
+        const accepted = review.accepted_review_hash === built.current.review_hash;
+        onStaged(accepted);
+        setBuilt({...built, review});
+        setMessage(accepted ? "This exact generation is accepted for transfer. Destination checks still apply." : "");
+      }
     } catch (cause) { if (alive.current) { onStaged(false); setDirty(true); setConfirmed(false); setError(failure(cause)); } }
     finally { if (alive.current) setBusy(false); }
   }

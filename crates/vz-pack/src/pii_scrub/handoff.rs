@@ -121,7 +121,7 @@ vectorAIz cleans local CSV, text, spreadsheets, Office documents and PDFs. It pr
 
 ## Live local control
 
-In vectorAIz, open Clean data and click Work with my AI. Use HTTP/1.1 over the private Unix socket only.
+In vectorAIz, open Prepare Data and click Work with my AI to reach Connect to My AI. Use HTTP/1.1 over the private Unix socket only.
 
     curl -sS --unix-socket ~/.vectoraiz/control.sock http://localhost/v1/guide
 
@@ -130,7 +130,7 @@ POST /v1/authorize with {{"agent_name":"Assistant","summary":"Configure cleaning
 Send Authorization: Bearer TOKEN on each remaining request. Use JSON with Content-Length (maximum 1 MiB) for POST. Include an explanation of 1–500 characters on each action except disconnect. It appears live in vectorAIz. Wait for each action to finish before sending the next one.
 
 - GET /v1/state returns view, selected sources, file counts, output folder, policy, preview summary, receipt, library and model status, agent and recent activity.
-- POST /v1/navigate with view Home, Library, Ask, Clean data or Settings.
+- POST /v1/navigate with view Prepare Data, Manage Data, Published Data, Search, Connect to My AI or Settings. The legacy aliases Home, Clean data, Library, Ask and AI apps remain accepted.
 - POST /v1/sources with sources (nonempty array of absolute paths) and optional output_folder (separate empty folder). Use real paths without symlinks. Omitting the output preserves the current choice.
 - POST /v1/policy with any subset of the fields below, e.g. {{"mode":"relational_tokens","locale":"en-GB","explanation":"Keep repeated names linkable across files."}}. Supplied fields replace their previous values.
 - POST /v1/preview with explanation only. Review the dataset counts, column keys, entity counts and warnings with me. Sample values stay in the app. Refresh after changing inputs or policy.

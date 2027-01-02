@@ -18,7 +18,7 @@ export function ListingDatasets({ state }: { state: AppState }) {
         const report = batch && state.folderReports.get(batch.output_folder);
         const ready = sameFolder(indexed, path) && !indexing && !models?.needs_reindex
           && batch?.exists !== false && report?.verified !== false;
-        const staged = ready && sameFolder(draftFolder, path);
+        const staged = ready && state.listingPreview && sameFolder(draftFolder, path);
         return <div key={path} className="actions justify-between">
           <div className="min-w-0">
             <h3>{readableFolder(path).name}</h3>
@@ -26,7 +26,9 @@ export function ListingDatasets({ state }: { state: AppState }) {
           </div>
           {batch && <OutputBadge batch={batch} report={report} />}
           <span className={ready ? "chip success" : "chip"}>
-            {staged ? "Draft staged" : ready ? "Indexed — ready to prepare" : "Not published"}
+            {staged ? "Draft staged" : ready
+              ? state.listingPreview ? "Indexed — ready to prepare" : "Indexed — ready when publishing is enabled"
+              : "Not published"}
           </span>
         </div>;
       })}

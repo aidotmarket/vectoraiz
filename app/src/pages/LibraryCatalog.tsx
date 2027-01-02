@@ -42,7 +42,7 @@ function RunRow({ run, state, open }: {
       <button className="button" onClick={open}>View files</button>
       {batch && <>
         <RevealOutput state={state} batch={batch} />
-        <button className="button" disabled={!state.models || state.running || state.installing || state.modelBusy}
+        <button className="button" disabled={!!state.scrubBusy || !state.models || state.running || state.installing || state.modelBusy}
           onClick={() => state.indexCleanedOutput(batch, false)}>Index output</button>
       </>}
       <VerifyFolder folder={run.output_dir} reports={state.folderReports} save={state.saveFolderReport} />

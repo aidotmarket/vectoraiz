@@ -30,7 +30,7 @@ export function CleanedOutputActions({ state, batch, receipt = false }: {
   receipt?: boolean;
 }) {
   const indexed = isIndexed(state, batch);
-  const disabled = !state.models || state.running || state.installing || state.modelBusy;
+  const disabled = !!state.scrubBusy || !state.models || state.running || state.installing || state.modelBusy;
 
   return <>
     {receipt && <button className="button" onClick={() => state.viewCleanedOutput(batch.id)}>

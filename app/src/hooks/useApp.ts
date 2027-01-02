@@ -282,7 +282,7 @@ export function useApp() {
   }
 
   async function indexCleanedOutput(batch: CleanedOutput, prepareListing: boolean) {
-    if (!batch.exists || running || installing || modelBusyRef.current || !models) return;
+    if (scrubBusy || !batch.exists || running || installing || modelBusyRef.current || !models) return;
     const target = batch.output_folder;
     selectSources([target]);
     viewRawSources("#index-feedback");

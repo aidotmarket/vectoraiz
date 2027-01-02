@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState, type RefObject } from "react";
 import {
   aiControlStart, piiPrepareAiHandoff, piiLoadAiHandoff, resolvePaths, type AiConfig, type AiControl,
 } from "../lib/native";
@@ -16,26 +16,28 @@ const errors: Record<string, string> = {
 
 const livePrompt = "Read ~/.vectoraiz/WORK_WITH_MY_AI.md and connect to ~/.vectoraiz/control.sock to help me configure and run vectorAIz.";
 
-export function AiHandoff({ sources, output, control, onStart, apply, disabled }: {
+export function AiHandoff({ sources, output, control, onStart, apply, disabled, lastApplied }: {
   sources: string[];
   output: string;
   control?: AiControl;
   onStart: (control: AiControl) => void;
   apply: (config: AiConfig) => void;
   disabled: boolean;
+  lastApplied: RefObject<string | undefined>;
 }) {
   const [prompt, setPrompt] = useState(livePrompt);
   const [connecting, setConnecting] = useState(false);
-  const [watching, setWatching] = useState(false);
+  const [watchStartedAt, setWatchStartedAt] = useState<number>();
   const [browserPrompt, setBrowserPrompt] = useState("");
   const [feedback, setFeedback] = useState("");
   const [error, setError] = useState("");
   const [pasted, setPasted] = useState("");
   const [loading, setLoading] = useState(false);
   const active = useRef(false);
-  const checking = useRef(false);
+  const pollGen = useRef(0);
+  const checking = useRef<number | undefined>(undefined);
   const applyRef = useRef(apply);
-  applyRef.current = apply;
+  useLayoutEffect(() => { applyRef.current = apply; }, [apply]);
 
   async function copy(browser = false) {
     setConnecting(true);
@@ -47,13 +49,18 @@ export function AiHandoff({ sources, output, control, onStart, apply, disabled }
       if (browser) {
         const guide = await piiPrepareAiHandoff();
         text = "Ask me the four questions below, then return only the finished JSON for me to paste into vectorAIz.\n\n" +
-          guide.guide_markdown.replace(/## Live local control[\s\S]*?## Current paths/, "## Current paths");
+          guide.guide_markdown.replace("Use the live API only for actions I request. ", "").replace(
+            /## Live local control[\s\S]*?## Session paths[\s\S]*?(?=## Ask me four questions)/,
+            "## Session paths\n\nAsk me for the source paths and output folder.\n\n",
+          );
       } else {
+        const startedAt = Date.now();
+        setWatchStartedAt(undefined);
         const start = await aiControlStart(sources, output || null);
         onStart(start.state);
         text = start.prompt;
         setPrompt(text);
-        setWatching(true);
+        setWatchStartedAt(startedAt);
       }
     } catch {
       setError("Could not prepare the AI guide. Check access to ~/.vectoraiz and try again.");
@@ -73,46 +80,55 @@ export function AiHandoff({ sources, output, control, onStart, apply, disabled }
   }
 
   async function load(manual: boolean, text?: string) {
-    if (checking.current) return;
-    checking.current = true;
+    if (manual) pollGen.current++;
+    const gen = pollGen.current;
+    if (checking.current === gen) return;
+    checking.current = gen;
+    const current = () => active.current && (manual || gen === pollGen.current);
     if (manual) {
       setLoading(true);
       setError("");
     }
     try {
       const result = await piiLoadAiHandoff(text);
-      if (!active.current) return;
+      if (!current()) return;
       if (!result.found) {
         if (manual) setError("Waiting for ~/.vectoraiz/ai-config.json.");
         return;
       }
+      const signature = JSON.stringify([result.modified_ms, result.config]);
+      if (!manual && (signature === lastApplied.current || result.modified_ms === undefined ||
+        watchStartedAt === undefined || result.modified_ms <= watchStartedAt)) return;
       const { selected_sources, output_folder, policy } = result.config;
       const paths = [...selected_sources, output_folder];
       const { resolved, rejected } = await resolvePaths(paths, true);
-      if (!active.current) return;
+      if (!current()) return;
       if (rejected.length || resolved.length !== paths.length)
         throw new Error("Check access to each source and the output folder.");
       const output = resolved.pop()!;
       applyRef.current({ selected_sources: resolved, output_folder: output, policy });
+      lastApplied.current = signature;
     } catch (cause) {
-      if (!active.current) return;
+      if (!current()) return;
       const code = cause instanceof Error ? cause.message : String(cause);
       setError(errors[code] ?? code);
     } finally {
-      checking.current = false;
+      if (checking.current === gen) checking.current = undefined;
       if (active.current && manual) setLoading(false);
     }
   }
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     active.current = true;
-    const waiting = watching && !control?.agent_name && !control?.pending_request && control?.enabled && !disabled;
+    const waiting = watchStartedAt !== undefined && !control?.agent_name && !control?.pending_request
+      && control?.enabled && !disabled && !loading;
     const timer = waiting ? setInterval(() => void load(false), 1500) : undefined;
     return () => {
       active.current = false;
+      pollGen.current++;
       clearInterval(timer);
     };
-  }, [watching, control?.agent_name, control?.pending_request, control?.enabled, disabled]);
+  }, [watchStartedAt, control?.agent_name, control?.pending_request, control?.enabled, disabled, loading]);
 
   return <section className="card stack connect-card" aria-label="Connect a local AI">
     <h2>Connect your AI to vectorAIz</h2>
