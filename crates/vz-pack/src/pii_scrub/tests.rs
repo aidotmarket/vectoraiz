@@ -2361,6 +2361,124 @@ fn pii_scrub_spilled_discovery_matches_memory_and_rolls_back() {
 }
 
 #[test]
+fn pii_scrub_spilled_long_originals_after_utf8_match_memory_and_readback() {
+    let cases = [
+        (&["Bob."][..], &["abcé Bob."][..]),
+        (
+            &["J. Smith Jr."],
+            &[
+                "Kundengespräch mit J. Smith Jr. vereinbart",
+                "Termin geändert für J. Smith Jr.",
+                "Besuch bestätigt: J. Smith Jr.",
+            ],
+        ),
+        (&["Smith, J."], &["Zahlung überfällig, Smith, J. anrufen"]),
+        (
+            &["Bob.", "Eve."],
+            &["abcé Bob.", "abc中 Eve.", "abcé Bob. abc中 Eve."],
+        ),
+    ];
+    for (originals, cells) in cases {
+        let mut memory = Detector::new(&anonymous()).unwrap();
+        let mut disk = Detector::new(&anonymous()).unwrap();
+        disk.set_limits(100, 1);
+        for detector in [&mut memory, &mut disk] {
+            detector.begin_discovery();
+            // Force discovery to spill while keeping the long table specific to this case.
+            for &value in std::iter::once(&"seed").chain(originals) {
+                detector.replace(value, Some(detect::PERSON), false, |_, _, _| {});
+            }
+            detector.finish_source(true);
+            detector.prepare_matcher().unwrap();
+        }
+        assert!(memory.scratch_path().is_none());
+        assert!(disk.scratch_path().is_some());
+        for &cell in cells {
+            assert!(memory.matches(cell), "{cell}");
+            assert!(disk.matches(cell), "{cell}");
+            let expected = memory.replace(cell, None, false, |_, _, _| {});
+            let actual = disk.replace(cell, None, false, |_, _, _| {});
+            assert_eq!(actual, expected, "{cell}");
+            assert!(actual.contains("[PERSON_"), "{actual}");
+            for original in originals {
+                assert!(!actual.contains(original), "{actual}");
+            }
+            assert!(!memory.matches(&expected));
+            assert!(!disk.matches(&actual));
+            disk.check_spill().unwrap();
+        }
+    }
+}
+
+#[test]
+fn pii_scrub_spilled_sparse_lengths_bound_lookups_and_allow_cancellation() {
+    let mut spill = spill::Spill::new().unwrap();
+    let cell = "!".repeat(65_536);
+    for value in ["Bob.".to_owned(), format!("Bob{}", "!".repeat(65_533))] {
+        spill
+            .insert(detect::Entry::Original(value, detect::PERSON))
+            .unwrap();
+    }
+    spill.prepare_matcher().unwrap();
+    let cancel = AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    assert!(spill.matches(&cell, &cancel).unwrap().is_empty());
+    let elapsed = started.elapsed();
+    assert_eq!(spill.long_lookups.get(), 1);
+    assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+    cancel.store(true, Ordering::Release);
+    assert!(spill.matches(&cell, &cancel).is_err());
+    assert_eq!(spill.long_lookups.get(), 1);
+
+    let mut detector = Detector::new(&anonymous()).unwrap();
+    detector.set_limits(100, 1);
+    detector.begin_discovery();
+    for value in ["seed", "Bob."] {
+        detector.replace(value, Some(detect::PERSON), false, |_, _, _| {});
+    }
+    detector.finish_source(true);
+    detector.prepare_matcher().unwrap();
+    let result = detector.replace_cancellable("abcé Bob.", None, false, &cancel, |_, _, _| {});
+    assert!(result.is_empty());
+    assert!(detector.check_spill().is_err());
+}
+
+#[test]
+fn pii_scrub_spilled_many_lengths_use_byte_prefix_and_longest_bounded_match() {
+    let mut spill = spill::Spill::new().unwrap();
+    for len in 1..=33 {
+        let value = format!("ééa{}", ".".repeat(len));
+        spill
+            .insert(detect::Entry::Original(value, detect::PERSON))
+            .unwrap();
+    }
+    spill.prepare_matcher().unwrap();
+    let text = "abcé ééA...x";
+    let matches = spill.matches(text, &AtomicBool::new(false)).unwrap();
+    let start = text.find("éé").unwrap();
+    assert_eq!(matches, vec![(start, text.len() - 2, detect::PERSON)]);
+    assert_eq!(spill.long_lookups.get(), 2);
+}
+
+#[test]
+fn pii_scrub_spill_accepts_symlinked_temp_root_and_cleans_up() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let root = tempfile::tempdir().unwrap();
+    let real = root.path().join("real");
+    fs::create_dir(&real).unwrap();
+    let link = root.path().join("link");
+    symlink(&real, &link).unwrap();
+    let spill = spill::Spill::new_in(&link).unwrap();
+    let dir = spill.path().to_owned();
+    assert_eq!(dir.parent().unwrap(), real.canonicalize().unwrap());
+    assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    let file = dir.join("scratch.sqlite");
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    drop(spill);
+    assert!(!dir.exists());
+}
+
+#[test]
 fn pii_scrub_spilled_numbers_keep_sequence_and_remove_private_scratch() {
     use std::os::unix::fs::PermissionsExt;
     let mut memory = Detector::new(&anonymous()).unwrap();

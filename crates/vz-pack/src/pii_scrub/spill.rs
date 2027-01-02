@@ -4,10 +4,12 @@ use super::detect::{
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use rustix::fs::{self, Mode, OFlags};
-use std::os::unix::fs::PermissionsExt;
+use std::{os::unix::fs::PermissionsExt, path::Path, sync::atomic::AtomicBool};
 use tempfile::TempDir;
 
 const MAX_WORDS: usize = 12;
+const PREFIX_LEN: usize = 3;
+const MAX_EXACT_LENGTHS: usize = 32;
 
 pub(super) struct Spill {
     // Drop the connection (including cached statements) before removing the directory.
@@ -16,15 +18,22 @@ pub(super) struct Spill {
     source: u64,
     max_words: usize,
     max_len: usize,
-    long_lengths: Option<(usize, usize)>,
+    long_lengths: Vec<usize>,
+    #[cfg(test)]
+    pub(super) long_lookups: std::cell::Cell<usize>,
 }
 
 impl Spill {
     pub fn new() -> Result<Self> {
+        Self::new_in(&std::env::temp_dir())
+    }
+
+    pub(super) fn new_in(base: &Path) -> Result<Self> {
+        let root = base.canonicalize()?;
         let dir = tempfile::Builder::new()
             .prefix("vz-scrub-")
             .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()?;
+            .tempdir_in(&root)?;
         let parent = fs::open(
             dir.path(),
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -61,7 +70,8 @@ impl Spill {
             CREATE TABLE originals (key TEXT NOT NULL PRIMARY KEY, kind TEXT NOT NULL,
                 spelling TEXT NOT NULL, source INTEGER NOT NULL) WITHOUT ROWID;
             CREATE TABLE originals_long (key TEXT NOT NULL PRIMARY KEY, kind TEXT NOT NULL,
-                spelling TEXT NOT NULL, source INTEGER NOT NULL) WITHOUT ROWID;
+                spelling TEXT NOT NULL, source INTEGER NOT NULL, prefix BLOB NOT NULL) WITHOUT ROWID;
+            CREATE INDEX originals_long_prefix ON originals_long(prefix);
             CREATE TABLE locals (k TEXT NOT NULL PRIMARY KEY) WITHOUT ROWID;
             CREATE TABLE names (k TEXT NOT NULL PRIMARY KEY) WITHOUT ROWID;
         ",
@@ -72,12 +82,14 @@ impl Spill {
             source: 0,
             max_words: 0,
             max_len: 0,
-            long_lengths: None,
+            long_lengths: Vec::new(),
+            #[cfg(test)]
+            long_lookups: std::cell::Cell::new(0),
         })
     }
 
     #[cfg(test)]
-    pub fn path(&self) -> &std::path::Path {
+    pub fn path(&self) -> &Path {
         self._dir.path()
     }
 
@@ -140,21 +152,23 @@ impl Spill {
         }
         // Aho-Corasick prefers the first spelling in BTreeMap order. Within
         // one source the first exact spelling wins, across sources the last.
-        let sql = if first.start == 0 && end == value.len() && count <= MAX_WORDS {
-            "INSERT INTO originals VALUES (?1, ?2, ?3, ?4)
+        let key = value.to_ascii_lowercase();
+        if first.start == 0 && end == value.len() && count <= MAX_WORDS {
+            let sql = "INSERT INTO originals VALUES (?1, ?2, ?3, ?4)
             ON CONFLICT(key) DO UPDATE SET kind=excluded.kind, spelling=excluded.spelling, source=excluded.source
-            WHERE excluded.spelling < spelling OR (excluded.spelling = spelling AND excluded.source > source)"
+            WHERE excluded.spelling < spelling OR (excluded.spelling = spelling AND excluded.source > source)";
+            self.db
+                .prepare_cached(sql)?
+                .execute(params![key, kind, value, source])?;
         } else {
-            "INSERT INTO originals_long VALUES (?1, ?2, ?3, ?4)
+            let prefix = &key.as_bytes()[..key.len().min(PREFIX_LEN)];
+            let sql = "INSERT INTO originals_long VALUES (?1, ?2, ?3, ?4, ?5)
             ON CONFLICT(key) DO UPDATE SET kind=excluded.kind, spelling=excluded.spelling, source=excluded.source
-            WHERE excluded.spelling < spelling OR (excluded.spelling = spelling AND excluded.source > source)"
-        };
-        self.db.prepare_cached(sql)?.execute(params![
-            value.to_ascii_lowercase(),
-            kind,
-            value,
-            source
-        ])?;
+            WHERE excluded.spelling < spelling OR (excluded.spelling = spelling AND excluded.source > source)";
+            self.db
+                .prepare_cached(sql)?
+                .execute(params![key, kind, value, source, prefix])?;
+        }
         Ok(())
     }
 
@@ -182,19 +196,20 @@ impl Spill {
             self.max_words = self.max_words.max(word_ranges(key).count());
             self.max_len = self.max_len.max(key.len());
         }
-        self.long_lengths = self.db.query_row(
-            "SELECT min(length(CAST(key AS BLOB))), max(length(CAST(key AS BLOB))) FROM originals_long",
-            [],
-            |row| Ok(row.get::<_, Option<usize>>(0)?.zip(row.get(1)?)),
+        let mut lengths = self.db.prepare(
+            "SELECT DISTINCT length(CAST(key AS BLOB)) AS bytes FROM originals_long ORDER BY bytes DESC",
         )?;
+        self.long_lengths = lengths
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(())
     }
 
     pub fn has_originals(&self) -> bool {
-        self.max_words > 0 || self.long_lengths.is_some()
+        self.max_words > 0 || !self.long_lengths.is_empty()
     }
 
-    pub fn matches(&self, text: &str) -> Result<Vec<(usize, usize, Kind)>> {
+    pub fn matches(&self, text: &str, cancel: &AtomicBool) -> Result<Vec<(usize, usize, Kind)>> {
         let mut matches = Vec::new();
         let lower = text.to_ascii_lowercase();
         if self.max_words > 0 {
@@ -213,35 +228,80 @@ impl Spill {
                 }
             }
         }
-        if let Some((min, max)) = self.long_lengths.filter(|(min, _)| *min <= text.len()) {
-            let mut lookup = self
+        if let Some(&min) = self.long_lengths.last() {
+            let exact = self.long_lengths.len() <= MAX_EXACT_LENGTHS;
+            let mut lookup = self.db.prepare_cached(if exact {
+                "SELECT kind FROM originals_long WHERE key=?1"
+            } else {
+                "SELECT key, kind FROM originals_long WHERE prefix=?1"
+            })?;
+            let mut prefix_lookup = self
                 .db
-                .prepare_cached("SELECT kind FROM originals_long WHERE key=?1")?;
-            for (start, _) in text.char_indices() {
+                .prepare_cached("SELECT 1 FROM originals_long WHERE prefix=?1 LIMIT 1")?;
+            let mut missing_prefix = None;
+            for (index, (start, _)) in text.char_indices().enumerate() {
+                if text.len() - start < min {
+                    break;
+                }
+                if index % 256 == 0 {
+                    super::check(cancel)?;
+                }
                 if text[..start].chars().next_back().is_some_and(word) {
                     continue;
                 }
-                let mut end = (start + max).min(text.len());
-                while !text.is_char_boundary(end) {
-                    end -= 1;
+                let suffix = &lower[start..];
+                let prefix = &suffix.as_bytes()[..min.min(PREFIX_LEN)];
+                if missing_prefix == Some(prefix) {
+                    continue;
                 }
-                if end - start < min {
-                    break;
-                }
-                for stop in std::iter::once(end).chain(
-                    text[start..end]
-                        .char_indices()
-                        .rev()
-                        .map(|(i, _)| start + i),
-                ) {
-                    if stop - start < min {
-                        break;
+                if exact {
+                    // Repeated punctuation can share a single negative index lookup.
+                    #[cfg(test)]
+                    self.long_lookups.set(self.long_lookups.get() + 1);
+                    if !prefix_lookup.exists([prefix])? {
+                        missing_prefix = Some(prefix);
+                        continue;
                     }
-                    if bounded(text, start..stop) {
+                    for &len in &self.long_lengths {
+                        let Some(stop) = start.checked_add(len).filter(|&end| end <= text.len())
+                        else {
+                            continue;
+                        };
+                        if !text.is_char_boundary(stop) || !bounded(text, start..stop) {
+                            continue;
+                        }
+                        #[cfg(test)]
+                        self.long_lookups.set(self.long_lookups.get() + 1);
                         if let Some(kind) = lookup_kind(&mut lookup, &lower[start..stop])? {
                             matches.push((start, stop, kind));
+                            break;
                         }
                     }
+                } else {
+                    #[cfg(test)]
+                    self.long_lookups.set(self.long_lookups.get() + 1);
+                    let mut rows = lookup.query([prefix])?;
+                    let mut longest = None;
+                    let mut empty = true;
+                    while let Some(row) = rows.next()? {
+                        empty = false;
+                        super::check(cancel)?;
+                        let key = row.get_ref(0)?.as_str()?;
+                        if suffix.starts_with(key) {
+                            // A complete UTF-8 prefix ends on a character boundary.
+                            let stop = start + key.len();
+                            if bounded(text, start..stop)
+                                && longest.is_none_or(|(_, end, _)| stop > end)
+                            {
+                                longest =
+                                    Some((start, stop, kind_from_str(row.get_ref(1)?.as_str()?)?));
+                            }
+                        }
+                    }
+                    if empty {
+                        missing_prefix = Some(prefix);
+                    }
+                    matches.extend(longest);
                 }
             }
             matches.sort_by_key(|&(start, end, _)| (start, std::cmp::Reverse(end)));

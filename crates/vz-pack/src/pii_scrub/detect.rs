@@ -7,9 +7,11 @@ use sha2::Sha256;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
-    sync::LazyLock,
+    sync::{atomic::AtomicBool, LazyLock},
 };
 use unicode_normalization::UnicodeNormalization;
+
+static NEVER_CANCEL: AtomicBool = AtomicBool::new(false);
 
 pub type Kind = &'static str;
 pub const EMAIL: Kind = "EMAIL";
@@ -676,11 +678,22 @@ impl Detector {
         readback: bool,
         found: impl FnMut(Kind, &str, &str),
     ) -> String {
+        self.replace_cancellable(text, hint, readback, &NEVER_CANCEL, found)
+    }
+
+    pub fn replace_cancellable(
+        &mut self,
+        text: &str,
+        hint: Option<Kind>,
+        readback: bool,
+        cancel: &AtomicBool,
+        found: impl FnMut(Kind, &str, &str),
+    ) -> String {
         if text.is_ascii() {
-            return self.replace_text(text, text, hint, readback, found);
+            return self.replace_text(text, text, hint, readback, cancel, found);
         }
         let normalized = text.nfc().collect::<String>();
-        self.replace_text(&normalized, &normalized, hint, readback, found)
+        self.replace_text(&normalized, &normalized, hint, readback, cancel, found)
     }
 
     pub fn path_segment(&mut self, segment: &str, readback: bool) -> String {
@@ -688,7 +701,14 @@ impl Detector {
         // A second view gives multi-word names the same spelling as in content.
         let original = self.replace(segment, None, readback, |_, _, _| {});
         let words = original.replace(['_', '-'], " ");
-        self.replace_text(&words, &original, None, readback, |_, _, _| {})
+        self.replace_text(
+            &words,
+            &original,
+            None,
+            readback,
+            &NEVER_CANCEL,
+            |_, _, _| {},
+        )
     }
 
     fn replace_text(
@@ -697,6 +717,7 @@ impl Detector {
         spelling: &str,
         hint: Option<Kind>,
         readback: bool,
+        cancel: &AtomicBool,
         mut found: impl FnMut(Kind, &str, &str),
     ) -> String {
         if self.spill_failed {
@@ -827,7 +848,7 @@ impl Detector {
                 );
             }
         } else if let Some(spill) = self.spill.as_ref().filter(|db| db.has_originals()) {
-            let Ok(matches) = spill.matches(text) else {
+            let Ok(matches) = spill.matches(text, cancel) else {
                 self.spill_failed = true;
                 return String::new();
             };
