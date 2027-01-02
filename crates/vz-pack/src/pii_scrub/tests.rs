@@ -66,6 +66,48 @@ fn pii_scrub_ai_guide_omits_paths_and_validates_json() {
 }
 
 #[test]
+fn pii_scrub_detector_prefilter_boundaries() {
+    let mut detector = Detector::new(&PiiScrubPolicy {
+        mode: Mode::CategoryTags,
+        ..Default::default()
+    })
+    .unwrap();
+    for (input, expected) in [
+        ("::", "[IP]"),
+        ("a:b::c", "[IP]"),
+        ("élise@exemple.fr", "[EMAIL]"),
+        ("name=alice", "name=[PERSON]"),
+        ("city: madrid", "city: [ADDRESS]"),
+        ("thanks\nÉva Öster", "thanks\n[PERSON]"),
+        ("Dr. Éva Öster", "Dr. [PERSON]"),
+        ("Via Roma 4, 00100 Roma", "[ADDRESS]"),
+        ("calle mayor 4", "[ADDRESS]"),
+        ("kerkstraat 4, 1234 ab amsterdam", "[ADDRESS]"),
+        ("4 main street, springfield, il 62701", "[ADDRESS]"),
+        ("１２３４５６７８９", "１２３４５６７８９"),
+        ("[EMAIL] [PERSON_001]", "[EMAIL] [PERSON_001]"),
+    ] {
+        assert_eq!(
+            detector.replace(input, None, false, |_, _, _| {}),
+            expected,
+            "{input}"
+        );
+    }
+    assert_eq!(
+        detector.replace("[EMAIL]", Some(detect::PERSON), false, |_, _, _| {}),
+        "[EMAIL]"
+    );
+    detector.begin_discovery();
+    for value in ["Éva Öster", "éva.öster@example.org", "name=alice"] {
+        detector.replace(value, None, false, |_, _, _| {});
+    }
+    detector.finish_source(true);
+    detector.prepare_matcher().unwrap();
+    assert!(detector.matches("Éva Öster"));
+    assert!(detector.matches("alice"));
+}
+
+#[test]
 fn pii_scrub_checks_identifiers_and_allows_exact_phrases() {
     let policy = PiiScrubPolicy {
         mode: Mode::CategoryTags,

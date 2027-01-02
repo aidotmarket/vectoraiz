@@ -156,6 +156,113 @@ fn catalog_duplicate_names_and_history() {
 }
 
 #[test]
+fn catalog_cached_disk_state_matches_inventory() {
+    let (_temp, home, root) = setup();
+    let file = root.join("file");
+    fs::write(&file, "sample").unwrap();
+    let meta = fs::metadata(&file).unwrap();
+    let size = meta.len();
+    let modified = mtime(&meta);
+    let link = root.join("link");
+    symlink(&file, &link).unwrap();
+    let parent_link = home.join("parent-link");
+    symlink(&root, &parent_link).unwrap();
+    let missing_root = home.join("missing");
+    let missing_file = missing_root.join("file");
+    let mut cache = ParentCache::default();
+    for (base, path, len, time, expected) in [
+        (&root, &file, size, modified, "present"),
+        (&root, &file, size + 1, modified, "possibly_changed"),
+        (&root, &file, size, modified + 1, "possibly_changed"),
+        (&root, &link, size, modified, "unavailable"),
+        (&root, &root, size, modified, "unavailable"),
+        (
+            &root,
+            &parent_link.join("file"),
+            size,
+            modified,
+            "unavailable",
+        ),
+        (
+            &root,
+            &root.join("../source/file"),
+            size,
+            modified,
+            "unavailable",
+        ),
+        (&home, &missing_file, size, modified, "missing"),
+        (&missing_root, &missing_file, size, modified, "unavailable"),
+    ] {
+        assert_eq!(disk_state(base, path, len, time), expected, "{path:?}");
+        assert_eq!(
+            cache.disk_state(base, path, len, time),
+            expected,
+            "{path:?}"
+        );
+    }
+    fs::remove_file(&file).unwrap();
+    assert_eq!(cache.disk_state(&root, &file, size, modified), "missing");
+    fs::create_dir(&file).unwrap();
+    assert_eq!(
+        cache.disk_state(&root, &file, size, modified),
+        "unavailable"
+    );
+}
+
+#[test]
+fn catalog_parent_cache_is_bounded() {
+    let (_temp, home, _) = setup();
+    let mut cache = ParentCache::default();
+    for i in 0..=MAX_OPEN_PARENTS {
+        let parent = home.join(i.to_string());
+        fs::create_dir(&parent).unwrap();
+        let file = parent.join("file");
+        fs::write(&file, "data").unwrap();
+        let meta = fs::metadata(&file).unwrap();
+        assert_eq!(
+            cache.disk_state(&home, &file, meta.len(), mtime(&meta)),
+            "present"
+        );
+        assert!(cache.parents.len() <= MAX_OPEN_PARENTS);
+    }
+}
+
+#[test]
+fn catalog_attention_checks_last_row_and_reopens_parents() {
+    let (_temp, home, source) = setup();
+    fs::write(source.join("one.txt"), "fixture").unwrap();
+    let folder = export(&home, &source, "one");
+    let db = Catalog::open(&home).unwrap();
+    db.db
+        .execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<=1000)
+        INSERT INTO run_files(run_id,source_path,outcome,entity_counts_json,dropped_columns_count,
+        kept_columns_count,kept_columns_coords_json,metadata_stripped,verification_scope,
+        output_path,output_size,output_mtime_ms,output_sha256)
+        SELECT 'one','/source/'||i,'cleaned','{}',0,0,'[]',0,'readback_passed',
+        f.output_path,f.output_size,f.output_mtime_ms,f.output_sha256
+        FROM n JOIN run_files f ON f.id=1;",
+        )
+        .unwrap();
+    let attention = || {
+        db.files(None, Some("needs_attention"), &Page::default())
+            .unwrap()
+    };
+    assert!(attention().is_empty());
+    db.db
+        .execute(
+            "UPDATE run_files SET output_path=?1 WHERE id=1",
+            [folder.join("missing").to_str().unwrap()],
+        )
+        .unwrap();
+    let rows = attention();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["disk_state"], "missing");
+    fs::rename(&folder, home.join("moved")).unwrap();
+    assert_eq!(attention()[0]["disk_state"], "unavailable");
+}
+
+#[test]
 fn catalog_hash_gate_and_disk_states() {
     let (_temp, home, source) = setup();
     fs::write(source.join("one.txt"), "hello world").unwrap();
