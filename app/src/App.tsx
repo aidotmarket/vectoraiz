@@ -171,6 +171,7 @@ function TopBar({ state, control }: { state: AppState; control?: AiControl }) {
 
 function Publish({ state }: { state: AppState }) {
   const {
+    publishDraft,
     listingReason,
     listingPreview,
     estatePreview,
@@ -182,6 +183,17 @@ function Publish({ state }: { state: AppState }) {
   return (
     <section className="view stack publish" aria-label="Published Data">
       <ListingDatasets state={state} />
+      {publishDraft && <section className="card stack" aria-label="Local listing draft">
+        <h2>Local listing draft</h2>
+        <p>This draft stays on your computer. Review it and click to submit it yourself.</p>
+        <dl>
+          <dt>Title</dt><dd>{publishDraft.title}</dd>
+          <dt>Brief</dt><dd>{publishDraft.brief}</dd>
+          <dt>Description</dt><dd>{publishDraft.description}</dd>
+          <dt>Category</dt><dd>{publishDraft.category}</dd>
+          <dt>Tags</dt><dd>{publishDraft.tags}</dd>
+        </dl>
+      </section>}
       <section className="card stack" aria-label="Listing readiness">
         <h2>Before listing on ai.market</h2>
         <ul className="list-disc pl-5">
@@ -218,6 +230,7 @@ function Publish({ state }: { state: AppState }) {
       </section>
       {listingPreview && showListingReview && <ListingReview
         key={state.models?.last_indexed_folder}
+        draft={publishDraft}
         onStaged={(staged) => state.setDraftFolder(staged ? state.models?.last_indexed_folder : undefined)}
       />}
       {estatePreview && showEstateInventory && <EstateInventory />}

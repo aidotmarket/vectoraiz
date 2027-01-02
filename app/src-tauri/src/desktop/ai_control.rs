@@ -24,7 +24,8 @@ use tokio_util::sync::CancellationToken;
 use vz_core::estate_inventory::open_inventory_source;
 use vz_pack::pii_scrub::{
     catalog::{Catalog, Change, Page},
-    handoff, DatasetSummary, PiiScrubPolicy, PiiScrubPreview, ScrubProvenanceReceipt,
+    cleaned_outputs, handoff, DatasetSummary, PiiScrubPolicy, PiiScrubPreview,
+    ScrubProvenanceReceipt,
 };
 
 const MAX_HEADER: usize = 16 * 1024;
@@ -39,6 +40,7 @@ type Reply = Result<Value, (u16, &'static str)>;
 const BAD: (u16, &str) = (400, "invalid_request");
 const UNAUTHORIZED: (u16, &str) = (401, "authorization_required");
 const CONFLICT: (u16, &str) = (409, "busy");
+const UNVERIFIED: (u16, &str) = (409, "unverified_index");
 const MISSING: (u16, &str) = (404, "not_found");
 
 struct Socket {
@@ -266,6 +268,12 @@ impl From<&PiiScrubPreview> for PreviewSummary {
 #[serde(deny_unknown_fields)]
 pub(super) struct Snapshot {
     view: String,
+    #[serde(default)]
+    data_tab: String,
+    #[serde(default)]
+    settings_tab: String,
+    #[serde(default)]
+    publish: PublishState,
     selected_sources: Vec<PathBuf>,
     output_folder: Option<PathBuf>,
     policy: PiiScrubPolicy,
@@ -297,6 +305,134 @@ struct Models {
     ready: bool,
     downloading: bool,
     answer_ready: bool,
+    #[serde(default)]
+    search_model_verified: bool,
+    #[serde(default)]
+    answer_state: String,
+    #[serde(default)]
+    needs_reindex: bool,
+}
+
+#[derive(Deserialize, Serialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
+struct PublishState {
+    listing_preview: bool,
+    estate_preview: bool,
+    reason: String,
+    draft: Option<PublishDraft>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct PublishDraft {
+    title: String,
+    brief: String,
+    description: String,
+    category: String,
+    tags: String,
+}
+
+impl PublishDraft {
+    fn merge(&self, mut fields: serde_json::Map<String, Value>) -> Result<Self, ControlError> {
+        for (key, value) in &mut fields {
+            let max = match key.as_str() {
+                "title" => 255,
+                "brief" => 4000,
+                "description" => 10000,
+                "category" => 200,
+                "tags" => 1000,
+                _ => return Err(BAD),
+            };
+            let text = value.as_str().ok_or(BAD)?;
+            if text.encode_utf16().count() > max {
+                return Err(BAD);
+            }
+            *value = Value::String(text.chars().filter(|&c| !unsafe_text_char(c)).collect());
+        }
+        let mut draft = json!(self);
+        draft.as_object_mut().unwrap().extend(fields);
+        serde_json::from_value(draft).map_err(|_| BAD)
+    }
+}
+
+fn unsafe_text_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+pub(super) fn same_folder(left: &str, right: &str) -> bool {
+    fn normalize(path: &str) -> &str {
+        path.strip_prefix("\\\\?\\")
+            .unwrap_or(path)
+            .trim_end_matches('/')
+    }
+    normalize(left) == normalize(right)
+}
+
+fn verified_output(output: &Value) -> bool {
+    output["exists"] == true
+        && output["verification_scope"] == "readback_passed"
+        && output["kept_columns_count"].as_u64() == Some(0)
+}
+
+impl Snapshot {
+    fn verified_index(&self, outputs: &[Value]) -> bool {
+        self.library
+            .indexed_folder
+            .as_ref()
+            .and_then(|path| path.to_str())
+            .is_some_and(|folder| {
+                outputs.iter().any(|output| {
+                    verified_output(output)
+                        && output["output_folder"]
+                            .as_str()
+                            .is_some_and(|path| same_folder(folder, path))
+                })
+            })
+    }
+
+    fn library_summary(&self, home: &Path, path: &str) -> Reply {
+        let outputs =
+            cleaned_outputs::summary(home).map_err(|_| (500, "cleaned_outputs_unavailable"))?;
+        let verified = self.verified_index(&outputs);
+        let publish = &self.publish;
+        if path == "/v1/publish/readiness" {
+            return Ok(json!({
+                "listing_preview_enabled": publish.listing_preview,
+                "estate_preview_enabled": publish.estate_preview,
+                "reason": publish.reason,
+                "indexed_folder_verified_clean": verified,
+                "cleaned_outputs_count": outputs.len(),
+                "draft": publish.draft,
+                "user_click_required": true,
+                "external_publish_supported": false,
+            }));
+        }
+        let (runs, attention) = Catalog::open(home)
+            .and_then(|db| db.ai_stage_counts())
+            .map_err(|_| (500, "catalog_unavailable"))?;
+        Ok(json!({
+            "raw": {
+                "selected_sources_count": self.selected_sources.len(),
+                "total_files": self.files.as_ref().map_or(0, |files| files.total_files),
+                "total_bytes": self.files.as_ref().map_or(0, |files| files.total_bytes),
+            },
+            "fixed": {
+                "cleaned_outputs_count": outputs.len(),
+                "existing_outputs_count": outputs.iter().filter(|output| output["exists"] == true).count(),
+                "verified_clean_outputs_count": outputs.iter().filter(|output| verified_output(output)).count(),
+                "catalog_runs_count": runs,
+                "needs_attention_recorded_count": attention,
+            },
+            "published": {
+                "indexed_folder_configured": self.library.indexed_folder.is_some(),
+                "indexed_folder_verified_clean": verified,
+                "needs_reindex": self.models.needs_reindex,
+                "listing_preview_enabled": publish.listing_preview,
+                "listing_reason": publish.reason,
+            },
+        }))
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -570,6 +706,21 @@ impl AiControlState {
         }
     }
 
+    async fn read_authorized(
+        &self,
+        bearer: &str,
+        stop: &CancellationToken,
+        read: impl FnOnce() -> Reply + Send + 'static,
+    ) -> Reply {
+        let result = tokio::task::spawn_blocking(read).await;
+        let mut inner = self.0.lock().unwrap();
+        inner.expire();
+        if stop.is_cancelled() || !inner.authorized(bearer) {
+            return Err(UNAUTHORIZED);
+        }
+        result.map_err(|_| (500, "catalog_unavailable"))?
+    }
+
     async fn route(&self, req: Request, stop: &CancellationToken) -> Reply {
         if stop.is_cancelled() {
             return Err(UNAUTHORIZED);
@@ -600,19 +751,43 @@ impl AiControlState {
             // socket revocable throughout the read and check the grant again.
             let request_path = route.to_owned();
             let bearer = req.bearer.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                catalog_request(&home, &agent, &req, &request_path)
-            })
-            .await
-            .map_err(|_| (500, "catalog_unavailable"))?;
-            let mut inner = self.0.lock().unwrap();
-            inner.expire();
-            if stop.is_cancelled() || !inner.authorized(&bearer) {
-                return Err(UNAUTHORIZED);
-            }
-            return result;
+            return self
+                .read_authorized(&bearer, stop, move || {
+                    catalog_request(&home, &agent, &req, &request_path)
+                })
+                .await;
         }
-        let (private, snapshot) = {
+        if req.method == "GET"
+            && matches!(
+                path,
+                "/v1/state" | "/v1/library/stages" | "/v1/publish/readiness"
+            )
+        {
+            let (home, agent, snapshot, activity) = {
+                let mut inner = self.0.lock().unwrap();
+                inner.expire();
+                if stop.is_cancelled() || !inner.authorized(&req.bearer) {
+                    return Err(UNAUTHORIZED);
+                }
+                let (home, agent) = inner.identity()?;
+                (home, agent, inner.snapshot.clone(), inner.activity.clone())
+            };
+            let path = req.path.clone();
+            return self
+                .read_authorized(&req.bearer, stop, move || {
+                    if path != "/v1/state" {
+                        return snapshot.library_summary(&home, &path);
+                    }
+                    let mut state = json!(snapshot);
+                    state["agent_name"] = json!(agent);
+                    state["activity"] = json!(activity);
+                    state["cleaned_outputs"] = json!(cleaned_outputs::summary(&home)
+                        .map_err(|_| (500, "cleaned_outputs_unavailable"))?);
+                    Ok(state)
+                })
+                .await;
+        }
+        let (private, snapshot, home) = {
             let mut inner = self.0.lock().unwrap();
             if stop.is_cancelled() {
                 return Err(UNAUTHORIZED);
@@ -653,20 +828,12 @@ impl AiControlState {
                 return Err(UNAUTHORIZED);
             }
             match (req.method.as_str(), path) {
-                ("GET", "/v1/state") => {
-                    let mut state = json!(inner.snapshot);
-                    state["agent_name"] = json!(inner.auth.as_ref().unwrap().request.agent_name);
-                    state["activity"] = json!(inner.activity);
-                    let home = inner
-                        .socket
-                        .as_ref()
-                        .and_then(|socket| socket.path.parent())
-                        .and_then(Path::parent)
-                        .ok_or(MISSING)?;
-                    let outputs = vz_pack::pii_scrub::cleaned_outputs::summary(home)
-                        .map_err(|_| (500, "cleaned_outputs_unavailable"))?;
-                    state["cleaned_outputs"] = json!(outputs);
-                    return Ok(state);
+                ("GET", "/v1/settings/models") => {
+                    let mut models = json!(inner.snapshot.models);
+                    models["install_guidance"] =
+                        json!("Open Settings -> Install Models to install models.");
+                    models["ai_download_supported"] = json!(false);
+                    return Ok(models);
                 }
                 ("POST", "/v1/disconnect") => {
                     inner.stop();
@@ -678,7 +845,11 @@ impl AiControlState {
             if inner.action.is_some() {
                 return Err(CONFLICT);
             }
-            (inner.private.clone(), inner.snapshot.clone())
+            (
+                inner.private.clone(),
+                inner.snapshot.clone(),
+                inner.identity()?.0,
+            )
         };
         let mut body: serde_json::Map<String, Value> =
             serde_json::from_slice(&req.body).map_err(|_| BAD)?;
@@ -687,7 +858,7 @@ impl AiControlState {
         let payload = match path {
             "/v1/navigate" => {
                 let view = body.remove("view").ok_or(BAD)?;
-                if !body.is_empty() {
+                if body.keys().any(|key| key != "tab") {
                     return Err(BAD);
                 }
                 let view = match view.as_str() {
@@ -699,7 +870,23 @@ impl AiControlState {
                     Some("Settings") => "Settings",
                     _ => return Err(BAD),
                 };
-                json!({"kind":"navigate","view":view})
+                let mut action = json!({"kind":"navigate","view":view});
+                if let Some(tab) = body.remove("tab") {
+                    match (view, tab.as_str()) {
+                        ("Manage Data", Some("Raw" | "Fixed" | "Published"))
+                        | (
+                            "Settings",
+                            Some(
+                                "Install Models"
+                                | "Prerequisites & Connections"
+                                | "General & About",
+                            ),
+                        ) => (),
+                        _ => return Err(BAD),
+                    }
+                    action["tab"] = tab;
+                }
+                action
             }
             "/v1/sources" => {
                 let input: Sources =
@@ -724,13 +911,32 @@ impl AiControlState {
                 handoff::validate_policy(&policy).map_err(|_| BAD)?;
                 json!({"kind":"policy","policy":policy})
             }
-            "/v1/library/search" => {
+            "/v1/publish/draft" => {
+                let draft = snapshot
+                    .publish
+                    .draft
+                    .clone()
+                    .unwrap_or_default()
+                    .merge(body)?;
+                json!({"kind":"publish_draft","draft":draft})
+            }
+            "/v1/search" | "/v1/library/search" => {
                 let query = body.remove("query").ok_or(BAD)?;
                 let query = clean_text(query.as_str().ok_or(BAD)?, 2000)?;
                 if !body.is_empty() {
                     return Err(BAD);
                 }
-                json!({"kind":"search","query":query})
+                let index = snapshot.library.indexed_folder.clone().ok_or(UNVERIFIED)?;
+                let checked = snapshot.clone();
+                self.read_authorized(&req.bearer, stop, move || {
+                    let outputs = cleaned_outputs::summary(&home).map_err(|_| UNVERIFIED)?;
+                    if !checked.verified_index(&outputs) {
+                        return Err(UNVERIFIED);
+                    }
+                    Ok(Value::Null)
+                })
+                .await?;
+                json!({"kind":"search","query":query,"indexed_folder":index})
             }
             "/v1/preview" | "/v1/scrub" | "/v1/library/index" => {
                 if !body.is_empty() {
@@ -758,14 +964,25 @@ impl AiControlState {
             if inner.action.is_some() {
                 return Err(CONFLICT);
             }
+            if payload["kind"] == "search"
+                && inner.snapshot.library.indexed_folder != snapshot.library.indexed_folder
+            {
+                return Err(UNVERIFIED);
+            }
+            if payload["kind"] == "publish_draft"
+                && inner.snapshot.publish.draft != snapshot.publish.draft
+            {
+                return Err(CONFLICT);
+            }
             let id = uuid::Uuid::new_v4().to_string();
             let (home, agent) = inner.identity()?;
             // Allocate the scrub run ID at dispatch so its explanation survives
             // cancellation or a disconnect before the worker starts.
             let scrub = path == "/v1/scrub";
-            let folder = payload["output_folder"]
+            let folder = payload["indexed_folder"]
                 .as_str()
                 .map(Path::new)
+                .or_else(|| payload["output_folder"].as_str().map(Path::new))
                 .or(snapshot.output_folder.as_deref())
                 .unwrap_or(&home);
             let (kind, key) = if scrub {
@@ -833,6 +1050,7 @@ impl AiControlState {
                 "model_unavailable" => "model_unavailable",
                 "index_failed" => "index_failed",
                 "search_failed" => "search_failed",
+                "unverified_index" => "unverified_index",
                 "preview_failed" => "preview_failed",
                 "scrub_failed" => "scrub_failed",
                 _ => "action_failed",
@@ -840,7 +1058,22 @@ impl AiControlState {
             Err((409, code))
         } else {
             match action.payload["kind"].as_str().unwrap() {
-                "navigate" => Ok(json!({"view":snap.view})),
+                "navigate" => {
+                    let mut reply = json!({"view":snap.view});
+                    if action.payload.get("tab").is_some() {
+                        reply["tab"] = json!(if snap.view == "Manage Data" {
+                            &snap.data_tab
+                        } else {
+                            &snap.settings_tab
+                        });
+                    }
+                    Ok(reply)
+                }
+                "publish_draft" => Ok(json!({
+                    "draft": snap.publish.draft,
+                    "user_click_required": true,
+                    "external_publish_supported": false,
+                })),
                 "sources" => Ok(json!({"files":snap.files})),
                 "policy" => Ok(json!({"policy":snap.policy})),
                 "preview" => snap
@@ -858,7 +1091,13 @@ impl AiControlState {
                     })
                     .map(|r| json!(r))
                     .ok_or((409, "verification_failed")),
-                "index" | "search" => result.ok_or((409, "library_operation_failed")),
+                "index" => result.ok_or((409, "library_operation_failed")),
+                "search"
+                    if action.payload["indexed_folder"] != json!(snap.library.indexed_folder) =>
+                {
+                    Err(UNVERIFIED)
+                }
+                "search" => search_reply(result),
                 _ => Err(BAD),
             }
         };
@@ -874,6 +1113,25 @@ struct Annotation {
     target_kind: String,
     target_key: String,
     explanation: String,
+}
+
+fn search_reply(result: Option<Value>) -> Reply {
+    let failed = (409, "search_failed");
+    let report = result.ok_or(failed)?;
+    let hits = report["hits"]
+        .as_array()
+        .ok_or(failed)?
+        .iter()
+        .map(|hit| {
+            let chunk = &hit["chunk"];
+            json!({"chunk": {
+            "chunk_id": chunk["chunk_id"], "doc_id": chunk["doc_id"],
+            "page": chunk["page"], "text": chunk["text"],
+        }, "score": hit["score"]})
+        })
+        .collect::<Vec<_>>();
+    // File names and unavailable document paths are UI-only.
+    Ok(json!({"hits": hits, "unavailable": [], "lexical_degraded": report["lexical_degraded"]}))
 }
 
 fn catalog_request(home: &Path, agent: &str, req: &Request, route: &str) -> Reply {
@@ -955,7 +1213,25 @@ fn catalog_request(home: &Path, agent: &str, req: &Request, route: &str) -> Repl
         }
         _ => return Err(MISSING),
     };
-    result.map_err(|_| BAD)
+    let mut result = result.map_err(|_| BAD)?;
+    // Keep catalog identifiers and recorded status without returning source names.
+    for collection in ["runs", "files", "notes", "tags"] {
+        if let Some(rows) = result.get_mut(collection).and_then(Value::as_array_mut) {
+            for row in rows {
+                let fields = row.as_object_mut().ok_or(BAD)?;
+                for key in ["source_path", "output_path", "source_roots_json"] {
+                    fields.remove(key);
+                }
+                if fields
+                    .get("target_kind")
+                    .is_some_and(|kind| kind == "folder")
+                {
+                    fields.remove("target_key");
+                }
+            }
+        }
+    }
+    Ok(result)
 }
 
 #[derive(Deserialize)]
@@ -971,13 +1247,7 @@ fn clean_text(value: &str, max: usize) -> Result<String, (u16, &'static str)> {
     }
     let text = value
         .chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
-                ' '
-            } else {
-                c
-            }
-        })
+        .map(|c| if unsafe_text_char(c) { ' ' } else { c })
         .collect::<String>()
         .trim()
         .to_owned();
@@ -1222,6 +1492,319 @@ mod tests {
         }
     }
 
+    impl Fixture {
+        fn export(&self, id: &str, keep: bool) -> PathBuf {
+            let input = self.home.join("private.csv");
+            fs::write(&input, "Email\nsecret@example.org\n").unwrap();
+            let output = self.home.join(id);
+            let mut policy = PiiScrubPolicy::default();
+            if keep {
+                policy
+                    .column_actions
+                    .insert("Email".into(), vz_pack::pii_scrub::Action::Keep);
+            }
+            let plan = vz_pack::pii_scrub::preview(&[input], &output, policy, &[]).unwrap();
+            let roots = plan.preview.resolved_source_roots.clone();
+            let receipt = plan.run_catalogued(
+                &self.home,
+                id.into(),
+                None,
+                &Default::default(),
+                &mut |_| {},
+            );
+            assert_eq!(receipt.status, "done");
+            cleaned_outputs::record(&self.home, id, output.clone(), roots, &receipt).unwrap();
+            output
+        }
+
+        async fn action(
+            &self,
+            path: &str,
+            token: &str,
+            body: Value,
+            ack: impl FnOnce(&Value, &mut Snapshot) -> Option<Value>,
+        ) -> Value {
+            let mut changed = self.state.0.lock().unwrap().changed.subscribe();
+            let request = self.call(path, Some(body), token);
+            let finish = async {
+                changed.changed().await.unwrap();
+                let (status, mut snapshot) = {
+                    let inner = self.state.0.lock().unwrap();
+                    (inner.status(), inner.snapshot.clone())
+                };
+                let result = ack(&status["action"], &mut snapshot);
+                self.state
+                    .finish(
+                        status["action_id"].as_str().unwrap(),
+                        snapshot,
+                        result,
+                        None,
+                    )
+                    .unwrap();
+            };
+            let ((code, reply), ()) = tokio::join!(request, finish);
+            assert_eq!(code, 200, "{reply}");
+            reply
+        }
+    }
+
+    #[tokio::test]
+    async fn navigation_validates_tabs_after_normalization() {
+        let f = Fixture::new();
+        let token = f.allow().await;
+        for (view, tab) in [
+            ("Library", "Raw"),
+            ("Manage Data", "Fixed"),
+            ("Manage Data", "Published"),
+            ("Settings", "Install Models"),
+            ("Settings", "Prerequisites & Connections"),
+            ("Settings", "General & About"),
+        ] {
+            let expected = if view == "Library" {
+                "Manage Data"
+            } else {
+                view
+            };
+            let reply = f
+                .action(
+                    "navigate",
+                    &token,
+                    json!({"view":view,"tab":tab,"explanation":"Switch panels"}),
+                    |action, snapshot| {
+                        assert_eq!(
+                            *action,
+                            json!({"kind":"navigate","view":expected,"tab":tab})
+                        );
+                        snapshot.view = expected.into();
+                        if expected == "Settings" {
+                            snapshot.settings_tab = tab.into();
+                        } else {
+                            snapshot.data_tab = tab.into();
+                        }
+                        None
+                    },
+                )
+                .await;
+            assert_eq!(reply, json!({"view":expected,"tab":tab}));
+        }
+        for (view, tab) in [
+            ("Manage Data", json!("Install Models")),
+            ("Settings", json!("Raw")),
+            ("Settings", json!(null)),
+            ("Library", json!("Other")),
+            ("Search", json!("Fixed")),
+            ("Published Data", json!("Published")),
+            ("Home", json!("Raw")),
+        ] {
+            let body = json!({"view":view,"tab":tab,"explanation":"Switch panels"});
+            assert_eq!(
+                f.call("navigate", Some(body), &token).await,
+                (400, json!({"error":"invalid_request"}))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stage_and_readiness_summaries_are_private_and_revocable() {
+        let f = Fixture::new();
+        for path in ["library/stages", "publish/readiness", "settings/models"] {
+            assert_eq!(f.call(path, None, "").await.0, 401);
+        }
+        assert_eq!(
+            f.call("publish/draft", Some(json!({"explanation":"Draft"})), "")
+                .await
+                .0,
+            401
+        );
+        let token = f.allow().await;
+        let clean = f.export("clean", false);
+        f.export("excluded", true);
+        fs::remove_dir_all(f.export("missing", false)).unwrap();
+        {
+            let mut inner = f.state.0.lock().unwrap();
+            let snap = &mut inner.snapshot;
+            snap.selected_sources = vec![f.home.join("private.csv")];
+            snap.files = Some(FileSummary {
+                total_files: 1,
+                total_bytes: 25,
+                truncated: false,
+            });
+            snap.library.indexed_folder = Some(clean);
+            snap.publish = PublishState {
+                listing_preview: true,
+                estate_preview: true,
+                reason: "Review required".into(),
+                draft: None,
+            };
+            snap.models = Models {
+                ready: true,
+                downloading: false,
+                answer_ready: true,
+                search_model_verified: true,
+                answer_state: "ready".into(),
+                needs_reindex: true,
+            };
+        }
+        assert_eq!(
+            f.call("library/stages", None, &token).await,
+            (
+                200,
+                json!({
+                    "raw":{"selected_sources_count":1,"total_files":1,"total_bytes":25},
+                    "fixed":{"cleaned_outputs_count":3,"existing_outputs_count":2,"verified_clean_outputs_count":1,
+                             "catalog_runs_count":3,"needs_attention_recorded_count":1},
+                    "published":{"indexed_folder_configured":true,"indexed_folder_verified_clean":true,
+                                 "needs_reindex":true,"listing_preview_enabled":true,"listing_reason":"Review required"}
+                })
+            )
+        );
+        assert_eq!(
+            f.call("publish/readiness", None, &token).await,
+            (
+                200,
+                json!({
+                    "listing_preview_enabled":true,"estate_preview_enabled":true,"reason":"Review required",
+                    "indexed_folder_verified_clean":true,"cleaned_outputs_count":3,"draft":null,
+                    "user_click_required":true,"external_publish_supported":false
+                })
+            )
+        );
+        let (code, models) = f.call("settings/models", None, &token).await;
+        assert_eq!(code, 200);
+        assert!(models["install_guidance"]
+            .as_str()
+            .unwrap()
+            .contains("Settings -> Install Models"));
+        assert_eq!(
+            models,
+            json!({"ready":true,"downloading":false,"answer_ready":true,"search_model_verified":true,
+            "answer_state":"ready","needs_reindex":true,"ai_download_supported":false,"install_guidance":models["install_guidance"]})
+        );
+        let state = f.state.clone();
+        let result = f
+            .state
+            .read_authorized(&token, &CancellationToken::new(), move || {
+                state.stop();
+                Ok(json!("revoked during read"))
+            })
+            .await;
+        assert_eq!(result, Err(UNAUTHORIZED));
+        assert_eq!(
+            f.state
+                .route(
+                    Request {
+                        method: "GET".into(),
+                        path: "/v1/library/stages".into(),
+                        bearer: token,
+                        body: vec![]
+                    },
+                    &CancellationToken::new()
+                )
+                .await,
+            Err(UNAUTHORIZED)
+        );
+    }
+
+    #[tokio::test]
+    async fn search_aliases_require_an_existing_verified_clean_index() {
+        let f = Fixture::new();
+        let token = f.allow().await;
+        let clean = f.export("clean", false);
+        let excluded = f.export("excluded", true);
+        let missing = f.export("missing", false);
+        fs::remove_dir_all(&missing).unwrap();
+        let body = json!({"query":"reports","explanation":"Find reports"});
+        for path in ["search", "library/search"] {
+            assert_eq!(f.call(path, Some(body.clone()), "").await.0, 401);
+            for folder in [
+                None,
+                Some(f.home.clone()),
+                Some(missing.clone()),
+                Some(excluded.clone()),
+            ] {
+                f.state.0.lock().unwrap().snapshot.library.indexed_folder = folder;
+                assert_eq!(
+                    f.call(path, Some(body.clone()), &token).await,
+                    (409, json!({"error":"unverified_index"}))
+                );
+                assert!(f.state.0.lock().unwrap().action.is_none());
+            }
+            let folder = format!("{}/", clean.display());
+            f.state.0.lock().unwrap().snapshot.library.indexed_folder = Some(folder.clone().into());
+            let chunk = json!({"doc_id":"doc","chunk_id":"chunk","page":1,"text":"Clean hit"});
+            let response = f.action(path, &token, body.clone(), |action, _| {
+                assert_eq!(*action, json!({"kind":"search","query":"reports","indexed_folder":folder}));
+                Some(json!({"hits":[{"chunk":chunk,"score":1,"file_name":"private.csv"}],"unavailable":["private.csv"],"lexical_degraded":false}))
+            }).await;
+            assert_eq!(
+                response,
+                json!({"hits":[{"chunk":chunk,"score":1}],"unavailable":[],"lexical_degraded":false})
+            );
+            assert_eq!(
+                f.state.0.lock().unwrap().activity.back().unwrap(),
+                "Find reports"
+            );
+        }
+        assert!(same_folder(r"\\?\C:/clean/", "C:/clean"));
+        assert!(!verified_output(
+            &json!({"exists":true,"verification_scope":"readback_passed","kept_columns_count":1})
+        ));
+    }
+
+    #[tokio::test]
+    async fn draft_is_sanitized_merged_and_local_only() {
+        let f = Fixture::new();
+        let token = f.allow().await;
+        for body in [
+            json!({"title":"missing explanation"}),
+            json!({"explanation":" "}),
+            json!({"explanation":"x".repeat(501)}),
+            json!({"explanation":"Draft","attestation":true}),
+            json!({"explanation":"Draft","tags":null}),
+        ] {
+            assert_eq!(f.call("publish/draft", Some(body), &token).await.0, 400);
+        }
+        for (field, max) in [
+            ("title", 255),
+            ("brief", 4000),
+            ("description", 10000),
+            ("category", 200),
+            ("tags", 1000),
+        ] {
+            let mut body = json!({"explanation":"Draft"});
+            body[field] = json!("x".repeat(max + 1));
+            assert_eq!(f.call("publish/draft", Some(body), &token).await.0, 400);
+        }
+        let mut expected = json!({"title":"Reports","brief":"Details","description":"","category":"","tags":"2026"});
+        for body in [
+            json!({"title":"Re\u{0}po\u{202e}rts","brief":"Details","tags":"2026","explanation":"Prefill"}),
+            json!({"brief":"","category":"Data\u{200f}","explanation":"Revise"}),
+        ] {
+            if body["explanation"] == "Revise" {
+                expected["brief"] = json!("");
+                expected["category"] = json!("Data");
+            }
+            let reply = f
+                .action("publish/draft", &token, body, |action, snapshot| {
+                    assert_eq!(*action, json!({"kind":"publish_draft","draft":expected}));
+                    snapshot.publish.draft =
+                        Some(serde_json::from_value(action["draft"].clone()).unwrap());
+                    snapshot.view = "Published Data".into();
+                    None
+                })
+                .await;
+            assert_eq!(
+                reply,
+                json!({"draft":expected,"user_click_required":true,"external_publish_supported":false})
+            );
+            assert_eq!(
+                f.call("publish/readiness", None, &token).await.1["draft"],
+                expected
+            );
+        }
+        assert_eq!(f.state.0.lock().unwrap().activity.back().unwrap(), "Revise");
+    }
+
     #[tokio::test]
     async fn catalog_grant_attribution_and_revocation() {
         let f = Fixture::new();
@@ -1258,6 +1841,8 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(files["files"][0]["kept_columns_count"], 1);
         assert!(!files.to_string().contains("secret@example.org"));
+        assert!(!files.to_string().contains("test.csv"));
+        assert!(!runs.to_string().contains("test.csv"));
         assert_eq!(
             f.call("catalog/attention", None, &token).await.1["files"]
                 .as_array()

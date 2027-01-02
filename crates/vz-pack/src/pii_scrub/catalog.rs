@@ -565,7 +565,8 @@ fn absent_state(root: &Path) -> &'static str {
     }
 }
 
-const MAX_OPEN_PARENTS: usize = 256;
+// Leave room for the app and SQLite under macOS's default soft descriptor limit.
+const MAX_OPEN_PARENTS: usize = 32;
 
 #[derive(Default)]
 struct ParentCache {
@@ -647,6 +648,17 @@ const FILES: &str = "SELECT f.*,r.output_dir,r.policy_mode,r.completed_at,r.acto
     FROM run_files f JOIN runs r USING(run_id)";
 
 impl Catalog {
+    /// Recorded issues only. Live file checks belong to the attention view.
+    pub fn ai_stage_counts(&self) -> Result<(u64, u64)> {
+        Ok(self.db.query_row(
+            "SELECT (SELECT count(*) FROM runs),
+                    (SELECT count(*) FROM run_files WHERE outcome <> 'cleaned'
+                     OR kept_columns_count > 0 OR verification_scope <> 'readback_passed')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
     pub fn runs(&self, page: &Page) -> Result<Vec<Value>> {
         let (offset, limit, search) = page.bounds();
         let mut stmt=self.db.prepare("SELECT * FROM runs WHERE ?1='' OR instr(lower(run_id),lower(?1)) OR

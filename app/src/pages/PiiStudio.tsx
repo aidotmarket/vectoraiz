@@ -459,9 +459,16 @@ export function PiiStudio({ state, control, onStart }: {
       }
     }
     async function execute() {
-      if (!action || busyRef.current || state.picker.busy || state.running || state.installing || state.transferBusy) throw new Error("busy");
+      if (!action || busyRef.current || activeAction.current || state.picker.busy || state.running || state.installing || state.transferBusy) throw new Error("busy");
       if (action.kind === "navigate") {
         state.navigate(action.view);
+        if (action.view === "Manage Data" && action.tab) state.setDataTab(action.tab);
+        if (action.view === "Settings" && action.tab) state.setTab(action.tab);
+        return;
+      }
+      if (action.kind === "publish_draft") {
+        state.setPublishDraft(action.draft);
+        state.navigate("Published Data");
         return;
       }
       if (action.kind === "index") {
@@ -487,7 +494,7 @@ export function PiiStudio({ state, control, onStart }: {
       if (action.kind === "search") {
         state.navigate("Search");
         state.setQuery(action.query);
-        const report = await state.searchLibrary(action.query);
+        const report = await state.searchLibrary(action.query, action.indexed_folder);
         if (!report) throw new Error("search_failed");
         return report;
       }
@@ -541,6 +548,14 @@ export function PiiStudio({ state, control, onStart }: {
     const list = state.sources.list;
     const snapshot = {
       view: state.view,
+      data_tab: state.dataTab,
+      settings_tab: state.tab,
+      publish: {
+        listing_preview: state.listingPreview,
+        estate_preview: state.estatePreview,
+        reason: state.listingReason,
+        draft: state.publishDraft ?? null,
+      },
       selected_sources: state.sources.checkedSources,
       output_folder: output || null,
       policy,
@@ -548,7 +563,14 @@ export function PiiStudio({ state, control, onStart }: {
       preview_id: preview && !stale ? preview.preview_id : null,
       receipt: receipt && { ...receiptFields(receipt), error: null },
       library: { indexed_folder: state.models?.last_indexed_folder ?? null, indexing: state.indexing },
-      models: { ready: !!state.models?.ready, downloading: state.transferBusy, answer_ready: state.models?.answer?.state === "ready" },
+      models: {
+        ready: !!state.models?.ready,
+        downloading: state.transferBusy,
+        answer_ready: state.models?.answer?.state === "ready",
+        search_model_verified: !!state.models?.search?.verified,
+        answer_state: state.models?.answer?.state ?? "",
+        needs_reindex: !!state.models?.needs_reindex,
+      },
     };
     if (completion && completion.id === actionId && sent.current !== actionId) {
       sent.current = actionId;
@@ -557,6 +579,7 @@ export function PiiStudio({ state, control, onStart }: {
       void aiControlSyncState(snapshot).catch(() => {});
     }
   }, [control?.enabled, completion, actionId, state.view, sources, state.sources.list, state.sources.unchecked,
+    state.dataTab, state.tab, state.listingPreview, state.estatePreview, state.listingReason, state.publishDraft,
     state.models, state.indexing, state.transferBusy, output, policy, preview, stale, receipt]);
 
   return (

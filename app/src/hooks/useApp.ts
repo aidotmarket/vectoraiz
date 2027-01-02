@@ -391,7 +391,7 @@ export function useApp() {
       setRunning(false);
     }
   }
-  async function searchLibrary(query: string) {
+  async function searchLibrary(query: string, expectedIndexedFolder?: string) {
     setShowFirstRunBrand(false);
     setSearchUnavailable([]);
     setLexicalDegraded(false);
@@ -405,7 +405,7 @@ export function useApp() {
       setAskState("");
     }
     try {
-      const report = await invoke<SearchReport>("pipeline_search", { query });
+      const report = await invoke<SearchReport>("pipeline_search", { query, expectedIndexedFolder });
       setHits(report.hits);
       setSearched(true);
       setSearchUnavailable(report.unavailable);

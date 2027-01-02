@@ -935,10 +935,12 @@ async fn pipeline_search<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     operations: tauri::State<'_, models::Operations>,
     query: String,
+    expected_indexed_folder: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let _timer = vz_core::engine::PhaseTimer::new("pipeline_search_total");
     let guard = operations.acquire()?;
-    desktop_pipeline::require_index(&vz_core::active_index::resolve(&data_root(&app)?))?;
+    let data = data_root(&app)?;
+    desktop_pipeline::require_index(&vz_core::active_index::resolve(&data))?;
     #[cfg(feature = "smoke-test")]
     let hold =
         smoke_test_requested() && HOLD_NEXT_SEARCH.swap(false, std::sync::atomic::Ordering::SeqCst);
@@ -956,6 +958,13 @@ async fn pipeline_search<R: tauri::Runtime>(
     let (root, assets, pins) = pipeline_paths(&app)?;
     tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
         let mut cache = guard;
+        // Bind an AI search to the approved folder while holding the pipeline lock.
+        if let Some(expected) = expected_indexed_folder {
+            let current = vz_core::active_index::last_indexed_folder(&data);
+            if !current.is_some_and(|folder| ai_control::same_folder(&folder, &expected)) {
+                return Err("unverified_index".into());
+            }
+        }
         #[cfg(feature = "smoke-test")]
         if hold {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);

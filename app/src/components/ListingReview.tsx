@@ -1,6 +1,6 @@
 import {EstateAuthority, type EstateMandate, type EstateCustodyEntry} from "./EstateAuthority";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { invoke } from "../lib/native";
+import { invoke, type PublishDraft } from "../lib/native";
 
 interface Current { pack_id: string; generation: string; review_hash: string }
 interface Entry { location: string; kind: string; value: string | null; warning: boolean }
@@ -35,7 +35,11 @@ function ProjectionSummary({summary}: {summary: NonNullable<Source["projection_s
   </details>;
 }
 
-function ListingDraft({ current, artifacts }: { current: Current; artifacts: {artifact: string}[] }) {
+function ListingDraft({ current, artifacts, draft }: {
+  current: Current;
+  artifacts: {artifact: string}[];
+  draft?: PublishDraft;
+}) {
   const [handoff, setHandoff] = useState("");
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState("");
@@ -68,11 +72,11 @@ function ListingDraft({ current, artifacts }: { current: Current; artifacts: {ar
       void prepare(event.currentTarget);
     }} onChange={() => {setHandoff(""); setFeedback("");}}>
       <fieldset className="stack" disabled={busy}>
-        <label>Title<input name="title" required maxLength={255} /></label>
-        <label>Brief<textarea name="brief" maxLength={4000} /></label>
-        <label>Description<textarea name="description" maxLength={10000} /></label>
-        <label>Category<input name="category" maxLength={200} /></label>
-        <label>Tags<input name="tags" maxLength={1000} /></label>
+        <label>Title<input name="title" required maxLength={255} defaultValue={draft?.title} /></label>
+        <label>Brief<textarea name="brief" maxLength={4000} defaultValue={draft?.brief} /></label>
+        <label>Description<textarea name="description" maxLength={10000} defaultValue={draft?.description} /></label>
+        <label>Category<input name="category" maxLength={200} defaultValue={draft?.category} /></label>
+        <label>Tags<input name="tags" maxLength={1000} defaultValue={draft?.tags} /></label>
         <label><input type="checkbox" required />I checked the data provenance and have the rights to list this package.</label>
         <button className="button primary" type="submit">{busy ? "Preparing draft…" : "Prepare listing handoff"}</button>
       </fieldset>
@@ -92,7 +96,7 @@ function ListingDraft({ current, artifacts }: { current: Current; artifacts: {ar
   </section>;
 }
 
-export function ListingReview({ onStaged }: { onStaged: (staged: boolean) => void }) {
+export function ListingReview({ onStaged, draft }: { onStaged: (staged: boolean) => void; draft?: PublishDraft }) {
   const [sources, setSources] = useState<Sources>();
   const [sourceSearch, setSourceSearch] = useState("");
   const [sourcePage, setSourcePage] = useState(0);
@@ -221,7 +225,9 @@ export function ListingReview({ onStaged }: { onStaged: (staged: boolean) => voi
       <button disabled={busy || dirty || !confirmed || !!editing || !!built.review.accepted_review_hash} onClick={() => void accept()}>Accept this exact generation</button>
       {built.review.accepted_review_hash && !dirty && <p>Accepted review: {built.review.accepted_review_hash}</p>}
       {!dirty && built.review.accepted_review_hash === built.current.review_hash && !!built.review.staged_artifacts?.length &&
-        <ListingDraft key={built.current.generation} current={built.current} artifacts={built.review.staged_artifacts} />}
+        // A new draft resets the handoff and requires a fresh manual attestation.
+        <ListingDraft key={JSON.stringify([built.current.generation, draft])} draft={draft}
+          current={built.current} artifacts={built.review.staged_artifacts} />}
     </>}
     <p role="status">{message}</p>
   </section>;

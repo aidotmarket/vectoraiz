@@ -131,12 +131,17 @@ Send Authorization: Bearer TOKEN on each remaining request. Use JSON with Conten
 
 - GET /v1/state returns view, selected sources, file counts, output folder, policy, preview summary, receipt, library and model status, agent and recent activity.
 - POST /v1/navigate with view Prepare Data, Manage Data, Published Data, Search, Connect to My AI or Settings. The legacy aliases Home, Clean data, Library, Ask and AI apps remain accepted.
+  Supply an optional tab for Manage Data (Raw, Fixed or Published) or Settings (Install Models, Prerequisites & Connections or General & About).
 - POST /v1/sources with sources (nonempty array of absolute paths) and optional output_folder (separate empty folder). Use real paths without symlinks. Omitting the output preserves the current choice. Changing sources clears column_actions.
 - POST /v1/policy with any subset of the fields below, e.g. {{"mode":"relational_tokens","locale":"en-GB","explanation":"Keep repeated names linkable across files."}}. Supplied fields replace their previous values.
 - POST /v1/preview with explanation only. Review the dataset counts, column keys, entity counts and warnings with me. Sample values stay in the app. Refresh after changing inputs or policy.
 - POST /v1/scrub with explanation only. Use the current preview to write clean copies and return a provenance receipt. Check zero_leak_readback_passed and remaining_leaks_count.
 - POST /v1/library/index with explanation only. Downloads the search model if needed and indexes the selected folder or files. A replacement index may require my confirmation.
-- POST /v1/library/search with query (up to 2000 characters) and explanation. Search hits can contain original library text. Keep them private.
+- GET /v1/library/stages returns Raw, Fixed and Published summaries. The SQL-only needs_attention_recorded_count covers recorded failures, skips and verification issues including kept columns. Use GET /v1/catalog/attention for live disk status.
+- POST /v1/search (alias /v1/library/search) with query (up to 2000 characters) and explanation requires a verified-clean index. The indexed folder must exist in the cleaned outputs registry with readback_passed and zero kept columns. Otherwise the API returns 409 unverified_index. Keep search hits private.
+- GET /v1/publish/readiness reports preview availability, index verification and the local draft.
+- POST /v1/publish/draft with explanation and any of title, brief, description, category and tags prefills a local draft only. Use an empty string to clear a field. I must personally review the package, click the provenance and rights attestation and click final submission in the UI.
+- GET /v1/settings/models reports read-only model readiness. Open Settings → Install Models to manage installations.
 - POST /v1/disconnect with {{}} to end control.
 
 - GET /v1/catalog/runs, /v1/catalog/files and /v1/catalog/attention accept offset, limit (up to 200) and search. Files also accepts run_id and filter. GET /v1/catalog/history?key=FILE_ID_OR_SHA256 returns local history, notes and tags. Check verification_scope and kept_columns_count for exclusions.
@@ -255,4 +260,28 @@ pub fn load(home: &Path, pasted: Option<&str>) -> Result<Loaded> {
         modified_ms: Some(modified_ms),
         config: Some(config),
     })
+}
+
+#[test]
+fn guide_describes_control_boundaries() {
+    let guide = markdown();
+    for phrase in [
+        "POST /v1/navigate",
+        "optional tab",
+        "Prerequisites & Connections",
+        "GET /v1/library/stages",
+        "SQL-only needs_attention_recorded_count",
+        "POST /v1/search (alias /v1/library/search)",
+        "verified-clean index",
+        "409 unverified_index",
+        "GET /v1/publish/readiness",
+        "POST /v1/publish/draft",
+        "click the provenance and rights attestation",
+        "click final submission in the UI",
+        "GET /v1/settings/models",
+        "read-only model readiness",
+    ] {
+        assert!(guide.contains(phrase), "{phrase}");
+    }
+    assert!(!guide.contains("original library text"));
 }
