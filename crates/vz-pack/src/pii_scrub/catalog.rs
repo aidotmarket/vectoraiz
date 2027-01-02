@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use rustix::fs::{openat, statat, AtFlags, FileType, Mode, OFlags};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{File, Metadata},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -532,26 +532,101 @@ fn row_value(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
 }
 
 fn disk_state(root: &Path, path: &Path, size: u64, modified: i64) -> &'static str {
-    match open_inventory_source(path, false, None).and_then(|f| Ok(f.metadata()?)) {
+    let result = open_inventory_source(path, false, None).and_then(|f| Ok(f.metadata()?));
+    classify_disk_state(root, result, size, modified)
+}
+
+fn classify_disk_state(
+    root: &Path,
+    result: Result<Metadata>,
+    size: u64,
+    modified: i64,
+) -> &'static str {
+    match result {
+        Ok(meta) if !meta.is_file() => "unavailable",
         Ok(meta) if meta.len() == size && mtime(&meta) == modified => "present",
         Ok(_) => "possibly_changed",
-        Err(e)
-            if e.downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-                && open_inventory_source(root, true, None).is_ok() =>
-        {
-            "missing"
-        }
+        Err(e) if not_found(&e) => absent_state(root),
         Err(_) => "unavailable",
     }
 }
 
-fn row_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<&'static str>> {
+fn not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn absent_state(root: &Path) -> &'static str {
+    if open_inventory_source(root, true, None).is_ok() {
+        "missing"
+    } else {
+        "unavailable"
+    }
+}
+
+const MAX_OPEN_PARENTS: usize = 256;
+
+#[derive(Default)]
+struct ParentCache {
+    // A failed parent lookup records only whether an ancestor was absent.
+    // The output root can differ between rows sharing the same parent.
+    parents: HashMap<PathBuf, std::result::Result<File, bool>>,
+}
+
+impl ParentCache {
+    fn disk_state(&mut self, root: &Path, path: &Path, size: u64, modified: i64) -> &'static str {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return disk_state(root, path, size, modified);
+        };
+        if validate_root_path(path).is_err() {
+            return disk_state(root, path, size, modified);
+        }
+        if !self.parents.contains_key(parent) {
+            if self.parents.len() == MAX_OPEN_PARENTS {
+                self.parents.clear();
+            }
+            let opened = open_inventory_source(parent, true, None);
+            if opened.as_ref().is_err_and(fd_exhausted) {
+                self.parents.clear();
+                return disk_state(root, path, size, modified);
+            }
+            self.parents
+                .insert(parent.to_owned(), opened.map_err(|e| not_found(&e)));
+        }
+        let dir = match &self.parents[parent] {
+            Ok(dir) => dir,
+            Err(true) => return absent_state(root),
+            Err(false) => return "unavailable",
+        };
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let result = openat(dir, name, flags, Mode::empty())
+            .map_err(std::io::Error::from)
+            .and_then(|fd| File::from(fd).metadata())
+            .map_err(anyhow::Error::from);
+        if result.as_ref().is_err_and(fd_exhausted) {
+            self.parents.clear();
+            return disk_state(root, path, size, modified);
+        }
+        classify_disk_state(root, result, size, modified)
+    }
+}
+
+fn fd_exhausted(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.raw_os_error() == Some(rustix::io::Errno::MFILE.raw_os_error()))
+}
+
+fn row_state(
+    row: &rusqlite::Row<'_>,
+    state: impl FnOnce(&Path, &Path, u64, i64) -> &'static str,
+) -> rusqlite::Result<Option<&'static str>> {
     let Some(path) = row.get::<_, Option<String>>("output_path")? else {
         return Ok(None);
     };
     let root: String = row.get("output_dir")?;
-    Ok(Some(disk_state(
+    Ok(Some(state(
         Path::new(&root),
         Path::new(&path),
         row.get("output_size")?,
@@ -561,7 +636,7 @@ fn row_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<&'static str>> 
 
 fn file_value(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let mut value = row_value(row)?;
-    if let Some(state) = row_state(row)? {
+    if let Some(state) = row_state(row, disk_state)? {
         value["disk_state"] = json!(state);
     }
     Ok(value)
@@ -628,9 +703,12 @@ impl Catalog {
         };
         let mut stmt=self.db.prepare(&format!("{FILES} WHERE {matching} AND f.verification_scope='readback_passed' ORDER BY f.id DESC"))?;
         let mut rows = stmt.query(params![run, filter, search])?;
+        let mut parents = ParentCache::default();
         while results.len() < limit {
             let Some(row) = rows.next()? else { break };
-            let state = row_state(row)?;
+            let state = row_state(row, |root, path, size, modified| {
+                parents.disk_state(root, path, size, modified)
+            })?;
             if state == Some("present") {
                 continue;
             }

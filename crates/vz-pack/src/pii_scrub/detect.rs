@@ -39,68 +39,113 @@ fn regex(pattern: &str) -> Regex {
     Regex::new(pattern).expect("static PII pattern")
 }
 
-static PATTERNS: LazyLock<Vec<(Kind, Regex)>> = LazyLock::new(|| {
+#[derive(Default)]
+struct TextFlags {
+    has_digit: bool,
+    has_at: bool,
+    has_colon: bool,
+    has_eq: bool,
+    has_dot: bool,
+    has_newline: bool,
+    has_upper: bool,
+}
+
+impl TextFlags {
+    fn scan(text: &str) -> Self {
+        let mut flags = Self::default();
+        for &b in text.as_bytes() {
+            flags.has_digit |= b.is_ascii_digit();
+            flags.has_at |= b == b'@';
+            flags.has_colon |= b == b':';
+            flags.has_eq |= b == b'=';
+            flags.has_dot |= b == b'.';
+            flags.has_newline |= b == b'\n';
+            // Conservatively include every possible Unicode uppercase letter.
+            flags.has_upper |= b.is_ascii_uppercase() || b >= 0x80;
+        }
+        flags
+    }
+
+    fn has_label_separator(&self) -> bool {
+        self.has_colon || self.has_eq
+    }
+}
+
+// Keep each necessary condition alongside its regex, in reservation order.
+type Pattern = (Kind, fn(&TextFlags) -> bool, Regex);
+static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
     vec![
         (
             EMAIL,
+            |flags| flags.has_at,
             regex(
                 r"(?i)[\p{L}0-9.!#$%&'*+/=?^_{|}~-]+@(?:[\p{L}0-9-]+\.)+(?:xn--[a-z0-9-]{1,59}|[\p{L}]{2,63})\b",
             ),
         ),
         (
             IP,
+            |flags| flags.has_colon || (flags.has_digit && flags.has_dot),
             regex(r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b|(?i)(?:[a-f0-9]{0,4}:){2,7}[a-f0-9]{0,4}"),
         ),
         (
             ID,
+            |flags| flags.has_digit,
             regex(
                 r"\b[0-9]{3}[- ][0-9]{2}[- ][0-9]{4}\b|\b[12][ ]?[0-9]{2}[ ]?[0-9]{2}[ ]?(?:[0-9]{2}|2[AB])[ ]?[0-9]{3}[ ]?[0-9]{3}[ ]?[0-9]{2}\b|\b[0-9]{9}\b",
             ),
         ),
         (
             ADDRESS,
+            TextFlags::has_label_separator,
             regex(
                 r"(?im)\b(?:street(?: address)?|address|adresse|straat|postcode|postal code|zip code|zipcode|code postal|city|ville|woonplaats)\s*[:=][ \t]*([^\r\n;|]+)",
             ),
         ),
         (
             ADDRESS,
+            |flags| flags.has_digit,
             regex(
                 r"\bVia[ \t]+(?:[\p{L}\p{M}'’.-]+[ \t]+){1,5}[0-9]{1,5}[a-z]?,[ \t]*[0-9]{5}[ \t]+[\p{L}\p{M} .'-]{2,30}",
             ),
         ),
         (
             ADDRESS,
+            |flags| flags.has_digit,
             regex(
                 r"(?i)\b(?:Calle|Avenida|Avda\.?|Paseo|Plaza|Rua)[ \t]+(?:[\p{L}\p{M}'’.-]+[ \t]+){1,5}[0-9]{1,5}[a-z]?\b(?:,[ \t]*[0-9]{4,5}[ \t]+[\p{L}\p{M} .'-]{2,30})?",
             ),
         ),
         (
             ADDRESS,
+            |flags| flags.has_digit,
             regex(
                 r"(?i)\b(?:[\p{L}\p{M}'’.-]+[ \t]+){0,3}[\p{L}\p{M}'’.-]*(?:straat|laan|weg|plein|gracht|kade|dijk|singel|straße|strasse|str\.?|allee|platz|gasse)[ \t]+[0-9]{1,5}[a-z]?,[ \t]*(?:[1-9][0-9]{3}[ \t]*[a-z]{2}|[0-9]{5})[ \t]+[\p{L}\p{M}.'-]{2,30}(?:,[ \t]*[\p{L}\p{M}.'-]{2,30})?",
             ),
         ),
         (
             ADDRESS,
+            |flags| flags.has_digit,
             regex(
                 r"(?i)\b[0-9]{1,5}[a-z]?[ \t]+(?:[\p{L}\p{M}0-9'’.-]+[ \t]+){0,5}(?:street|st\.?|road|rd\.?|avenue|ave\.?|lane|ln\.?|drive|dr\.?|boulevard|blvd\.?|terrace|court|place|way|close|square|highway|parkway|(?:rue|avenue|boulevard|chemin|quai|place)[ \t]+(?:[\p{L}\p{M}'’.-]+[ \t]+){0,4}[\p{L}\p{M}'’.-]+),[ \t]*(?:[a-z]{1,2}[0-9][a-z0-9]?[ \t]*[0-9][a-z]{2}|[0-9]{5}[ \t]+[\p{L}\p{M} .'-]{2,30}|[\p{L}\p{M} .'-]{2,30},[ \t]*[a-z]{2}[ \t]+[0-9]{5}(?:-[0-9]{4})?)\b",
             ),
         ),
         (
             PERSON,
+            |flags| flags.has_upper,
             regex(
                 r"\b(?:Dr|Mr|Mrs|Ms|Miss|Prof|Herr|Frau|Mme|Mlle|Dhr|Mevr)\.?[ \t]+(\p{Lu}[\p{L}\p{M}'’-]+(?:[ \t]+(?:van|von|der|den|del|de|la|le|du|\p{Lu}[\p{L}\p{M}'’-]+)){1,4})\b",
             ),
         ),
         (
             PERSON,
+            |flags| flags.has_newline && flags.has_upper,
             regex(
                 r"(?i)\b(?:best|regards|kind regards|sincerely|thanks|many thanks|cheers),?[ \t]*\r?\n[ \t]*((?-i:\p{Lu}[\p{L}\p{M}'’-]+(?:[ \t]+\p{Lu}[\p{L}\p{M}'’-]+){1,3}))",
             ),
         ),
         (
             PERSON,
+            TextFlags::has_label_separator,
             regex(
                 r"(?im)\b(?:__)?(?:full[ _-]?name|first[ _-]?name|last[ _-]?name|surname|name|nom|prénom|naam|contact(?: person)?|employee|customer|author|staff|person|coordinator|escalation[^:\r\n]{0,30}contact|billing contact|lead|manager|director|prepared by|signed by|schedule for|attn|attention)(?:\*\*|__)?[ \t]*[:=](?:\*\*|__)?[ \t]*(?:\*\*|__)?([\p{L}\p{M}][\p{L}\p{M}0-9'’ .-]*)",
             ),
@@ -389,6 +434,7 @@ impl Discovery {
 
     fn collect(
         text: &str,
+        has_upper: bool,
         spans: &BTreeMap<usize, (usize, Option<Kind>)>,
         mut add: impl FnMut(Entry) -> Result<()>,
     ) -> Result<()> {
@@ -407,6 +453,10 @@ impl Discovery {
             {
                 add(Entry::Original(value.to_owned(), kind))?;
             }
+        }
+        // Lowercase particles can only connect two uppercase name endpoints.
+        if !has_upper {
+            return Ok(());
         }
         static WORD: LazyLock<Regex> = LazyLock::new(|| {
             regex(r"\b(?:\p{Lu}[\p{L}\p{M}'’-]+|van|von|der|de|del|la|den|du|le)\b")
@@ -748,20 +798,33 @@ impl Detector {
                 reserve(&mut protected, m.range(), None);
             }
         }
-        for m in TOKEN.find_iter(spelling) {
-            reserve(&mut protected, m.range(), None);
-        }
-        let groups = GROUP.find_iter(text).collect::<Vec<_>>();
-        let excluded = nonphones(text, &groups);
-        let phones = phone_candidates(text, hint, &groups, &excluded, &protected);
-        cards(text, &groups, &excluded, &phones, &mut protected);
-        for captures in SSN.captures_iter(text) {
-            let m = captures.get(1).unwrap();
-            if national(m.as_str(), true) {
-                reserve(&mut protected, m.range(), Some(ID));
+        let flags = TextFlags::scan(text);
+        let has_token = spelling.as_bytes().contains(&b'[');
+        if has_token {
+            for m in TOKEN.find_iter(spelling) {
+                reserve(&mut protected, m.range(), None);
             }
         }
-        for (kind, pattern) in PATTERNS.iter() {
+        let mut groups = Vec::new();
+        let mut phones = Vec::new();
+        if flags.has_digit {
+            groups.extend(GROUP.find_iter(text));
+            let excluded = nonphones(text, &groups);
+            phones = phone_candidates(text, hint, &groups, &excluded, &protected);
+            cards(text, &groups, &excluded, &phones, &mut protected);
+            if flags.has_label_separator() {
+                for captures in SSN.captures_iter(text) {
+                    let m = captures.get(1).unwrap();
+                    if national(m.as_str(), true) {
+                        reserve(&mut protected, m.range(), Some(ID));
+                    }
+                }
+            }
+        }
+        for (kind, required, pattern) in PATTERNS.iter() {
+            if !required(&flags) {
+                continue;
+            }
             for captures in pattern.captures_iter(text) {
                 let m = captures.get(1).unwrap_or_else(|| captures.get(0).unwrap());
                 let value = m.as_str().trim_end();
@@ -797,7 +860,9 @@ impl Detector {
                 }
             }
         }
-        numbers(text, &groups, &phones, &mut protected);
+        if flags.has_digit {
+            numbers(text, &groups, &phones, &mut protected);
+        }
         blocks.sort_by_key(|r| r.start);
         let mut merged: Vec<Range<usize>> = Vec::new();
         for range in blocks {
@@ -861,13 +926,15 @@ impl Detector {
             label_spans(text, &mut protected, 0..text.len(), kind);
         }
         if self.pending.is_some() {
-            if Discovery::collect(text, &protected, |entry| self.add(entry)).is_err() {
+            if Discovery::collect(text, flags.has_upper, &protected, |entry| self.add(entry))
+                .is_err()
+            {
                 self.spill_failed = true;
                 return String::new();
             }
             return spelling.to_owned();
         }
-        if readback {
+        if readback && flags.has_digit && has_token {
             // A term token glued to an otherwise ambiguous number can leave a
             // phone identifier behind. Treat the residual as a verification
             // failure without classifying bare IDs in ordinary text as phones.
