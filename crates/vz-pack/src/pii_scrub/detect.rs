@@ -1,3 +1,4 @@
+use super::spill::Spill;
 use super::{Mode, PiiScrubPolicy};
 use anyhow::{ensure, Result};
 use hmac::{Hmac, Mac};
@@ -6,9 +7,11 @@ use sha2::Sha256;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
-    sync::LazyLock,
+    sync::{atomic::AtomicBool, LazyLock},
 };
 use unicode_normalization::UnicodeNormalization;
+
+static NEVER_CANCEL: AtomicBool = AtomicBool::new(false);
 
 pub type Kind = &'static str;
 pub const EMAIL: Kind = "EMAIL";
@@ -312,12 +315,37 @@ fn propagates(value: &str) -> bool {
         )
 }
 
-fn bounded(text: &str, range: Range<usize>) -> bool {
-    let word = |c: char| {
-        c.is_alphanumeric() || c == '_' || unicode_normalization::char::is_combining_mark(c)
-    };
+pub(super) fn word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || unicode_normalization::char::is_combining_mark(c)
+}
+
+pub(super) fn word_ranges(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let mut chars = text.char_indices();
+    std::iter::from_fn(move || {
+        let (start, _) = chars.find(|&(_, c)| word(c))?;
+        let end = chars
+            .find(|&(_, c)| !word(c))
+            .map_or(text.len(), |(i, _)| i);
+        Some(start..end)
+    })
+}
+
+pub(super) fn bounded(text: &str, range: Range<usize>) -> bool {
     !text[..range.start].chars().next_back().is_some_and(word)
         && !text[range.end..].chars().next().is_some_and(word)
+}
+
+pub(super) fn kind_from_str(value: &str) -> rusqlite::Result<Kind> {
+    [EMAIL, PHONE, IBAN, CARD, ID, IP, ADDRESS, PERSON, TERM]
+        .into_iter()
+        .find(|&kind| kind == value)
+        .ok_or(rusqlite::Error::InvalidQuery)
+}
+
+pub(super) enum Entry {
+    Original(String, Kind),
+    Local(String),
+    Name(String),
 }
 
 #[derive(Default)]
@@ -328,20 +356,56 @@ struct Discovery {
 }
 
 impl Discovery {
-    fn collect(&mut self, text: &str, spans: &BTreeMap<usize, (usize, Option<Kind>)>) {
+    fn len(&self) -> usize {
+        self.originals.len() + self.locals.len() + self.names.len()
+    }
+
+    fn insert(&mut self, entry: Entry) {
+        match entry {
+            Entry::Original(value, kind) => {
+                self.originals.entry(value).or_insert(kind);
+            }
+            Entry::Local(k) => {
+                self.locals.insert(k);
+            }
+            Entry::Name(k) => {
+                self.names.insert(k);
+            }
+        }
+    }
+
+    fn migrate(self, spill: &Spill) -> Result<()> {
+        for (value, kind) in self.originals {
+            spill.insert(Entry::Original(value, kind))?;
+        }
+        for k in self.locals {
+            spill.insert(Entry::Local(k))?;
+        }
+        for k in self.names {
+            spill.insert(Entry::Name(k))?;
+        }
+        Ok(())
+    }
+
+    fn collect(
+        text: &str,
+        spans: &BTreeMap<usize, (usize, Option<Kind>)>,
+        mut add: impl FnMut(Entry) -> Result<()>,
+    ) -> Result<()> {
         for (&start, &(end, kind)) in spans {
             let Some(kind) = kind else { continue };
             let value = &text[start..end];
             if kind == EMAIL {
                 if let Some((local, _)) = value.split_once('@') {
-                    self.locals
-                        .insert(local.to_lowercase().replace(['.', '_', '-'], ""));
+                    add(Entry::Local(
+                        local.to_lowercase().replace(['.', '_', '-'], ""),
+                    ))?;
                 }
             }
             if propagates(value)
                 && (!matches!(kind, ADDRESS | PERSON) || value.contains(char::is_alphabetic))
             {
-                self.originals.entry(value.to_owned()).or_insert(kind);
+                add(Entry::Original(value.to_owned(), kind))?;
             }
         }
         static WORD: LazyLock<Regex> = LazyLock::new(|| {
@@ -360,7 +424,7 @@ impl Discovery {
             if word.as_str().starts_with(char::is_uppercase) {
                 for &start in words.iter().rev() {
                     if text[start..].starts_with(char::is_uppercase) {
-                        self.names.insert(text[start..word.end()].to_owned());
+                        add(Entry::Name(text[start..word.end()].to_owned()))?;
                     }
                 }
             }
@@ -370,22 +434,26 @@ impl Discovery {
             words.push(word.start());
             end = word.end();
         }
+        Ok(())
     }
+}
 
-    fn correlated(&self, name: &str) -> bool {
-        let lower = name.to_lowercase();
-        let mut words = lower.split_whitespace();
-        let first = words.next().unwrap();
-        let initial = first.chars().next().unwrap();
-        let rest: Vec<_> = words.collect();
-        let surname = rest.last().unwrap();
-        let initials: String = rest.iter().filter_map(|s| s.chars().next()).collect();
-        self.locals.contains(&format!("{first}{surname}"))
-            || self.locals.contains(&format!("{initial}{surname}"))
-            || self.locals.contains(&format!("{first}{initials}"))
-            || self.locals.contains(&format!("{initial}{initials}"))
-            || self.locals.contains(&format!("{first}{}", rest.concat()))
-    }
+pub(super) fn correlated_with(
+    name: &str,
+    mut has_local: impl FnMut(&str) -> rusqlite::Result<bool>,
+) -> rusqlite::Result<bool> {
+    let lower = name.to_lowercase();
+    let mut words = lower.split_whitespace();
+    let first = words.next().unwrap();
+    let initial = first.chars().next().unwrap();
+    let rest: Vec<_> = words.collect();
+    let surname = rest.last().unwrap();
+    let initials: String = rest.iter().filter_map(|s| s.chars().next()).collect();
+    Ok(has_local(&format!("{first}{surname}"))?
+        || has_local(&format!("{initial}{surname}"))?
+        || has_local(&format!("{first}{initials}"))?
+        || has_local(&format!("{initial}{initials}"))?
+        || has_local(&format!("{first}{}", rest.concat()))?)
 }
 
 pub struct Detector {
@@ -394,6 +462,12 @@ pub struct Detector {
     key: Option<[u8; 32]>,
     numbers: BTreeMap<(Kind, [u8; 32]), usize>,
     next: BTreeMap<Kind, usize>,
+    token_limit: usize,
+    discovery_limit: usize,
+    spill: Option<Spill>,
+    discovery_spilled: bool,
+    numbers_spilled: bool,
+    spill_failed: bool,
     us: bool,
     batch: Discovery,
     pending: Option<Discovery>,
@@ -416,6 +490,12 @@ impl Detector {
             key,
             numbers: BTreeMap::new(),
             next: BTreeMap::new(),
+            token_limit: 100_000,
+            discovery_limit: 50_000,
+            spill: None,
+            discovery_spilled: false,
+            numbers_spilled: false,
+            spill_failed: false,
             batch: Discovery::default(),
             pending: None,
             matcher: None,
@@ -424,14 +504,44 @@ impl Detector {
         })
     }
 
-    fn replacement(&mut self, kind: Kind, value: &str) -> String {
+    #[cfg(test)]
+    pub fn set_limits(&mut self, token_limit: usize, discovery_limit: usize) {
+        assert!(token_limit > 0 && discovery_limit > 0);
+        self.token_limit = token_limit;
+        self.discovery_limit = discovery_limit;
+    }
+
+    #[cfg(test)]
+    pub fn scratch_path(&self) -> Option<&std::path::Path> {
+        self.spill.as_ref().map(Spill::path)
+    }
+
+    // Cell callbacks are infallible. A failed store poisons the detector until
+    // the enclosing pass checks it, before any output can be published.
+    pub fn check_spill(&self) -> Result<()> {
+        ensure!(!self.spill_failed, "PII scratch storage failed");
+        Ok(())
+    }
+
+    fn storage(&mut self) -> Result<&mut Spill> {
+        if self.spill.is_none() {
+            self.spill = Some(Spill::new()?);
+        }
+        Ok(self.spill.as_mut().unwrap())
+    }
+
+    fn replacement(&mut self, kind: Kind, value: &str) -> Result<String> {
         let Some(key) = &self.key else {
-            return format!("[{}]", tag(kind));
+            return Ok(format!("[{}]", tag(kind)));
         };
         let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("fixed key size");
         mac.update(kind.as_bytes());
         mac.update(&[0]);
-        let normalized = value.nfc().collect::<String>().to_lowercase();
+        let normalized = if value.is_ascii() {
+            value.to_ascii_lowercase()
+        } else {
+            value.nfc().collect::<String>().to_lowercase()
+        };
         if matches!(kind, PHONE | CARD | ID | IBAN) {
             mac.update(
                 normalized
@@ -441,41 +551,106 @@ impl Detector {
         } else {
             mac.update(normalized.as_bytes());
         }
-        let number = self
-            .numbers
-            .entry((kind, mac.finalize().into_bytes().into()))
-            .or_insert_with(|| {
-                let next = self.next.entry(kind).or_default();
-                *next += 1;
-                *next
-            });
-        format!("[{}_{:03}]", tag(kind), number)
+        let mac = mac.finalize().into_bytes().into();
+        let number = self.number(kind, mac)?;
+        Ok(format!("[{}_{:03}]", tag(kind), number))
+    }
+
+    fn number(&mut self, kind: Kind, mac: [u8; 32]) -> Result<usize> {
+        if let Some(&number) = self.numbers.get(&(kind, mac)) {
+            return Ok(number);
+        }
+        if self.numbers.len() >= self.token_limit {
+            if !self.numbers_spilled {
+                let numbers = std::mem::take(&mut self.numbers);
+                let spill = self.storage()?;
+                spill.begin_numbers()?;
+                for ((kind, mac), number) in numbers {
+                    spill.insert_number(kind, &mac, number)?;
+                }
+                self.numbers_spilled = true;
+            }
+            self.numbers.clear();
+        }
+        let spill = self.spill.as_ref().filter(|_| self.numbers_spilled);
+        let existing = match spill {
+            Some(db) => db.number(kind, &mac)?,
+            None => None,
+        };
+        let number = if let Some(number) = existing {
+            number
+        } else {
+            let next = self.next.entry(kind).or_default();
+            *next += 1;
+            if let Some(db) = spill {
+                db.insert_number(kind, &mac, *next)?;
+            }
+            *next
+        };
+        self.numbers.insert((kind, mac), number);
+        Ok(number)
     }
 
     pub fn matches(&mut self, value: &str) -> bool {
         let mut detected = false;
         self.replace(value, None, true, |_, _, _| detected = true);
-        detected
+        detected || self.spill_failed
     }
 
     pub fn begin_discovery(&mut self) {
         self.pending = Some(Discovery::default());
+        if self.discovery_spilled && self.spill.as_mut().unwrap().begin_source().is_err() {
+            self.spill_failed = true;
+        }
     }
 
     pub fn finish_source(&mut self, scanned: bool) {
         let source = self.pending.take().unwrap();
-        if scanned {
+        if self.discovery_spilled {
+            if self.spill.as_ref().unwrap().finish_source(scanned).is_err() {
+                self.spill_failed = true;
+            }
+        } else if scanned {
             self.batch.originals.extend(source.originals);
             self.batch.locals.extend(source.locals);
             self.batch.names.extend(source.names);
         }
     }
 
+    fn add(&mut self, entry: Entry) -> Result<()> {
+        if self.discovery_spilled {
+            return self.spill.as_ref().unwrap().insert(entry);
+        }
+        let pending = self.pending.as_mut().unwrap();
+        pending.insert(entry);
+        if self.batch.len() + pending.len() > self.discovery_limit {
+            // Commit the previous sources before opening the current savepoint,
+            // even when a single source crosses the budget mid-cell.
+            let pending = std::mem::take(pending);
+            let batch = std::mem::take(&mut self.batch);
+            let spill = self.storage()?;
+            spill.begin_source()?;
+            batch.migrate(spill)?;
+            spill.finish_source(true)?;
+            spill.begin_source()?;
+            pending.migrate(spill)?;
+            self.discovery_spilled = true;
+        }
+        Ok(())
+    }
+
     pub fn prepare_matcher(&mut self) -> Result<()> {
+        self.check_spill()?;
+        ensure!(self.pending.is_none(), "Unfinished discovery source");
+        if self.discovery_spilled {
+            self.matcher = None;
+            self.kinds.clear();
+            return self.spill.as_mut().unwrap().prepare_matcher();
+        }
         // An address can occur in a later file than the corresponding name.
         // Resolve candidates only after collecting all eligible email headers and cells.
         for name in std::mem::take(&mut self.batch.names) {
-            if self.batch.correlated(&name) {
+            if correlated_with(&name, |k| Ok(self.batch.locals.contains(k)))? {
                 self.batch.originals.entry(name).or_insert(PERSON);
             }
         }
@@ -503,8 +678,22 @@ impl Detector {
         readback: bool,
         found: impl FnMut(Kind, &str, &str),
     ) -> String {
+        self.replace_cancellable(text, hint, readback, &NEVER_CANCEL, found)
+    }
+
+    pub fn replace_cancellable(
+        &mut self,
+        text: &str,
+        hint: Option<Kind>,
+        readback: bool,
+        cancel: &AtomicBool,
+        found: impl FnMut(Kind, &str, &str),
+    ) -> String {
+        if text.is_ascii() {
+            return self.replace_text(text, text, hint, readback, cancel, found);
+        }
         let normalized = text.nfc().collect::<String>();
-        self.replace_text(&normalized, &normalized, hint, readback, found)
+        self.replace_text(&normalized, &normalized, hint, readback, cancel, found)
     }
 
     pub fn path_segment(&mut self, segment: &str, readback: bool) -> String {
@@ -512,7 +701,14 @@ impl Detector {
         // A second view gives multi-word names the same spelling as in content.
         let original = self.replace(segment, None, readback, |_, _, _| {});
         let words = original.replace(['_', '-'], " ");
-        self.replace_text(&words, &original, None, readback, |_, _, _| {})
+        self.replace_text(
+            &words,
+            &original,
+            None,
+            readback,
+            &NEVER_CANCEL,
+            |_, _, _| {},
+        )
     }
 
     fn replace_text(
@@ -521,8 +717,12 @@ impl Detector {
         spelling: &str,
         hint: Option<Kind>,
         readback: bool,
+        cancel: &AtomicBool,
         mut found: impl FnMut(Kind, &str, &str),
     ) -> String {
+        if self.spill_failed {
+            return String::new();
+        }
         // Protected spans act as placeholders without introducing sentinel text
         // that could collide with input or seller terms.
         let mut protected = BTreeMap::new();
@@ -647,13 +847,24 @@ impl Detector {
                     Some(self.kinds[m.pattern().as_usize()]),
                 );
             }
+        } else if let Some(spill) = self.spill.as_ref().filter(|db| db.has_originals()) {
+            let result = spill.visit_matches(text, cancel, |start, end, kind| {
+                reserve(&mut protected, start..end, Some(kind))
+            });
+            if result.is_err() {
+                self.spill_failed = true;
+                return String::new();
+            }
         }
         if let Some(kind) = hint {
             let kind = if kind == SSN_COLUMN { ID } else { kind };
             label_spans(text, &mut protected, 0..text.len(), kind);
         }
-        if let Some(discovery) = &mut self.pending {
-            discovery.collect(text, &protected);
+        if self.pending.is_some() {
+            if Discovery::collect(text, &protected, |entry| self.add(entry)).is_err() {
+                self.spill_failed = true;
+                return String::new();
+            }
             return spelling.to_owned();
         }
         if readback {
@@ -678,7 +889,11 @@ impl Detector {
             let after = if readback {
                 String::new()
             } else {
-                self.replacement(kind, original)
+                let Ok(replacement) = self.replacement(kind, original) else {
+                    self.spill_failed = true;
+                    return String::new();
+                };
+                replacement
             };
             found(kind, original, &after);
             result.push_str(&spelling[cursor..start]);

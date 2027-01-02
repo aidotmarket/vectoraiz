@@ -2269,3 +2269,465 @@ fn pii_scrub_preflight_fails_before_creating_output() {
     assert_eq!(receipt.error.as_deref(), Some("insufficient_disk_space"));
     assert!(!output.exists());
 }
+
+#[test]
+fn pii_scrub_spilled_discovery_matches_memory_and_rolls_back() {
+    let long = "one two three four five six seven eight nine ten eleven twelve thirteen";
+    let mut memory = Detector::new(&anonymous()).unwrap();
+    let mut disk = Detector::new(&anonymous()).unwrap();
+    disk.set_limits(2, 2);
+    for detector in [&mut memory, &mut disk] {
+        let mut source = |scanned, values: &[(&str, Option<Kind>)]| {
+            detector.begin_discovery();
+            for &(value, hint) in values {
+                detector.replace(value, hint, false, |_, _, _| {});
+            }
+            detector.finish_source(scanned);
+        };
+        source(true, &[("Hannah Abbott", None), ("Mira Stone", None)]);
+        source(
+            false,
+            &[
+                ("mstone@example.com", None),
+                ("discarded", Some(detect::PERSON)),
+                ("Ghost Person", None),
+                ("discarded.", Some(detect::ADDRESS)),
+            ],
+        );
+        source(
+            true,
+            &[
+                ("habbott@example.com", None),
+                ("gperson@example.com", None),
+                ("Hannah", Some(detect::PERSON)),
+                ("O'Neil-Smith", Some(detect::PERSON)),
+                ("123 Main St.", Some(detect::ADDRESS)),
+                ("!Delta", Some(detect::ADDRESS)),
+                ("030/12-12-1234", Some(detect::PHONE)),
+                (long, Some(detect::ADDRESS)),
+                ("Renée de la Cruz", Some(detect::PERSON)),
+                ("Alpha", Some(detect::PERSON)),
+                ("alpha", Some(detect::ADDRESS)),
+            ],
+        );
+        source(
+            false,
+            &[
+                ("Hannah", Some(detect::ADDRESS)),
+                ("lost", Some(detect::PERSON)),
+            ],
+        );
+        detector.prepare_matcher().unwrap();
+    }
+    assert!(memory.scratch_path().is_none());
+    assert!(disk.scratch_path().is_some());
+    let mut replace = |value: &str| {
+        let expected = memory.replace(value, None, false, |_, _, _| {});
+        let actual = disk.replace(value, None, false, |_, _, _| {});
+        assert_eq!(actual, expected, "{value}");
+        assert!(!disk.matches(&actual), "{actual}");
+        disk.check_spill().unwrap();
+        actual
+    };
+    assert_eq!(
+        replace("HANNAH ABBOTT / Hannah"),
+        "[PERSON_001] / [PERSON_002]"
+    );
+    assert_eq!(replace("habbott@example.com"), "[EMAIL_001]");
+    assert_eq!(
+        replace("Mira Stone / Ghost Person / discarded / discarded. / lost"),
+        "Mira Stone / Ghost Person / discarded / discarded. / lost"
+    );
+    assert_eq!(
+        replace("O'NEIL-SMITH / 123 Main St. / !Delta"),
+        "[PERSON_003] / [ADDRESS_001] / [ADDRESS_002]"
+    );
+    assert_eq!(replace(long), "[ADDRESS_003]");
+    assert_eq!(replace("alpha"), "[PERSON_004]");
+    for value in [
+        "030/12-12-1234",
+        "Rene\u{301}e de la Cruz",
+        "_Hannah",
+        "Hannah2",
+        "x!Delta",
+        "123 Main St.foo",
+        "Hannah\u{301}",
+        "Hannah Abbottson",
+    ] {
+        replace(value);
+    }
+    assert!(disk.matches("Hannah Abbott"));
+    assert!(disk.matches(long));
+}
+
+#[test]
+fn pii_scrub_spilled_long_originals_after_utf8_match_memory_and_readback() {
+    let cases = [
+        (&["Bob."][..], &["abcé Bob."][..]),
+        (
+            &["J. Smith Jr."],
+            &[
+                "Kundengespräch mit J. Smith Jr. vereinbart",
+                "Termin geändert für J. Smith Jr.",
+                "Besuch bestätigt: J. Smith Jr.",
+            ],
+        ),
+        (&["Smith, J."], &["Zahlung überfällig, Smith, J. anrufen"]),
+        (
+            &["Bob.", "Eve."],
+            &["abcé Bob.", "abc中 Eve.", "abcé Bob. abc中 Eve."],
+        ),
+    ];
+    for (originals, cells) in cases {
+        let mut memory = Detector::new(&anonymous()).unwrap();
+        let mut disk = Detector::new(&anonymous()).unwrap();
+        disk.set_limits(100, 1);
+        for detector in [&mut memory, &mut disk] {
+            detector.begin_discovery();
+            // Force discovery to spill while keeping the long table specific to this case.
+            for &value in std::iter::once(&"seed").chain(originals) {
+                detector.replace(value, Some(detect::PERSON), false, |_, _, _| {});
+            }
+            detector.finish_source(true);
+            detector.prepare_matcher().unwrap();
+        }
+        assert!(memory.scratch_path().is_none());
+        assert!(disk.scratch_path().is_some());
+        for &cell in cells {
+            assert!(memory.matches(cell), "{cell}");
+            assert!(disk.matches(cell), "{cell}");
+            let expected = memory.replace(cell, None, false, |_, _, _| {});
+            let actual = disk.replace(cell, None, false, |_, _, _| {});
+            assert_eq!(actual, expected, "{cell}");
+            assert!(actual.contains("[PERSON_"), "{actual}");
+            for original in originals {
+                assert!(!actual.contains(original), "{actual}");
+            }
+            assert!(!memory.matches(&expected));
+            assert!(!disk.matches(&actual));
+            disk.check_spill().unwrap();
+        }
+    }
+}
+
+#[test]
+fn pii_scrub_spilled_shorter_original_survives_allowlist_overlap() {
+    let policy = PiiScrubPolicy {
+        allowlist_terms: vec!["Smith. public".into()],
+        ..anonymous()
+    };
+    for force_spill in [false, true] {
+        let mut detector = Detector::new(&policy).unwrap();
+        if force_spill {
+            detector.set_limits(100, 1);
+        }
+        detector.begin_discovery();
+        for value in ["Bob.", "Bob. Smith."] {
+            detector.replace(value, Some(detect::PERSON), false, |_, _, _| {});
+        }
+        detector.finish_source(true);
+        detector.prepare_matcher().unwrap();
+        assert_eq!(detector.scratch_path().is_some(), force_spill);
+
+        let actual = detector.replace("Bob. Smith. public", None, false, |_, _, _| {});
+        assert_eq!(actual, "[PERSON_001] Smith. public");
+        assert!(!detector.matches(&actual));
+        assert_eq!(
+            detector.replace("Bob. Smith.", None, false, |_, _, _| {}),
+            "[PERSON_002]"
+        );
+        detector.check_spill().unwrap();
+    }
+}
+
+#[test]
+fn pii_scrub_spilled_shorter_address_survives_phone_overlap() {
+    let line = "12 Main St. one two three four five six seven eight nine ten +31 6 1234 5678";
+    for force_spill in [false, true] {
+        let mut detector = Detector::new(&anonymous()).unwrap();
+        if force_spill {
+            detector.set_limits(100, 1);
+        }
+        detector.begin_discovery();
+        detector.replace("12 Main St.", Some(detect::ADDRESS), false, |_, _, _| {});
+        // The ID hint suppresses phone detection while the address label captures the full line.
+        detector.replace(
+            &format!("address: {line}"),
+            Some(detect::ID),
+            false,
+            |_, _, _| {},
+        );
+        detector.finish_source(true);
+        detector.prepare_matcher().unwrap();
+        assert_eq!(detector.scratch_path().is_some(), force_spill);
+
+        let mut reserved = Vec::new();
+        let actual = detector.replace(line, None, false, |kind, value, _| {
+            reserved.push((kind, value.to_owned()));
+        });
+        assert_eq!(
+            reserved,
+            [
+                (detect::ADDRESS, "12 Main St.".to_owned()),
+                (detect::PHONE, "+31 6 1234 5678".to_owned()),
+            ]
+        );
+        assert_eq!(
+            actual,
+            "[ADDRESS_001] one two three four five six seven eight nine ten [PHONE_001]"
+        );
+        assert!(!detector.matches(&actual));
+        assert_eq!(
+            detector.replace(line, Some(detect::ID), false, |_, _, _| {}),
+            "[ADDRESS_002]"
+        );
+        detector.check_spill().unwrap();
+    }
+}
+
+#[test]
+fn pii_scrub_spilled_overlapping_originals_stop_after_reservation() {
+    let mut detector = Detector::new(&anonymous()).unwrap();
+    detector.set_limits(100, 1);
+    detector.begin_discovery();
+    let mut spill = spill::Spill::new().unwrap();
+    for count in 13..=44 {
+        let value = "ann ".repeat(count).trim_end().to_owned();
+        detector.replace(&value, Some(detect::PERSON), false, |_, _, _| {});
+        spill
+            .insert(detect::Entry::Original(value, detect::PERSON))
+            .unwrap();
+    }
+    // Cover the four words left after 93 full matches with a short original.
+    detector.replace("ann ann ann ann", Some(detect::PERSON), false, |_, _, _| {});
+    detector.finish_source(true);
+    detector.prepare_matcher().unwrap();
+    assert!(detector.scratch_path().is_some());
+
+    let cell = "ann ".repeat(4096);
+    let actual = detector.replace(&cell, None, false, |_, _, _| {});
+    assert_eq!(actual, "[PERSON_001] ".repeat(93) + "[PERSON_002] ");
+    detector.check_spill().unwrap();
+
+    spill.prepare_matcher().unwrap();
+    let mut accepted = 0;
+    spill
+        .visit_matches(&cell, &AtomicBool::new(false), |start, stop, kind| {
+            assert_eq!(kind, detect::PERSON);
+            assert_eq!(stop - start, (4096 - start / 4).min(44) * 4 - 1);
+            accepted += 1;
+            true
+        })
+        .unwrap();
+    assert_eq!(accepted, 4096 - 12);
+    // One cached prefix with 32 lengths, then one key lookup per accepted start.
+    assert_eq!(spill.long_lookups.get(), 32 + accepted);
+}
+
+#[test]
+fn pii_scrub_spilled_dense_prefix_probes_only_distinct_lengths() {
+    let mut spill = spill::Spill::new().unwrap();
+    spill.begin_source().unwrap();
+    for i in 0..50_000 {
+        // Only the 11-byte candidates end just before a space in repeated "ann ".
+        let dots = if i % 33 == 0 { 3 } else { 1 + 4 * (i % 33) };
+        let value = format!("Ann{i:05}{}", ".".repeat(dots));
+        spill
+            .insert(detect::Entry::Original(value, detect::PERSON))
+            .unwrap();
+    }
+    spill.finish_source(true).unwrap();
+    spill.prepare_matcher().unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let cell = "ann ".repeat(16_384);
+    let started = std::time::Instant::now();
+    assert!(spill.matches(&cell, &cancel).unwrap().is_empty());
+    assert_eq!(spill.long_lookups.get(), 33 + 16_384 - 2);
+
+    spill.long_lookups.set(0);
+    let hit = "ann49995...";
+    assert_eq!(
+        spill.matches(hit, &cancel).unwrap(),
+        [(0, hit.len(), detect::PERSON)]
+    );
+    assert_eq!(spill.long_lookups.get(), 33 + 1);
+    let elapsed = started.elapsed();
+    assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+}
+
+#[test]
+fn pii_scrub_spilled_sparse_lengths_bound_lookups_and_allow_cancellation() {
+    let mut spill = spill::Spill::new().unwrap();
+    let cell = "!".repeat(65_536);
+    for value in ["Bob.".to_owned(), format!("Bob{}", "!".repeat(65_533))] {
+        spill
+            .insert(detect::Entry::Original(value, detect::PERSON))
+            .unwrap();
+    }
+    spill.prepare_matcher().unwrap();
+    let cancel = AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    assert!(spill.matches(&cell, &cancel).unwrap().is_empty());
+    let elapsed = started.elapsed();
+    assert_eq!(spill.long_lookups.get(), 1);
+    assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+    cancel.store(true, Ordering::Release);
+    assert!(spill.matches(&cell, &cancel).is_err());
+    assert_eq!(spill.long_lookups.get(), 1);
+
+    let mut detector = Detector::new(&anonymous()).unwrap();
+    detector.set_limits(100, 1);
+    detector.begin_discovery();
+    for value in ["seed", "Bob."] {
+        detector.replace(value, Some(detect::PERSON), false, |_, _, _| {});
+    }
+    detector.finish_source(true);
+    detector.prepare_matcher().unwrap();
+    let (_dir, input, output) = fixture();
+    fs::write(input.join("records.txt"), "abcé Bob.").unwrap();
+    let plan = preview(&[input], &output, anonymous(), &[]).unwrap();
+    let source = &plan.scope.sources[0];
+    let mut pass = Pass::new(&mut detector, &plan.policy, source, &cancel, 0);
+    assert!(pass.text("abcé Bob.", "body", None, None).is_empty());
+    assert_eq!(pass.check_spill().unwrap_err().to_string(), "Cancelled");
+}
+
+#[test]
+fn pii_scrub_spilled_many_lengths_use_byte_prefix_and_longest_bounded_match() {
+    let mut spill = spill::Spill::new().unwrap();
+    for len in 1..=33 {
+        let value = format!("ééa{}", ".".repeat(len));
+        spill
+            .insert(detect::Entry::Original(value, detect::PERSON))
+            .unwrap();
+    }
+    spill.begin_source().unwrap();
+    spill
+        .insert(detect::Entry::Original(
+            format!("ééa{}", ".".repeat(34)),
+            detect::PERSON,
+        ))
+        .unwrap();
+    spill.finish_source(false).unwrap();
+    spill.prepare_matcher().unwrap();
+    let text = "abcé ééA...x";
+    let matches = spill.matches(text, &AtomicBool::new(false)).unwrap();
+    let start = text.find("éé").unwrap();
+    let expected = [
+        (start, text.len() - 2, detect::PERSON),
+        (start, text.len() - 3, detect::PERSON),
+    ];
+    assert_eq!(matches, expected);
+    // One absent prefix, 33 lengths, two hits and one miss ending at the cell boundary.
+    assert_eq!(spill.long_lookups.get(), 1 + 33 + 3);
+
+    spill
+        .insert(detect::Entry::Original("A.".into(), detect::PERSON))
+        .unwrap();
+    spill.prepare_matcher().unwrap();
+    spill.long_lookups.set(0);
+    let matches = spill.matches(text, &AtomicBool::new(false)).unwrap();
+    assert_eq!(matches, expected);
+    // The shorter minimum also admits "..x" (absent prefix) and ".x" (short key miss).
+    assert_eq!(spill.long_lookups.get(), 1 + 33 + 3 + 1 + 1);
+
+    spill.long_lookups.set(0);
+    assert_eq!(
+        spill.matches("A.", &AtomicBool::new(false)).unwrap(),
+        [(0, 2, detect::PERSON)]
+    );
+    assert_eq!(spill.long_lookups.get(), 1);
+}
+
+#[test]
+fn pii_scrub_spill_accepts_symlinked_temp_root_and_cleans_up() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let root = tempfile::tempdir().unwrap();
+    let real = root.path().join("real");
+    fs::create_dir(&real).unwrap();
+    let link = root.path().join("link");
+    symlink(&real, &link).unwrap();
+    let spill = spill::Spill::new_in(&link).unwrap();
+    let dir = spill.path().to_owned();
+    assert_eq!(dir.parent().unwrap(), real.canonicalize().unwrap());
+    assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    let file = dir.join("scratch.sqlite");
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    drop(spill);
+    assert!(!dir.exists());
+}
+
+#[test]
+fn pii_scrub_spilled_numbers_keep_sequence_and_remove_private_scratch() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut memory = Detector::new(&anonymous()).unwrap();
+    let mut disk = Detector::new(&anonymous()).unwrap();
+    disk.set_limits(2, 2);
+    for (index, number) in (1..=15).chain([1, 3, 2, 15, 7, 16, 1]).enumerate() {
+        assert_eq!(disk.scratch_path().is_some(), index > 2);
+        let value = format!("person{number}");
+        for detector in [&mut memory, &mut disk] {
+            let actual = detector.replace(&value, Some(detect::PERSON), false, |_, _, _| {});
+            assert_eq!(actual, format!("[PERSON_{number:03}]"));
+            assert!(!detector.matches(&actual));
+            detector.check_spill().unwrap();
+        }
+        assert!(memory.scratch_path().is_none());
+        if number == 3 {
+            assert!(disk.scratch_path().is_some());
+        }
+    }
+    let dir = disk.scratch_path().unwrap().to_owned();
+    assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    let file = dir.join("scratch.sqlite");
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    drop(disk);
+    assert!(!dir.exists());
+}
+
+#[test]
+fn pii_scrub_retried_interrupted_write_allows_later_skip() {
+    use std::io::{self, Write};
+    struct InterruptOnce(fs::File, bool);
+    impl Write for InterruptOnce {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if !std::mem::replace(&mut self.1, true) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+    let (_dir, input, output) = fixture();
+    fs::write(input.join("a.txt"), "clean").unwrap();
+    let plan = preview(&[input], &output, anonymous(), &[]).unwrap();
+    let mut detector = Detector::new(&plan.policy).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut dir = job::Directory::open(&output).unwrap();
+    let pass = Pass::new(
+        &mut detector,
+        &plan.policy,
+        &plan.scope.sources[0],
+        &cancel,
+        0,
+    );
+    let mut record = catalog::FileRecord::default();
+    let result = dir.stage_with_output(
+        0,
+        pass,
+        &mut record,
+        |file| InterruptOnce(file, false),
+        |_, output| {
+            output.write_all(b"retried")?;
+            assert_eq!(output.size, 7);
+            anyhow::bail!("malformed input")
+        },
+    );
+    assert!(result.unwrap().is_none());
+    assert!(record.reason.is_some());
+    assert_eq!(fs::read_dir(output).unwrap().count(), 0);
+}
