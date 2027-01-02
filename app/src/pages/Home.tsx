@@ -56,7 +56,7 @@ export function Home({ state }: { state: AppState }) {
       label: "Download search model",
       Icon: Download,
       done: models?.ready,
-      action: models?.ready || modelError ? () => navigate("Settings", undefined, "Models") : downloadSearch,
+      action: models?.ready || modelError ? () => navigate("Settings", undefined, "Install Models") : downloadSearch,
       disabled: transferBusy || installing || (!models && !modelError),
       hint: models?.ready
         ? "Ready"
@@ -84,9 +84,9 @@ export function Home({ state }: { state: AppState }) {
             : "Choose a folder",
     },
     {
-      label: "Ask your library",
+      label: "Search indexed data",
       Icon: Search,
-      action: () => navigate("Ask", "#question"),
+      action: () => navigate("Search", "#question"),
       hint: !models?.ready
         ? "Download the search model first"
         : !folder
@@ -96,26 +96,24 @@ export function Home({ state }: { state: AppState }) {
             : "Search or ask",
     },
     {
-      label: "Clean data",
+      label: "Clean personal data",
       Icon: ShieldCheck,
-      action: () => navigate("Clean data"),
+      action: () => navigate("Prepare Data", "#scrub-heading"),
       hint: "Preview and remove personal data",
     },
     {
-      label: "Publish",
+      label: "Published Data",
       Icon: Store,
-      action: () => (listingPreview ? navigate("Publish") : navigate("Settings", undefined, "About")),
-      hint: listingPreview ? "Review your listing" : "Check availability",
+      action: () => navigate("Published Data"),
+      hint: listingPreview ? "Review your listing" : "Check listing readiness",
     },
   ];
   return (
-    <section className="view home" aria-label="Home">
-      <header>
-        <h2 className="page-heading">Your library</h2>
+    <section className="home" aria-label="Data selection">
+      <header className="stack">
+        <h2 className="page-heading">Import and prepare data</h2>
         <p className="muted">
-          {folder
-            ? "Search your documents or update the folder in your library."
-            : "Choose a folder to make your documents searchable."}
+          Choose files or folders to clean, index and search.
         </p>
       </header>
       <div className="stats">
@@ -151,9 +149,9 @@ export function Home({ state }: { state: AppState }) {
         <section className="card stack next">
           <h2>Next steps</h2>
           <ul>
-            {steps.map(({ label, Icon, action, hint, done, disabled }) => (
+            {steps.map(({ label, Icon, action, hint, done, disabled: stepDisabled }) => (
               <li key={label}>
-                <button onClick={action} disabled={disabled || installing}>
+                <button onClick={action} disabled={!!state.scrubBusy || stepDisabled || installing}>
                   <span className="step-icon">
                     <Icon />
                   </span>

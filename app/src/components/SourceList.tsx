@@ -11,7 +11,7 @@ function size(bytes: number) {
   return bytes.toLocaleString(undefined, { maximumFractionDigits: 1 }) + " " + units[unit];
 }
 
-export function SourceList({ sources }: { sources: Sources }) {
+export function SourceList({ sources, disabled }: { sources: Sources; disabled?: boolean }) {
   const { selectedSources, list, count, bytes, unchecked, toggle, error } = sources;
   if (!selectedSources.length) return null;
   if (error) return <p role="alert">Could not list files. {error}</p>;
@@ -27,7 +27,7 @@ export function SourceList({ sources }: { sources: Sources }) {
         {list.files.map((file) => (
           <li key={file.path}>
             <label>
-              <input type="checkbox" checked={!unchecked.includes(file.path)} onChange={() => toggle(file.path)} />
+              <input type="checkbox" disabled={disabled} checked={!unchecked.includes(file.path)} onChange={() => toggle(file.path)} />
               <span>{file.relative_path}</span>
             </label>
             <span className="chip">{file.kind}</span>

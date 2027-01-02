@@ -1,6 +1,11 @@
 import type { KeyboardEvent, ReactNode } from "react";
 
-export const tabs = ["Answers", "Models", "Updates", "About"] as const;
+export const tabs = ["Install Models", "Prerequisites & Connections", "General & About"] as const;
+export const tabIds = {
+  "Install Models": "install-models",
+  "Prerequisites & Connections": "prerequisites-connections",
+  "General & About": "general-about",
+};
 export type Tab = (typeof tabs)[number];
 
 export function Tabs({
@@ -12,7 +17,7 @@ export function Tabs({
   select: (tab: Tab) => void;
   disabled: boolean;
 }) {
-  return <TabList label="Settings" items={tabs} active={active} select={select} disabled={disabled} />;
+  return <TabList label="Settings" items={tabs} idFor={(tab) => tabIds[tab]} active={active} select={select} disabled={disabled} />;
 }
 
 export function TabList<T extends string>({

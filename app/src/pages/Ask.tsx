@@ -24,7 +24,6 @@ export function Ask({ state }: { state: AppState }) {
     askState,
     choosePath,
     openSetup,
-    navigate,
     folder,
     requestIndexFolder,
     answer,
@@ -43,9 +42,9 @@ export function Ask({ state }: { state: AppState }) {
   } = state;
   const disabled = pipelineDisabled || models?.needs_reindex || !query.trim();
   return (
-    <section className="view stack ask" aria-label="Ask your library">
+    <section className="view stack ask" aria-label="Search">
       <header>
-        <h2 className="page-heading">Ask your library</h2>
+        <h2 className="page-heading">Search indexed data</h2>
         {models?.last_indexed_folder && (
           <p className="muted library-summary">
             <FolderOpen />
@@ -91,8 +90,8 @@ export function Ask({ state }: { state: AppState }) {
         <div className="notice empty-library">
           <FolderOpen />
           Index a folder to search your documents.
-          <button className="button" onClick={() => navigate("Library", "#pick-folder")}>
-            Open library
+          <button className="button" onClick={() => state.viewRawSources("#pick-folder")}>
+            Choose a folder
           </button>
         </div>
       )}
@@ -136,7 +135,7 @@ export function Ask({ state }: { state: AppState }) {
             className={buttonStyle}
             disabled={pipelineDisabled}
             onClick={() => {
-              navigate("Library", folder.trim() ? "#index-feedback" : "#pick-folder");
+              state.viewRawSources(folder.trim() ? "#index-feedback" : "#pick-folder");
               if (folder.trim()) requestIndexFolder();
             }}
           >

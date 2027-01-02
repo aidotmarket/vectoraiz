@@ -3,6 +3,7 @@ import { invoke } from "../lib/native";
 import type { View } from "../lib/desktop";
 
 export function usePublishing(view: View) {
+  const [draftFolder, setDraftFolder] = useState<string>();
   const [listingReason, setListingReason] = useState(
     "Listing availability could not be checked. Try reopening Settings.",
   );
@@ -54,6 +55,8 @@ export function usePublishing(view: View) {
     };
   }, [view]);
   return {
+    draftFolder,
+    setDraftFolder,
     listingReason,
     listingTestSwitch,
     listingPreview,

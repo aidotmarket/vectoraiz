@@ -34,18 +34,18 @@ export function CleanedOutputActions({ state, batch, receipt = false }: {
 
   return <>
     {receipt && <button className="button" onClick={() => state.viewCleanedOutput(batch.id)}>
-      View cleaned files in Library →
+      View cleaned files in Manage Data →
     </button>}
     <RevealOutput state={state} batch={batch} />
     <button className="button primary" disabled={disabled}
       onClick={() => state.indexCleanedOutput(batch, receipt && state.listingPreview)}>
       {receipt
-        ? state.listingPreview ? "Index & prepare for Publish →" : "Index cleaned files →"
+        ? state.listingPreview ? "Index & prepare for ai.market →" : "Index cleaned files →"
         : state.models?.ready ? "Index cleaned output" : "Download search model & index cleaned output"}
     </button>
     {!receipt && state.listingPreview && <button className="button" disabled={disabled}
-      onClick={() => indexed ? state.navigate("Publish") : state.indexCleanedOutput(batch, true)}>
-      {indexed ? "Publish to ai.market →" : "Index & prepare for Market →"}
+      onClick={() => indexed ? state.openListingReview() : state.indexCleanedOutput(batch, true)}>
+      {indexed ? "Prepare for ai.market →" : "Index & prepare for Market →"}
     </button>}
   </>;
 }

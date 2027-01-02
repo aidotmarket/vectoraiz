@@ -4,7 +4,7 @@ import { invoke } from "../lib/native";
 
 interface Current { pack_id: string; generation: string; review_hash: string }
 interface Entry { location: string; kind: string; value: string | null; warning: boolean }
-interface Review { metadata_inventory: Entry[]; projection_inventory?: Entry[]; warnings: string[]; exclusions: string[]; accepted_review_hash: string | null }
+interface Review { staged_artifacts?: {artifact: string}[]; metadata_inventory: Entry[]; projection_inventory?: Entry[]; warnings: string[]; exclusions: string[]; accepted_review_hash: string | null }
 interface Source { source: string; artifact: string; format: string; supported: boolean; refusal?: string | null; projection_summary?: {mandatory_drops: Record<string, number>; hidden_locations: string[]; included_pdf_segments?: {invisible: number; off_page: number}; warning?: string} }
 interface Sources { pack_id: string; sources: Source[]; protected_columns: string[] }
 interface Built { current: Current; review: Review; source_mapping?: Record<string, string> }
@@ -35,7 +35,64 @@ function ProjectionSummary({summary}: {summary: NonNullable<Source["projection_s
   </details>;
 }
 
-export function ListingReview() {
+function ListingDraft({ current, artifacts }: { current: Current; artifacts: {artifact: string}[] }) {
+  const [handoff, setHandoff] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState("");
+  async function prepare(form: HTMLFormElement) {
+    const draft = Object.fromEntries(new FormData(form));
+    setBusy(true);
+    setFeedback("");
+    setHandoff("");
+    try {
+      const result = await invoke<{handoff: string}>("get_listing_handoff", {
+        current,
+        request: {
+          draft,
+          target: {type: "gateway", names: artifacts.map(file => file.artifact.slice(file.artifact.lastIndexOf("/") + 1))},
+        },
+      });
+      setHandoff(result.handoff);
+    } catch (cause) {
+      setFeedback(failure(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <section className="stack" aria-label="ai.market draft">
+    <h3>Prepare an ai.market draft</h3>
+    <p>Use this handoff with the matching package in your paired Gateway. The draft stays local until you submit it on ai.market.</p>
+    <form className="stack" onSubmit={event => {
+      event.preventDefault();
+      void prepare(event.currentTarget);
+    }} onChange={() => {setHandoff(""); setFeedback("");}}>
+      <fieldset className="stack" disabled={busy}>
+        <label>Title<input name="title" required maxLength={255} /></label>
+        <label>Brief<textarea name="brief" maxLength={4000} /></label>
+        <label>Description<textarea name="description" maxLength={10000} /></label>
+        <label>Category<input name="category" maxLength={200} /></label>
+        <label>Tags<input name="tags" maxLength={1000} /></label>
+        <label><input type="checkbox" required />I checked the data provenance and have the rights to list this package.</label>
+        <button className="button primary" type="submit">{busy ? "Preparing draft…" : "Prepare listing handoff"}</button>
+      </fieldset>
+    </form>
+    {handoff && <>
+      <textarea aria-label="Listing handoff" readOnly value={handoff} />
+      <button className="button" onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(handoff);
+          setFeedback("Handoff copied.");
+        } catch {
+          setFeedback("Select the handoff above to copy it manually.");
+        }
+      }}>Copy listing handoff</button>
+    </>}
+    {feedback && <p role="status">{feedback}</p>}
+  </section>;
+}
+
+export function ListingReview({ onStaged }: { onStaged: (staged: boolean) => void }) {
   const [sources, setSources] = useState<Sources>();
   const [sourceSearch, setSourceSearch] = useState("");
   const [sourcePage, setSourcePage] = useState(0);
@@ -68,6 +125,7 @@ export function ListingReview() {
   useEffect(() => { alive.current = true; void load(); return () => { alive.current = false; }; }, []);
 
   function changed() {
+    onStaged(false);
     mutation.current++; setDirty(true); setConfirmed(false); setMessage("Changes need a new preview. Previous acceptance is invalidated.");
     if (built && !dirty) {
       invalidation.current = invoke("listing_invalidate", {current: built.current}).catch(cause => {
@@ -83,8 +141,9 @@ export function ListingReview() {
       await invalidation.current;
       const result = await invoke<Built>("listing_rebuild", {packId: sources.pack_id, changes: {edits, exclusions: excluded, identity_terms: terms.split(/\r?\n/).map(term => term.trim()).filter(Boolean), origin: built?.current ?? null, include_hidden: includeHidden}});
       if (!alive.current || version !== mutation.current) return;
+      onStaged(true);
       setBuilt(result); setDirty(false); setPage(0); setWarningPage(0); setSearch(""); setMessage("Preview rebuilt from delivered bytes. Review the full inventory before accepting.");
-    } catch (cause) { if (alive.current) {setDirty(true); setError(failure(cause));} }
+    } catch (cause) { if (alive.current) {onStaged(false); setDirty(true); setError(failure(cause));} }
     finally { if (alive.current) setBusy(false); }
   }
   async function accept() {
@@ -94,7 +153,7 @@ export function ListingReview() {
     try {
       const review = await invoke<Review>("listing_review", {current: built.current, accept: true});
       if (alive.current && version === mutation.current) { setBuilt({...built, review}); setMessage("This exact generation is accepted for transfer. Destination checks still apply."); }
-    } catch (cause) { if (alive.current) { setDirty(true); setConfirmed(false); setError(failure(cause)); } }
+    } catch (cause) { if (alive.current) { onStaged(false); setDirty(true); setConfirmed(false); setError(failure(cause)); } }
     finally { if (alive.current) setBusy(false); }
   }
   const needle = search.toLocaleLowerCase();
@@ -156,6 +215,8 @@ export function ListingReview() {
       <label><input type="checkbox" checked={confirmed} disabled={busy || dirty || !!editing} onChange={event => setConfirmed(event.target.checked)} />I reviewed the complete purchaser inventory and accept its warnings and unknown values.</label>
       <button disabled={busy || dirty || !confirmed || !!editing || !!built.review.accepted_review_hash} onClick={() => void accept()}>Accept this exact generation</button>
       {built.review.accepted_review_hash && !dirty && <p>Accepted review: {built.review.accepted_review_hash}</p>}
+      {!dirty && built.review.accepted_review_hash === built.current.review_hash && !!built.review.staged_artifacts?.length &&
+        <ListingDraft key={built.current.generation} current={built.current} artifacts={built.review.staged_artifacts} />}
     </>}
     <p role="status">{message}</p>
   </section>;

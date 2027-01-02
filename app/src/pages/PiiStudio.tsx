@@ -1,17 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Upload } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Home } from "./Home";
+import { AiApps } from "../AiApps";
 import type { AppState } from "../hooks/useApp";
 import { VerificationBadge } from "../components/CatalogStatus";
 import { CleanedOutputActions } from "../components/CleanedOutputActions";
 import { AiHandoff } from "../components/AiHandoff";
 import { PolicyReference } from "../components/PolicyReference";
-import { SourceList } from "../components/SourceList";
 import { EstateInventory } from "../components/EstateInventory";
 import { TabList } from "../components/ui/Tabs";
 import {
-  aiControlStart, aiControlSyncState, aiControlActionResult, piiListSources,
-  type AiControl, type AiStart, type AiConfig,
-  onDrop, onPreviewStarted, onScrubProgress, pickPaths, resolvePaths,
+  aiControlSyncState, aiControlActionResult, piiListSources,
+  type AiControl, type AiConfig,
+  onPreviewStarted, onScrubProgress, pickPaths,
   piiScrubCancel, piiScrubPreview, piiScrubReceipt, piiScrubRun,
   type ColumnAction, type PiiScrubPolicy, type PiiScrubPreview,
   type ScrubProgress, type ScrubProvenanceReceipt,
@@ -180,7 +180,7 @@ function Receipt({ receipt, state, batchId }: {
       <div className="actions">
         <button className="button" onClick={copy}>Copy Receipt JSON</button>
         <button className="button" onClick={() => state.viewCatalogRun(receipt.catalog_warning ? undefined : batchId)}>
-          View results in Library →
+          View results in Manage Data →
         </button>
         {verified && batch?.exists && <CleanedOutputActions state={state} batch={batch} receipt />}
         {verified && batchId && !batch?.exists && <p role="alert">
@@ -250,11 +250,9 @@ export function PiiStudio({ state, control, onStart }: {
   onStart: (control: AiControl) => void;
 }) {
   const { cleanAvailable, selectedSources: sources, setSelectedSources: setSources } = state;
-  const [estate, setEstate] = useState(false);
+  const { estate, setEstate, scrubBusy: busy, setScrubBusy: setBusy } = state;
   const [output, setOutput] = useState("");
-  const [guide, setGuide] = useState<AiStart>();
   const [loaded, setLoaded] = useState(false);
-  const lastApplied = useRef("");
   const scan = useRef<HTMLButtonElement>(null);
   const [policy, setPolicy] = useState(defaults);
   const [blocklist, setBlocklist] = useState("");
@@ -263,8 +261,7 @@ export function PiiStudio({ state, control, onStart }: {
   const [stale, setStale] = useState(false);
   const [batchId, setBatchId] = useState<string>();
   const [receipt, setReceipt] = useState<ScrubProvenanceReceipt>();
-  const [dragging, setDragging] = useState(false);
-  const [busy, setBusy] = useState<"picking" | "scanning" | "exporting">();
+  const [advanced, setAdvanced] = useState(false);
   const [error, setError] = useState("");
   const [jobId, setJobId] = useState<string>();
   const [progress, setProgress] = useState<ScrubProgress>();
@@ -282,19 +279,9 @@ export function PiiStudio({ state, control, onStart }: {
     };
   }, []);
 
-  async function prepareGuide() {
-    setBusy("picking");
-    setError("");
-    try {
-      const start = await aiControlStart(state.sources.checkedSources, output || null);
-      onStart(start.state);
-      setGuide(start);
-    } catch {
-      setError("Could not write the guide in ~/.vectoraiz. Check folder access.");
-    } finally {
-      setBusy(undefined);
-    }
-  }
+  useEffect(() => {
+    if (state.appSetup) setAdvanced(true);
+  }, [state.appSetup]);
 
   function applyConfig(config: AiConfig) {
     setSources(config.selected_sources);
@@ -302,7 +289,7 @@ export function PiiStudio({ state, control, onStart }: {
     setPolicy(config.policy);
     setBlocklist(config.policy.blocklist_terms.join("\n"));
     setAllowlist(config.policy.allowlist_terms.join("\n"));
-    setGuide(undefined);
+    state.navigate("Prepare Data");
     setError("");
     setLoaded(true);
     setPreview(undefined);
@@ -315,23 +302,14 @@ export function PiiStudio({ state, control, onStart }: {
     }
   }, [loaded]);
 
-  const choose = useCallback(async (kind: "folder" | "files" | "output", dropped?: string[]) => {
-    setDragging(false);
+  async function chooseOutput() {
     setLoaded(false);
     setBusy("picking");
     setError("");
     try {
-      const paths = dropped ?? await pickPaths(kind);
+      const paths = await pickPaths("output");
       if (!paths.length) return;
-      if (kind === "output") {
-        setOutput(paths[0]);
-      } else {
-        const { resolved, rejected } = await resolvePaths(paths);
-        setError(rejected.map(({ path, reason }) => `${path} — ${message(reason)}`).join("\n"));
-        if (!resolved.length) return;
-        setSources([...sources, ...resolved]);
-        setPolicy((current) => ({ ...current, column_actions: {} }));
-      }
+      setOutput(paths[0]);
       setPreview(undefined);
       setProgress(undefined);
       setReceipt(undefined);
@@ -340,22 +318,7 @@ export function PiiStudio({ state, control, onStart }: {
     } finally {
       setBusy(undefined);
     }
-  }, [setSources, sources]);
-
-  useEffect(() => {
-    if (state.view !== "Clean data" || estate || busy || guide || !("__TAURI_INTERNALS__" in window)) return;
-    let disposed = false;
-    const subscription = onDrop((event) => {
-      if (disposed) return;
-      setDragging(event.type === "enter" || event.type === "over");
-      if (event.type === "drop") void choose("files", event.paths);
-    });
-    void subscription.catch(() => { if (!disposed) setError("Drag and drop is unavailable. Use the Finder buttons."); });
-    return () => {
-      disposed = true;
-      void subscription.then((unlisten) => unlisten()).catch(() => {});
-    };
-  }, [busy, choose, estate, guide, state.view]);
+  }
 
   useEffect(() => {
     setPreview(undefined);
@@ -449,10 +412,6 @@ export function PiiStudio({ state, control, onStart }: {
   const sent = useRef<string | null>(null);
 
   useEffect(() => {
-    if (control?.pending_request || control?.agent_name || control?.enabled === false) setGuide(undefined);
-  }, [control?.pending_request, control?.agent_name, control?.enabled]);
-
-  useEffect(() => {
     const action = control?.action;
     if (!action || !actionId || current.current === actionId) return;
     current.current = actionId;
@@ -464,7 +423,7 @@ export function PiiStudio({ state, control, onStart }: {
         return;
       }
       if (action.kind === "index") {
-        state.navigate("Library");
+        state.viewRawSources("#index-feedback");
         if (!state.sources.indexFolder || !state.sources.count) throw new Error("select_sources");
         if (state.models?.last_indexed_folder && state.models.last_indexed_folder !== state.folder) {
           state.setReplaceFolder(true);
@@ -484,14 +443,13 @@ export function PiiStudio({ state, control, onStart }: {
         return { completed, failed, skipped, total };
       }
       if (action.kind === "search") {
-        state.navigate("Ask");
+        state.navigate("Search");
         state.setQuery(action.query);
         const report = await state.searchLibrary(action.query);
         if (!report) throw new Error("search_failed");
         return report;
       }
-      state.navigate("Clean data");
-      setEstate(false);
+      state.navigate("Prepare Data");
       setError("");
       if (action.kind === "sources") {
         const list = await piiListSources(action.sources);
@@ -548,139 +506,141 @@ export function PiiStudio({ state, control, onStart }: {
     state.models, state.indexing, state.transferBusy, output, policy, preview, stale, receipt]);
 
   return (
-    <section className="view stack" aria-label="Clean data">
-      {cleanAvailable && <>
-        <TabList label="Clean data" items={["Auto-Scrub PII", "Estate inventory"]}
-          active={estate ? "Estate inventory" : "Auto-Scrub PII"} disabled={!!busy}
-          idFor={(_, i) => i ? "estate" : "scrub"} select={(tab) => setEstate(tab === "Estate inventory")} />
-        <div role="tabpanel" id="panel-estate" aria-labelledby="tab-estate" hidden={!estate}>
-          {estate && <EstateInventory />}
-        </div>
-      </>}
-      <div className={estate ? "hidden" : "stack"} role={cleanAvailable ? "tabpanel" : undefined}
-        id={cleanAvailable ? "panel-scrub" : undefined}
-        aria-labelledby={cleanAvailable ? "tab-scrub" : undefined} hidden={estate}>
-        <header>
-          <div className="actions justify-between">
-            <h2 className="page-heading">Auto-Scrub PII</h2>
-            <button className="button primary" disabled={!!busy || !!control?.agent_name} onClick={prepareGuide}>Work with my AI</button>
+    <>
+      {state.view === "Prepare Data" && <section className="view stack" aria-label="Prepare Data">
+        <Home state={state} />
+        {cleanAvailable && <>
+          <TabList label="Data preparation" items={["Auto-Scrub PII", "Estate inventory"]}
+            active={estate ? "Estate inventory" : "Auto-Scrub PII"} disabled={!!busy}
+            idFor={(_, i) => i ? "estate" : "scrub"} select={(tab) => setEstate(tab === "Estate inventory")} />
+          <div role="tabpanel" id="panel-estate" aria-labelledby="tab-estate" hidden={!estate}>
+            {estate && <EstateInventory />}
           </div>
-          {guide && !control?.pending_request && !control?.agent_name && <AiHandoff guide={guide} lastApplied={lastApplied} apply={applyConfig} close={() => setGuide(undefined)} />}
-          <p className="muted">Your original files are never modified. vectorAIz writes a clean copy to your chosen output folder.</p>
-        </header>
-        <fieldset className="card stack" disabled={!!busy}>
-          <h2>Sources</h2>
-          <div className={dragging ? "drop-zone dragging" : "drop-zone"}>
-            <Upload />
-            <h3>{dragging ? "Drop your sources here" : "Drag and drop files or folders here"}</h3>
-            <div className="actions">
-              <button className="button" onClick={() => choose("folder")}>Choose Folder…</button>
-              <button className="button" onClick={() => choose("files")}>Choose Files…</button>
+        </>}
+        <div className={estate ? "hidden" : "stack"} role={cleanAvailable ? "tabpanel" : undefined}
+          id={cleanAvailable ? "panel-scrub" : undefined}
+          aria-labelledby={cleanAvailable ? "tab-scrub" : undefined} hidden={estate}>
+          <header>
+            <div className="actions justify-between">
+              <h2 className="page-heading" id="scrub-heading" tabIndex={-1}>Auto-Scrub PII</h2>
+              <button className="button" disabled={!!busy} onClick={() => state.navigate("Connect to My AI")}>Work with my AI</button>
             </div>
-          </div>
-          <SourceList sources={state.sources} />
-          {sources.map((path) => <div className="actions justify-between" key={path}>
-            <span className="break-all">{path}</span>
-            <button className="button" aria-label={`Remove ${path}`} onClick={() => {
-              setSources(sources.filter((source) => source !== path));
-              update({ column_actions: {} });
-              setPreview(undefined);
-            }}>Remove</button>
-          </div>)}
-          <h3>Clean output folder</h3>
+            <p className="muted">Your original files are never modified. vectorAIz writes a clean copy to your chosen output folder.</p>
+          </header>
+          <fieldset className="card stack" disabled={!!busy}>
+            <h2>Clean output folder</h2>
+            <div className="actions">
+              <button className="button" onClick={chooseOutput}>Choose Clean Output Folder…</button>
+              <span className="break-all muted">{output || "Choose an empty folder"}</span>
+            </div>
+          </fieldset>
+          <fieldset className="card stack" disabled={!!busy}>
+            <PolicyReference>{(info) => <>
+              <div className="grid gap-3 lg:grid-cols-2">
+                <div className="choice">
+                  <div className="actions">
+                    <label className="toggle"><input type="radio" name="mode" checked={policy.mode === "relational_tokens"}
+                      onChange={() => update({ mode: "relational_tokens" })} />Consistent Relational Tokens</label>
+                    {info("relational")}
+                  </div>
+                  <small>[PERSON_001], [EMAIL_001] keep cross-sheet joins intact.</small>
+                </div>
+                <div className="choice">
+                  <div className="actions">
+                    <label className="toggle"><input type="radio" name="mode" checked={policy.mode === "category_tags"}
+                      onChange={() => update({ mode: "category_tags" })} />Category Tags</label>
+                    {info("category")}
+                  </div>
+                  <small>[PERSON], [EMAIL] replace each value with its category.</small>
+                </div>
+                <div className="policy-terms">
+                  <div className="actions"><label htmlFor="blocklist">Corporate Blocklist</label>{info("block")}</div>
+                  <textarea id="blocklist" rows={3} placeholder="maria, supplier.example, wh2"
+                    value={blocklist} onChange={(event) => {
+                      setBlocklist(event.target.value);
+                      update({ blocklist_terms: terms(event.target.value) });
+                    }} />
+                  <small>Separate staff names, supplier domains and warehouse IDs with commas or new lines. Matches inside maria_wh2 too.</small>
+                </div>
+                <div className="policy-terms">
+                  <div className="actions"><label htmlFor="allowlist">Protected Allowlist</label>{info("allow")}</div>
+                  <textarea id="allowlist" rows={3} placeholder="Nina Ricci, Melissa"
+                    value={allowlist} onChange={(event) => {
+                      setAllowlist(event.target.value);
+                      update({ allowlist_terms: terms(event.target.value) });
+                    }} />
+                  <small>List brands, products or ingredients to preserve, separated by commas or new lines.</small>
+                </div>
+              </div>
+              <div className="actions">
+                <div className="actions">
+                  <label className="toggle"><input type="checkbox" checked={policy.strip_office_metadata}
+                    onChange={(event) => update({ strip_office_metadata: event.target.checked })} />Strip Office metadata &amp; comments</label>
+                  {info("metadata")}
+                </div>
+                <div className="actions">
+                  <label className="toggle"><input type="checkbox" checked={policy.neutralize_filenames}
+                    onChange={(event) => update({ neutralize_filenames: event.target.checked })} />Replace all filenames with anonymous IDs</label>
+                  {info("filenames")}
+                </div>
+                <div className="actions">
+                  <label htmlFor="locale">Locale</label>{info("locale")}
+                  <select id="locale" value={policy.locale ?? ""} onChange={(event) => update({ locale: (event.target.value || null) as PiiScrubPolicy["locale"] })}>
+                    <option value="">Auto</option>
+                    {["en-US", "en-GB", "de-DE", "fr-FR", "nl-NL"].map((locale) => <option key={locale}>{locale}</option>)}
+                  </select>
+                </div>
+              </div>
+              {Object.keys(policy.column_actions).length > 0 && !preview && <p className="muted">
+                {Object.keys(policy.column_actions).length} column overrides will apply during preview.
+              </p>}
+            </>}</PolicyReference>
+          </fieldset>
+          {error && <p role="alert" className="whitespace-pre-wrap">{error}</p>}
+          {busy === "scanning" && <p role="status">Scanning sources…</p>}
+          {progress && <div role="status" className="stack">
+            <p>{progress.phase} · {progress.files_done} / {progress.files_total} files · {progress.replacements_done} replacements</p>
+            <progress aria-label="Export progress" className="w-full" max={progress.files_total || 1} value={progress.files_done} />
+          </div>}
+          {preview && <fieldset className="min-w-0" disabled={!!busy}>
+            <Preview key={preview.preview_id} preview={preview} policy={policy}
+              change={(key, action) => update({ column_actions: { ...policy.column_actions, [key]: action } })} />
+          </fieldset>}
           <div className="actions">
-            <button className="button" onClick={() => choose("output")}>Choose Clean Output Folder…</button>
-            <span className="break-all muted">{output || "Choose an empty folder"}</span>
+            {loaded && <p role="status" className="ai-loaded">Loaded configuration from your AI</p>}
+            <button ref={scan} className="button primary" disabled={!!busy || state.picker.busy || !sources.length || !state.sources.count || !output} onClick={() => process(false)}>
+              {preview && stale ? "Refresh preview" : "Scan & Preview"}
+            </button>
+            <button className="button" disabled={!!busy || state.picker.busy || !preview?.files_scanned || stale} onClick={() => process(true)}>Run Clean Export</button>
+            {(busy === "scanning" || busy === "exporting") &&
+              <button className="button" disabled={!jobId} onClick={() => {
+                if (jobId) void piiScrubCancel(jobId).then((cancelled) => {
+                  if (!cancelled && active.current === jobId) receiptWatch.current?.progress(true);
+                }).catch((cause) => setError(message(cause)));
+              }}>Cancel</button>}
+            {preview && stale && !busy && !receipt && <p role="status">Refresh preview before exporting.</p>}
           </div>
-        </fieldset>
-        <fieldset className="card stack" disabled={!!busy}>
-          <PolicyReference>{(info) => <>
-            <div className="grid gap-3 lg:grid-cols-2">
-              <div className="choice">
-                <div className="actions">
-                  <label className="toggle"><input type="radio" name="mode" checked={policy.mode === "relational_tokens"}
-                    onChange={() => update({ mode: "relational_tokens" })} />Consistent Relational Tokens</label>
-                  {info("relational")}
-                </div>
-                <small>[PERSON_001], [EMAIL_001] keep cross-sheet joins intact.</small>
-              </div>
-              <div className="choice">
-                <div className="actions">
-                  <label className="toggle"><input type="radio" name="mode" checked={policy.mode === "category_tags"}
-                    onChange={() => update({ mode: "category_tags" })} />Category Tags</label>
-                  {info("category")}
-                </div>
-                <small>[PERSON], [EMAIL] replace each value with its category.</small>
-              </div>
-              <div className="policy-terms">
-                <div className="actions"><label htmlFor="blocklist">Corporate Blocklist</label>{info("block")}</div>
-                <textarea id="blocklist" rows={3} placeholder="maria, supplier.example, wh2"
-                  value={blocklist} onChange={(event) => {
-                    setBlocklist(event.target.value);
-                    update({ blocklist_terms: terms(event.target.value) });
-                  }} />
-                <small>Separate staff names, supplier domains and warehouse IDs with commas or new lines. Matches inside maria_wh2 too.</small>
-              </div>
-              <div className="policy-terms">
-                <div className="actions"><label htmlFor="allowlist">Protected Allowlist</label>{info("allow")}</div>
-                <textarea id="allowlist" rows={3} placeholder="Nina Ricci, Melissa"
-                  value={allowlist} onChange={(event) => {
-                    setAllowlist(event.target.value);
-                    update({ allowlist_terms: terms(event.target.value) });
-                  }} />
-                <small>List brands, products or ingredients to preserve, separated by commas or new lines.</small>
-              </div>
-            </div>
-            <div className="actions">
-              <div className="actions">
-                <label className="toggle"><input type="checkbox" checked={policy.strip_office_metadata}
-                  onChange={(event) => update({ strip_office_metadata: event.target.checked })} />Strip Office metadata &amp; comments</label>
-                {info("metadata")}
-              </div>
-              <div className="actions">
-                <label className="toggle"><input type="checkbox" checked={policy.neutralize_filenames}
-                  onChange={(event) => update({ neutralize_filenames: event.target.checked })} />Replace all filenames with anonymous IDs</label>
-                {info("filenames")}
-              </div>
-              <div className="actions">
-                <label htmlFor="locale">Locale</label>{info("locale")}
-                <select id="locale" value={policy.locale ?? ""} onChange={(event) => update({ locale: (event.target.value || null) as PiiScrubPolicy["locale"] })}>
-                  <option value="">Auto</option>
-                  {["en-US", "en-GB", "de-DE", "fr-FR", "nl-NL"].map((locale) => <option key={locale}>{locale}</option>)}
-                </select>
-              </div>
-            </div>
-            {Object.keys(policy.column_actions).length > 0 && !preview && <p className="muted">
-              {Object.keys(policy.column_actions).length} column overrides will apply during preview.
-            </p>}
-          </>}</PolicyReference>
-        </fieldset>
-        {error && <p role="alert" className="whitespace-pre-wrap">{error}</p>}
-        {busy === "scanning" && <p role="status">Scanning sources…</p>}
-        {progress && <div role="status" className="stack">
-          <p>{progress.phase} · {progress.files_done} / {progress.files_total} files · {progress.replacements_done} replacements</p>
-          <progress aria-label="Export progress" className="w-full" max={progress.files_total || 1} value={progress.files_done} />
-        </div>}
-        {preview && <fieldset className="min-w-0" disabled={!!busy}>
-          <Preview key={preview.preview_id} preview={preview} policy={policy}
-            change={(key, action) => update({ column_actions: { ...policy.column_actions, [key]: action } })} />
-        </fieldset>}
-        <div className="actions">
-          {loaded && <p role="status" className="ai-loaded">Loaded configuration from your AI</p>}
-          <button ref={scan} className="button primary" disabled={!!busy || !sources.length || state.sources.count === 0 || !output} onClick={() => process(false)}>
-            {preview && stale ? "Refresh preview" : "Scan & Preview"}
-          </button>
-          <button className="button" disabled={!!busy || !preview?.files_scanned || stale} onClick={() => process(true)}>Run Clean Export</button>
-          {(busy === "scanning" || busy === "exporting") &&
-            <button className="button" disabled={!jobId} onClick={() => {
-              if (jobId) void piiScrubCancel(jobId).then((cancelled) => {
-                if (!cancelled && active.current === jobId) receiptWatch.current?.progress(true);
-              }).catch((cause) => setError(message(cause)));
-            }}>Cancel</button>}
-          {preview && stale && !busy && !receipt && <p role="status">Refresh preview before exporting.</p>}
+          {receipt && <Receipt receipt={receipt} state={state} batchId={batchId} />}
         </div>
-        {receipt && <Receipt receipt={receipt} state={state} batchId={batchId} />}
-      </div>
-    </section>
+      </section>}
+      <section className="view stack" hidden={state.view !== "Connect to My AI"} aria-label="Connect to My AI">
+        {state.view === "Connect to My AI" && <AiHandoff
+          sources={state.sources.checkedSources} output={output} control={control}
+          onStart={onStart} apply={applyConfig} disabled={!!busy}
+        />}
+        <details className="card stack" open={advanced} onToggle={(event) => setAdvanced(event.currentTarget.open)}>
+          <summary>Advanced: Claude Desktop &amp; local MCP extensions</summary>
+          <AiApps
+            chooserOpen={state.chooserVisible}
+            onDisclosure={state.setClaudeDisclosure}
+            installing={state.installing}
+            ready={!!state.models?.ready}
+            setupRequest={state.appSetup}
+            onClients={state.setAppClients}
+            onSetupClose={state.finishClaude}
+          />
+        </details>
+      </section>
+    </>
   );
 }

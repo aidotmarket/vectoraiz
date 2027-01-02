@@ -3,11 +3,12 @@ import { version } from "../../package.json";
 import { repositoryLicenceName } from "../licence";
 import { M3_COPY } from "../AiApps";
 import { M1_COPY, M2_COPY, providerName, readableFolder, size, type Provider } from "../lib/desktop";
+import type { AiControl } from "../lib/native";
 import type { AppState } from "../hooks/useApp";
 import { AnswerChoices } from "../components/AnswerChoices";
 import { Dialog } from "../components/ui/Dialog";
 import { Progress } from "../components/ui/Progress";
-import { Tabs, tabs } from "../components/ui/Tabs";
+import { Tabs, tabs, tabIds } from "../components/ui/Tabs";
 
 function Answers({ state }: { state: AppState }) {
   const {
@@ -292,6 +293,13 @@ function Models({ state }: { state: AppState }) {
         <Database />
         Models
       </h2>
+      <p>Install the search model to index and search locally. Add an answer model for offline answers.</p>
+      {state.cloud?.default === "local" && <p>{M2_COPY.answered.local}</p>}
+      {models?.answer?.state === "ready" && state.cloud?.default !== "local" && (
+        <button className="button" disabled={state.answerRunning || installing} onClick={() => void state.choosePath("local")}>
+          {M2_COPY.useLocal}
+        </button>
+      )}
       {models?.ready && models.search && (
         <p>
           {M1_COPY.searchModel(models.search.pin.size)} · {models.search.pin.name} ·{" "}
@@ -581,8 +589,8 @@ function About({ state }: { state: AppState }) {
         <p aria-live="polite">{listingReason}</p>
         <p>Local indexing, search and answers remain available.</p>
         {listingPreview && (
-          <button className="button" onClick={() => navigate("Publish")}>
-            Open Publish
+          <button className="button" onClick={() => navigate("Published Data")}>
+            Open Published Data
           </button>
         )}
       </section>
@@ -614,7 +622,29 @@ function About({ state }: { state: AppState }) {
   );
 }
 
-export function Settings({ state }: { state: AppState }) {
+function Connections({ state, control }: { state: AppState; control?: AiControl }) {
+  return (
+    <>
+      <section className="card stack" aria-label="Connections">
+        <h2>ai.market</h2>
+        <p>{state.listingReason}</p>
+        <button className="button" onClick={() => state.navigate("Published Data")}>Open Published Data</button>
+        <h3>AI control</h3>
+        <p>{control?.agent_name ? `Controlled by ${control.agent_name}` : control?.pending_request
+          ? "Waiting for your approval" : control?.enabled ? "Waiting for an AI to connect" : "Disconnected"}</p>
+        <button className="button" onClick={() => state.navigate("Connect to My AI")}>Connect to My AI</button>
+        <h3>File permissions</h3>
+        <p>Allow access to your chosen files and folders in System Settings → Privacy &amp; Security → Files and Folders.</p>
+        <h3>Offline runtime</h3>
+        <p>{state.models?.ready ? "Local search model ready" : state.modelError || (state.models ? M1_COPY.searchNeeded : "Checking models…")}</p>
+        <p>{state.models?.answer?.state === "ready" ? "Local answer model ready" : "Local answers need an installed answer model."}</p>
+      </section>
+      <Answers state={state} />
+    </>
+  );
+}
+
+export function Settings({ state, control }: { state: AppState; control?: AiControl }) {
   const { tab, setTab, checking, installing, checkForUpdates, updateMessage } = state;
   return (
     <section className="view stack settings" aria-label="Settings">
@@ -623,15 +653,16 @@ export function Settings({ state }: { state: AppState }) {
         <div
           key={name}
           role="tabpanel"
-          id={`panel-${name}`}
-          aria-labelledby={`tab-${name}`}
+          className="stack"
+          id={`panel-${tabIds[name]}`}
+          aria-labelledby={`tab-${tabIds[name]}`}
           hidden={name !== tab}
         >
           {name === tab && (
             <>
-              {tab === "Answers" && <Answers state={state} />}
-              {tab === "Models" && <Models state={state} />}
-              {tab === "Updates" && (
+              {tab === "Prerequisites & Connections" && <Connections state={state} control={control} />}
+              {tab === "Install Models" && <Models state={state} />}
+              {tab === "General & About" && (
                 <section className="card stack" aria-label="Updates">
                   <h2>
                     <RefreshCw />
@@ -648,7 +679,7 @@ export function Settings({ state }: { state: AppState }) {
                   {updateMessage && <p>{updateMessage}</p>}
                 </section>
               )}
-              {tab === "About" && <About state={state} />}
+              {tab === "General & About" && <About state={state} />}
             </>
           )}
         </div>

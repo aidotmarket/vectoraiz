@@ -6,6 +6,7 @@ import {
   type CleanedOutput, type FilePreview, type LibraryFile, type LibraryPage, type SourceList,
 } from "../lib/native";
 import { Folder, CheckCircle2, RefreshCw, Database } from "lucide-react";
+import { ListingDatasets } from "../components/ListingDatasets";
 import { ImportZone } from "../components/ImportZone";
 import { CleanedOutputActions, isIndexed } from "../components/CleanedOutputActions";
 import { OutputBadge } from "../components/CatalogStatus";
@@ -13,31 +14,46 @@ import { LibraryCatalog } from "./LibraryCatalog";
 import { sameFolder, type AppState } from "../hooks/useApp";
 import { readableFolder } from "../lib/desktop";
 
+const dataTabs = ["Raw", "Fixed", "Published"] as const;
+
 export function Library({ state }: { state: AppState }) {
   const [preview, setPreview] = useState<CleanedPreview>();
+  const { dataTab, setDataTab } = state;
+  return (
+    <section className="view stack library" aria-label="Manage Data">
+      <TabList label="Data lifecycle" items={dataTabs} active={dataTab} select={setDataTab} />
+      {dataTabs.map(tab => (
+        <div key={tab} role="tabpanel" className="stack" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`} hidden={tab !== dataTab}>
+          {tab === dataTab && tab === "Fixed" && <>
+            <LibraryCatalog key={state.catalogRun} state={state}
+              preview={(batchId, relative_path) => setPreview({ batchId, relative_path, name: readableFolder(relative_path).name })} />
+            {preview && <PreviewDialog file={preview} close={() => setPreview(undefined)} />}
+            <CleanedOutputs state={state} />
+          </>}
+          {tab === dataTab && tab === "Raw" && <>
+            <h2>Input sources</h2>
+            {state.selectedSources.length > 0 && state.cleanedOutputs.some((batch) => batch.exists)
+              && !state.cleanedOutputs.some((batch) => batch.exists && state.selectedSources.length === 1
+                && sameFolder(state.selectedSources[0], batch.output_folder)) &&
+              <p className="notice warning">Indexing here uses your selected inputs. To index verified files, choose a batch under Cleaned outputs.</p>}
+            <ImportZone state={state} />
+          </>}
+          {tab === dataTab && tab === "Published" && <>
+            <ListingDatasets state={state} />
+            <IndexedLibrary state={state} />
+          </>}
+        </div>
+      ))}
+    </section>
+  );
+}
+
+function IndexedLibrary({ state }: { state: AppState }) {
   const { models, indexedCount, indexing } = state;
   const folder = models?.last_indexed_folder;
   const known = indexedCount?.folder === folder ? indexedCount : undefined;
   return (
-    <section className="view stack library" aria-label="Library">
-      <header>
-        <h2 className="page-heading">Your documents</h2>
-        <p className="muted">
-          {folder
-            ? "Index the same folder to refresh it, or choose another folder to replace it."
-            : "Index a folder to search its documents and ask questions."}
-        </p>
-      </header>
-      <LibraryCatalog state={state}
-        preview={(batchId, relative_path) => setPreview({ batchId, relative_path, name: readableFolder(relative_path).name })} />
-      {preview && <PreviewDialog file={preview} close={() => setPreview(undefined)} />}
-      <CleanedOutputs state={state} />
-      <h2>Input sources</h2>
-      {state.selectedSources.length > 0 && state.cleanedOutputs.some((batch) => batch.exists)
-        && !state.cleanedOutputs.some((batch) => batch.exists && state.selectedSources.length === 1
-          && sameFolder(state.selectedSources[0], batch.output_folder)) &&
-        <p className="notice warning">Indexing here uses your selected inputs. To index verified files, choose a batch under Cleaned outputs.</p>}
-      <ImportZone state={state} />
+    <>
       <h2>Indexed library</h2>
       {folder && (
         <section className="card stack indexed">
@@ -89,7 +105,7 @@ export function Library({ state }: { state: AppState }) {
       )}
       {folder && !indexing && <Files key={folder} />}
       {!folder && <p className="muted">No folder indexed yet.</p>}
-    </section>
+    </>
   );
 }
 
@@ -100,7 +116,7 @@ function CleanedOutputs({ state }: { state: AppState }) {
       {state.cleanedError && <p role="alert">{state.cleanedError}</p>}
       {!state.cleanedOutputs.length && !state.cleanedError && <div className="card actions">
         <p className="muted">Verified exports will appear here after you clean your files.</p>
-        <button className="button" onClick={() => state.navigate("Clean data")}>Clean data</button>
+        <button className="button" onClick={() => state.navigate("Prepare Data", "#scrub-heading")}>Clean data</button>
       </div>}
       {state.cleanedOutputs.map((batch) => <OutputCard key={batch.id} state={state} batch={batch} />)}
     </section>

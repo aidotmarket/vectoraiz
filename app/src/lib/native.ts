@@ -1,3 +1,4 @@
+import type { View } from "./desktop";
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
@@ -44,6 +45,7 @@ type Command =
   | "listing_rebuild"
   | "listing_invalidate"
   | "listing_review"
+  | "get_listing_handoff"
   | "pii_pick_folder"
   | "pii_pick_files"
   | "pii_pick_output_folder"
@@ -146,7 +148,7 @@ export type SourceList = {
 
 export type AiGuide = { guide_path: string; config_path: string; prompt: string; guide_markdown: string };
 export type AiAction =
-  | { kind: "navigate"; view: "Home" | "Library" | "Ask" | "Clean data" | "Settings" }
+  | { kind: "navigate"; view: View }
   | { kind: "sources"; sources: string[]; output_folder: string | null }
   | { kind: "policy"; policy: PiiScrubPolicy }
   | { kind: "preview" | "scrub" | "index" }

@@ -152,7 +152,7 @@ export function LibraryCatalog(props: CatalogProps) {
 
   return <section className="card stack library-catalog" aria-label="File and process catalog">
     <div className="actions justify-between">
-      <TabList label="Library views" items={lenses} active={lens} select={selectLens}
+      <TabList label="Catalog views" items={lenses} active={lens} select={selectLens}
         idFor={(_, i) => `catalog-${i}`}
         renderLabel={tab => <>{tab}{tab === "Needs attention" && attention > 0 &&
           <span className="chip warning">{attention}</span>}</>} />
