@@ -3,13 +3,14 @@ use anyhow::{ensure, Context, Result};
 use arrow_array::{Array, ArrayRef, GenericStringArray, OffsetSizeTrait, RecordBatch};
 use arrow_cast::display::ArrayFormatter;
 use arrow_schema::{DataType, Field, Schema};
-use bytes::Bytes;
 use parquet::arrow::{
     arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder},
     ArrowWriter,
 };
+use parquet::file::properties::WriterProperties;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::File,
     io::{Read, Seek, Write},
     sync::Arc,
 };
@@ -37,7 +38,6 @@ pub fn supported(kind: &str) -> bool {
 impl Pass<'_> {
     pub fn process(&mut self, data: Vec<u8>) -> Result<Vec<u8>> {
         match self.kind {
-            "parquet" => self.parquet(data),
             "docx" | "xlsx" | "pptx" => self.office(data),
             "eml" => self.mail(&data),
             "html" | "htm" => {
@@ -146,12 +146,20 @@ impl Pass<'_> {
         Ok(())
     }
 
-    fn parquet(&mut self, data: Vec<u8>) -> Result<Vec<u8>> {
-        let data = Bytes::from(data);
+    pub(super) fn parquet_stream(
+        &mut self,
+        file: &mut File,
+        mut output: impl Write + Send,
+    ) -> Result<()> {
         let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
-        let reader =
-            ParquetRecordBatchReaderBuilder::try_new_with_options(data.clone(), options.clone())?;
-        let fields = reader.schema().fields().clone();
+        let reader = |file: &File| {
+            ParquetRecordBatchReaderBuilder::try_new_with_options(
+                file.try_clone()?,
+                options.clone(),
+            )
+        };
+        let mut builder = reader(file)?;
+        let fields = builder.schema().fields().clone();
         let names = fields
             .iter()
             .map(|field| field.name().to_owned())
@@ -170,9 +178,7 @@ impl Pass<'_> {
                     .filter(|col| col.hint.is_some())
                     .map(|col| col.index),
             );
-            let inspection = ParquetRecordBatchReaderBuilder::try_new_with_options(data, options)?
-                .with_batch_size(1024)
-                .build()?;
+            let inspection = builder.with_batch_size(1024).build()?;
             for batch in inspection {
                 check(self.cancel)?;
                 let batch = batch?;
@@ -194,6 +200,10 @@ impl Pass<'_> {
                     }
                 }
             }
+            // File clones share a cursor. Finish inspection before rewinding.
+            file.rewind()?;
+            builder = reader(file)?;
+            ensure!(builder.schema().fields() == &fields, "Source changed");
         }
         let mut output_fields = Vec::new();
         for col in &columns {
@@ -221,8 +231,19 @@ impl Pass<'_> {
             output_fields.push(Field::new(&col.heading, output_type, field.is_nullable()));
         }
         let schema = Arc::new(Schema::new(output_fields));
-        let mut writer = ArrowWriter::try_new(Vec::new(), schema.clone(), None)?;
-        for batch in reader.with_batch_size(1024).build()? {
+        let mut writer = if self.verify {
+            None
+        } else {
+            let properties = WriterProperties::builder()
+                .set_max_row_group_size(16 * 1024)
+                .build();
+            Some(ArrowWriter::try_new(
+                &mut output,
+                schema.clone(),
+                Some(properties),
+            )?)
+        };
+        for batch in builder.with_batch_size(1024).build()? {
             check(self.cancel)?;
             let batch = batch?;
             let mut arrays = Vec::new();
@@ -254,9 +275,17 @@ impl Pass<'_> {
                 };
                 arrays.push(changed);
             }
-            writer.write(&RecordBatch::try_new(schema.clone(), arrays)?)?;
+            if let Some(writer) = &mut writer {
+                writer.write(&RecordBatch::try_new(schema.clone(), arrays)?)?;
+                if writer.in_progress_size() >= 16 * 1024 * 1024 {
+                    writer.flush()?;
+                }
+            }
         }
-        Ok(writer.into_inner()?)
+        if let Some(writer) = writer {
+            writer.close()?;
+        }
+        Ok(())
     }
 
     fn strings<O: OffsetSizeTrait>(&mut self, array: &ArrayRef, col: &Column) -> Result<ArrayRef> {

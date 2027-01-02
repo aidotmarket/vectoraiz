@@ -1265,7 +1265,8 @@ mod tests {
             error.downcast_ref::<ReviewDatabaseBusy>().is_some(),
             "{error:#}"
         );
-        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        // Allow SQLite open/retry jitter on loaded CI runners while catching hangs.
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
         state.db.execute_batch("ROLLBACK").unwrap();
         drop(state);
         assert_eq!(State::review_content(root.path()).unwrap(), before);

@@ -21,6 +21,8 @@ use scope::{open_preview_source, Scope, Source};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::{Read, Seek},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -159,6 +161,17 @@ fn check(cancel: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
+fn fingerprint(file: &std::fs::File) -> Result<(u64, i64, i64, i64, i64)> {
+    let meta = file.metadata()?;
+    Ok((
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    ))
+}
+
 fn discover_entities(
     detector: &mut Detector,
     sources: &mut [Source],
@@ -235,16 +248,22 @@ impl<'a> Pass<'a> {
         }
     }
 
-    fn process_source(&mut self, source: &Source, mut output: impl std::io::Write) -> Result<()> {
-        if self.kind == "csv" {
-            let mut file = source.open()?;
+    fn process_source(
+        &mut self,
+        source: &Source,
+        mut output: impl std::io::Write + Send,
+    ) -> Result<()> {
+        if matches!(self.kind, "csv" | "parquet") {
             use sha2::Digest;
-            let separator = formats::delimiter(&mut file)?;
             let mut reader = scope::HashReader {
-                file,
+                file: source.open()?,
                 cancel: self.cancel,
                 hash: sha2::Sha256::new(),
             };
+            if self.kind == "parquet" {
+                return self.parquet_with_verify(source, reader, output, || {});
+            }
+            let separator = formats::delimiter(&mut reader.file)?;
             self.csv(&mut reader, separator, &mut output)?;
             source.verify(&format!("{:x}", reader.hash.finalize()))?;
         } else {
@@ -252,6 +271,28 @@ impl<'a> Pass<'a> {
             output.write_all(&bytes)?;
         }
         Ok(())
+    }
+
+    fn parquet_with_verify(
+        &mut self,
+        source: &Source,
+        mut reader: scope::HashReader<'_>,
+        mut output: impl std::io::Write + Send,
+        mut on_hash_chunk: impl FnMut(),
+    ) -> Result<()> {
+        use sha2::Digest;
+        let before = fingerprint(&reader.file)?;
+        let result = self.parquet_stream(&mut reader.file, &mut output);
+        ensure!(fingerprint(&reader.file)? == before, "Source changed");
+        // Verify even on parse failure so a concurrent rewrite takes precedence.
+        reader.file.rewind()?;
+        let mut buf = [0u8; 64 * 1024];
+        while reader.read(&mut buf)? != 0 {
+            on_hash_chunk();
+        }
+        ensure!(fingerprint(&reader.file)? == before, "Source changed");
+        source.verify(&format!("{:x}", reader.hash.finalize()))?;
+        result
     }
 
     fn text(

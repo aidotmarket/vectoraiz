@@ -3,7 +3,7 @@ use rustix::fs::{self as at, AtFlags, Mode as Permissions, OFlags};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::{Read, Seek, Write},
+    io::{self, Read, Seek, Write},
     os::unix::fs::MetadataExt,
 };
 use vz_core::estate_inventory::open_inventory_source;
@@ -15,6 +15,7 @@ fn identity(file: &File) -> Result<(u64, u64)> {
 
 pub(super) struct Output<W> {
     writer: W,
+    write_error: Option<io::Error>,
     hash: Sha256,
     pub size: u64,
 }
@@ -23,26 +24,41 @@ impl<W> Output<W> {
     pub fn new(writer: W) -> Self {
         Self {
             writer,
+            write_error: None,
             hash: Sha256::new(),
             size: 0,
         }
+    }
+
+    // Thrift turns I/O errors into transport errors without a source.
+    fn record_error(&mut self, error: &io::Error) {
+        self.write_error
+            .get_or_insert_with(|| match error.raw_os_error() {
+                Some(code) => io::Error::from_raw_os_error(code),
+                None => io::Error::new(error.kind(), error.to_string()),
+            });
     }
 }
 
 impl<W: Write> Write for Output<W> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let n = self.writer.write(bytes)?;
+        let n = self
+            .writer
+            .write(bytes)
+            .inspect_err(|err| self.record_error(err))?;
         self.hash.update(&bytes[..n]);
         self.size += n as u64;
         Ok(n)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.writer.flush()
+        self.writer
+            .flush()
+            .inspect_err(|err| self.record_error(err))
     }
 }
 
-struct Directory {
+pub(super) struct Directory {
     path: PathBuf,
     file: File,
     id: (u64, u64),
@@ -82,7 +98,7 @@ impl Staged {
 }
 
 impl Directory {
-    fn open(path: &Path) -> Result<Self> {
+    pub(super) fn open(path: &Path) -> Result<Self> {
         let parent = open_inventory_source(path.parent().unwrap(), true, None)?;
         let name = path.file_name().unwrap();
         let created = !path.try_exists()?;
@@ -123,16 +139,27 @@ impl Directory {
         Ok(())
     }
 
-    fn stage<'a>(
+    pub(super) fn stage<'a>(
         &mut self,
         index: usize,
-        source: &Source,
+        pass: Pass<'a>,
+        record: &mut catalog::FileRecord,
+        write: impl FnOnce(&mut Pass<'a>, &mut Output<File>) -> Result<()>,
+    ) -> Result<Option<Pass<'a>>> {
+        self.stage_with_output(index, pass, record, std::convert::identity, write)
+    }
+
+    pub(super) fn stage_with_output<'a, W: Write>(
+        &mut self,
+        index: usize,
         mut pass: Pass<'a>,
         record: &mut catalog::FileRecord,
+        wrap: impl FnOnce(File) -> W,
+        write: impl FnOnce(&mut Pass<'a>, &mut Output<W>) -> Result<()>,
     ) -> Result<Option<Pass<'a>>> {
         self.check()?;
         let temp = format!(".scrub-{}", uuid::Uuid::new_v4());
-        let mut file = File::from(at::openat(
+        let file = File::from(at::openat(
             &self.file,
             &temp,
             OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::WRONLY | OFlags::CLOEXEC,
@@ -148,14 +175,15 @@ impl Directory {
             hash: String::new(),
         });
         let item = self.files.last_mut().unwrap();
-        let mut output = Output::new(&mut file);
-        let result = pass
-            .process_source(source, &mut output)
-            .and_then(|_| output.flush().map_err(Into::into));
+        let mut output = Output::new(wrap(file));
+        let result = write(&mut pass, &mut output).and_then(|_| output.flush().map_err(Into::into));
         item.hash = format!("{:x}", output.hash.finalize());
-        drop(file);
+        drop(output.writer);
         if let Err(error) = result {
-            if error.downcast_ref::<std::io::Error>().is_some()
+            if let Some(io_err) = output.write_error {
+                return Err(io_err.into());
+            }
+            if scope::find_io_error(&error).is_some()
                 || access_error(&error) == "insufficient_disk_space"
             {
                 return Err(error);
@@ -468,7 +496,9 @@ impl Job<'_> {
                 None
             } else {
                 let pass = Pass::new(&mut detector, policy, source, self.cancel, 0);
-                dir.stage(index, source, pass, &mut self.files[index])?
+                dir.stage(index, pass, &mut self.files[index], |pass, output| {
+                    pass.process_source(source, output)
+                })?
             };
             if let Some(pass) = staged {
                 let record = &mut self.files[index];
@@ -576,6 +606,8 @@ impl Pass<'_> {
         if self.kind == "csv" {
             let separator = formats::delimiter(&mut file)?;
             self.csv(&mut file, separator, std::io::sink())?;
+        } else if self.kind == "parquet" {
+            self.parquet_stream(file, std::io::sink())?;
         } else {
             let mut data = Vec::new();
             file.read_to_end(&mut data)?;
