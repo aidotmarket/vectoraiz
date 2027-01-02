@@ -332,6 +332,7 @@ pub const CATALOG_MISMATCH: &str =
 pub struct VerifiedOutputs {
     pub roots: Vec<PathBuf>,
     pub digests: HashMap<PathBuf, String>,
+    pub verified_export: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -494,7 +495,8 @@ pub(crate) async fn scan(
                 return Err(anyhow::anyhow!("generation directory unavailable: {error}"));
             }
             if let Some(approval) = &verified {
-                if approval.roots.iter().any(|root| path.starts_with(root))
+                if (approval.verified_export.is_some()
+                    || approval.roots.iter().any(|root| path.starts_with(root)))
                     && approval.digests.get(&path) != Some(&hash)
                 {
                     outcome.changed.insert(path_text.clone());

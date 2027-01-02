@@ -1163,6 +1163,7 @@ async fn catalog_digest_mismatch_refuses_partial_switch_and_keeps_unrelated_inde
     fs::write(&first, "Approved document.").unwrap();
     fs::write(&last, "Original content.").unwrap();
     let verified = vz_core::index::VerifiedOutputs {
+        verified_export: None,
         roots: vec![root.clone()],
         digests: [&first, &last]
             .into_iter()

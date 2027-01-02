@@ -138,9 +138,9 @@ Send Authorization: Bearer TOKEN on each remaining request. Use JSON with Conten
 - POST /v1/scrub with explanation only. Use the current preview to write clean copies and return a provenance receipt. Check zero_leak_readback_passed and remaining_leaks_count.
 - POST /v1/library/index with explanation only. Downloads the search model if needed and indexes the selected folder or files. A replacement index may require my confirmation.
 - GET /v1/library/stages returns Raw, Fixed and Published summaries. The SQL-only needs_attention_recorded_count covers recorded failures, skips and verification issues including kept columns. Use GET /v1/catalog/attention for live disk status.
-- POST /v1/search (alias /v1/library/search) with query (up to 2000 characters) and explanation requires a verified-clean index. The indexed folder must exist in the cleaned outputs registry with readback_passed and zero kept columns. Otherwise the API returns 409 unverified_index. Keep search hits private.
+- POST /v1/search (alias /v1/library/search) with query (up to 2000 characters) and explanation requires a verified-clean index built directly from a current readback_passed clean export with zero kept columns and zero allowlist_terms exemptions. Raw, stale, legacy and allowlisted indexes, and indexes of replaced exports, return 409 unverified_index until I re-index an eligible export. Keep search hits private.
 - GET /v1/publish/readiness reports preview availability, index verification and the local draft.
-- POST /v1/publish/draft with explanation and any of title, brief, description, category and tags prefills a local draft only. Use an empty string to clear a field. I must personally review the package, click the provenance and rights attestation and click final submission in the UI.
+- POST /v1/publish/draft with explanation and any of title, brief, description, category and tags prefills a local draft only. Use an empty string to clear a field. I review the package, attest to provenance and rights, click "Prepare listing handoff" and submit on ai.market.
 - GET /v1/settings/models reports read-only model readiness. Open Settings → Install Models to manage installations.
 - POST /v1/disconnect with {{}} to end control.
 
@@ -273,11 +273,16 @@ fn guide_describes_control_boundaries() {
         "SQL-only needs_attention_recorded_count",
         "POST /v1/search (alias /v1/library/search)",
         "verified-clean index",
+        "built directly from a current readback_passed clean export",
+        "zero kept columns and zero allowlist_terms exemptions",
+        "Raw, stale, legacy and allowlisted indexes",
+        "indexes of replaced exports",
+        "until I re-index an eligible export",
         "409 unverified_index",
         "GET /v1/publish/readiness",
         "POST /v1/publish/draft",
-        "click the provenance and rights attestation",
-        "click final submission in the UI",
+        "attest to provenance and rights",
+        "click \"Prepare listing handoff\" and submit on ai.market",
         "GET /v1/settings/models",
         "read-only model readiness",
     ] {

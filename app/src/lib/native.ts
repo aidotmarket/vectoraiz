@@ -253,6 +253,7 @@ export type ScrubProvenanceReceipt = {
   files_skipped: number;
   columns_dropped_count: number;
   kept_columns_count?: number;
+  allowlist_terms_count?: number | null;
   verification_scope?: VerificationScope;
   catalog_warning?: string;
   tokens_replaced_by_kind: Counts;
@@ -269,6 +270,7 @@ export type CleanedOutput = Pick<ScrubProvenanceReceipt,
 > & {
   id: string;
   kept_columns_count?: number;
+  allowlist_terms_count?: number | null;
   verification_scope?: VerificationScope;
   output_folder: string;
   source_roots: string[];

@@ -188,8 +188,8 @@ function Publish({ state }: { state: AppState }) {
         <p>This draft stays on your computer. Review it and click to submit it yourself.</p>
         <dl>
           <dt>Title</dt><dd>{publishDraft.title}</dd>
-          <dt>Brief</dt><dd>{publishDraft.brief}</dd>
-          <dt>Description</dt><dd>{publishDraft.description}</dd>
+          <dt>Brief</dt><dd className="whitespace-pre-wrap">{publishDraft.brief}</dd>
+          <dt>Description</dt><dd className="whitespace-pre-wrap">{publishDraft.description}</dd>
           <dt>Category</dt><dd>{publishDraft.category}</dd>
           <dt>Tags</dt><dd>{publishDraft.tags}</dd>
         </dl>

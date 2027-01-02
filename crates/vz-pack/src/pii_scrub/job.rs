@@ -328,6 +328,7 @@ impl Prepared {
             files_skipped: 0,
             columns_dropped_count: 0,
             kept_columns_count: 0,
+            allowlist_terms_count: Some(self.policy.allowlist_terms.len() as u64),
             verification_scope: "unchecked".into(),
             catalog_warning: None,
             tokens_replaced_by_kind: Counts::new(),

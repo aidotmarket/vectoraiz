@@ -131,7 +131,7 @@ function receiptFields(receipt: ScrubProvenanceReceipt) {
   const fields: (keyof ScrubProvenanceReceipt)[] = [
     "status", "scrub_receipt_sha256", "source_manifest_sha256", "output_manifest_sha256",
     "policy_mode", "office_metadata_stripped", "files_processed", "files_skipped",
-    "kept_columns_count", "verification_scope", "columns_dropped_count", "tokens_replaced_by_kind", "zero_leak_readback_passed",
+    "kept_columns_count", "allowlist_terms_count", "verification_scope", "columns_dropped_count", "tokens_replaced_by_kind", "zero_leak_readback_passed",
     "remaining_leaks_count", "engine_version", "completed_at", "error",
   ];
   return Object.fromEntries(fields.map((field) => [field, receipt[field]]));
@@ -494,8 +494,8 @@ export function PiiStudio({ state, control, onStart }: {
       if (action.kind === "search") {
         state.navigate("Search");
         state.setQuery(action.query);
-        const report = await state.searchLibrary(action.query, action.indexed_folder);
-        if (!report) throw new Error("search_failed");
+        const { report, error } = await state.searchLibrary(action.query, action.indexed_folder);
+        if (!report) throw new Error(error);
         return report;
       }
       state.navigate("Prepare Data");

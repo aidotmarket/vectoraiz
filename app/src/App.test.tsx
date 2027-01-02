@@ -3840,6 +3840,41 @@ it("switches data and settings tabs through AI navigation and syncs readiness", 
 
 const localDraft = { title: "Quarterly reports", brief: "Summary", description: "Clean data", category: "Finance", tags: "2026" };
 
+it("reports a rejected verified AI search with its native error and a friendly message", async () => {
+  modelsInvoke.mockResolvedValue({ ...readyModels, last_indexed_folder: "/clean" });
+  invoke.mockImplementation(async command => {
+    if (command === "pipeline_search") throw "unverified_index";
+    return { available: false };
+  });
+  render(<App />);
+  await waitFor(() => expect(controlEvent.callback).toBeDefined());
+  act(() => controlEvent.callback!({ payload: {
+    enabled: true, agent_name: "Scout", action_id: "stale",
+    action: { kind: "search", query: "reports", indexed_folder: "/clean" },
+  } }));
+  expect(await screen.findByText("Index a verified clean export (without kept columns or allowlist exemptions) before searching from your AI.")).toBeVisible();
+  expect(invoke).toHaveBeenCalledWith("pipeline_search", { query: "reports", expectedIndexedFolder: "/clean" });
+  await waitFor(() => expect(piiInvoke).toHaveBeenCalledWith("ai_control_action_result",
+    expect.objectContaining({ actionId: "stale", error: "unverified_index" })));
+});
+
+it("clears the AI draft when the indexed folder changes", async () => {
+  modelsInvoke.mockResolvedValue({ ...readyModels, last_indexed_folder: "/first" });
+  render(<App />);
+  await waitFor(() => expect(controlEvent.callback).toBeDefined());
+  await aiAction("draft", { kind: "publish_draft", draft: localDraft });
+  expect(screen.getByRole("region", { name: "Local listing draft" })).toBeVisible();
+  modelsInvoke.mockResolvedValue({ ...readyModels, last_indexed_folder: "/second" });
+  await act(async () => { modelEvents.callback?.(); });
+  expect(screen.queryByRole("region", { name: "Local listing draft" })).toBeNull();
+  await waitFor(() => expect(piiInvoke).toHaveBeenCalledWith("ai_control_sync_state", {
+    snapshot: expect.objectContaining({
+      library: expect.objectContaining({ indexed_folder: "/second" }),
+      publish: expect.objectContaining({ draft: null }),
+    }),
+  }));
+});
+
 it("shows an AI draft locally even when listing preview is disabled", async () => {
   render(<App />);
   await waitFor(() => expect(controlEvent.callback).toBeDefined());

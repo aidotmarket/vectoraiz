@@ -623,8 +623,15 @@ fn installed_assets<R: tauri::Runtime>(
 fn pipeline_paths<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> Result<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf), String> {
-    use tauri::Manager;
     let state = vz_core::active_index::resolve(&data_root(app)?);
+    let (assets, selected) = pipeline_assets(app)?;
+    Ok((state, assets, selected))
+}
+
+fn pipeline_assets<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    use tauri::Manager;
     let resources = app.path().resource_dir().map_err(|e| e.to_string())?;
     let selected = model_dir(app)?.join("models.selected.json");
     std::fs::create_dir_all(model_dir(app)?).map_err(|e| e.to_string())?;
@@ -633,14 +640,14 @@ fn pipeline_paths<R: tauri::Runtime>(
         std::fs::write(&selected, bytes).map_err(|e| e.to_string())?;
     }
     if resources.join("models.json").is_file() {
-        return Ok((state, installed_assets(app)?, selected));
+        return Ok((installed_assets(app)?, selected));
     }
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let assets = model_dir(app)?;
     let relative = "pdfium/lib/libpdfium.dylib";
     crate::bundled_library::refresh(&cwd.join(".assets").join(relative), &assets.join(relative))
         .map_err(|e| e.to_string())?;
-    Ok((state, assets, selected))
+    Ok((assets, selected))
 }
 
 fn pipeline_cpu_requested() -> bool {
@@ -940,7 +947,9 @@ async fn pipeline_search<R: tauri::Runtime>(
     let _timer = vz_core::engine::PhaseTimer::new("pipeline_search_total");
     let guard = operations.acquire()?;
     let data = data_root(&app)?;
-    desktop_pipeline::require_index(&vz_core::active_index::resolve(&data))?;
+    if expected_indexed_folder.is_none() {
+        desktop_pipeline::require_index(&vz_core::active_index::resolve(&data))?;
+    }
     #[cfg(feature = "smoke-test")]
     let hold =
         smoke_test_requested() && HOLD_NEXT_SEARCH.swap(false, std::sync::atomic::Ordering::SeqCst);
@@ -955,55 +964,96 @@ async fn pipeline_search<R: tauri::Runtime>(
             .eval("window.__VZ_SMOKE__.searchLocked = true")
             .map_err(|e| e.to_string())?;
     }
-    let (root, assets, pins) = pipeline_paths(&app)?;
     tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
         let mut cache = guard;
-        // Bind an AI search to the approved folder while holding the pipeline lock.
-        if let Some(expected) = expected_indexed_folder {
-            let current = vz_core::active_index::last_indexed_folder(&data);
-            if !current.is_some_and(|folder| ai_control::same_folder(&folder, &expected)) {
-                return Err("unverified_index".into());
-            }
-        }
-        #[cfg(feature = "smoke-test")]
-        if hold {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while !RELEASE_SEARCH.load(std::sync::atomic::Ordering::SeqCst) {
-                if std::time::Instant::now() >= deadline {
-                    return Err("Smoke Search release timed out".into());
+        let verified = expected_indexed_folder
+            .as_deref()
+            .map(|expected| {
+                registry_home(&app)
+                    .map(|home| (home, expected))
+                    .map_err(|_| "unverified_index")
+            })
+            .transpose()?;
+        pipeline_search_blocking(&data, &query, verified, || {
+            let (assets, pins) = pipeline_assets(&app).map_err(anyhow::Error::msg)?;
+            #[cfg(feature = "smoke-test")]
+            if hold {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !RELEASE_SEARCH.load(std::sync::atomic::Ordering::SeqCst) {
+                    if std::time::Instant::now() >= deadline {
+                        anyhow::bail!("Smoke Search release timed out");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(2));
             }
-        }
-        let mut run = || -> anyhow::Result<serde_json::Value> {
             let engines = cache.get_or_load(false, || {
                 vz_core::engine::Engines::load_embedding(&assets, &pins, pipeline_cpu_requested())
             })?;
             #[cfg(feature = "smoke-test")]
             record_loaded_models(&assets, &pins, engines.chat_loaded())?;
-            let (state, _) = vz_core::storage::State::open_index(&root, &engines.recipe)?;
-            let report = tokio::runtime::Runtime::new()?.block_on(state.search_with_availability(
-                &query,
-                &engines.vector(&query, true)?,
-                5,
-            ))?;
-            let hits: Vec<_> = report.hits.into_iter().map(|hit| serde_json::json!({
-                "file_name": report.paths.get(&hit.chunk.doc_id).and_then(|path| path.rsplit(['/', '\\']).next()),
-                "chunk":{"chunk_id":hit.chunk.chunk_id,"doc_id":hit.chunk.doc_id,"text":hit.chunk.text,"page":hit.chunk.page},"score":hit.score
-            })).collect();
-            let unavailable: Vec<_> = report.unavailable.iter().map(|item| {
-                item.path.rsplit(['/', '\\']).next().unwrap_or(&item.generation)
-            }).collect();
-            Ok(serde_json::json!({
-                "hits": hits,
-                "unavailable": unavailable,
-                "lexical_degraded": !report.lexical_degraded.is_empty(),
-            }))
-        };
-        run().map_err(|e| format!("{e:#}"))
+            Ok(engines)
+        })
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+fn pipeline_search_blocking<'a>(
+    data: &std::path::Path,
+    query: &str,
+    verified: Option<(std::path::PathBuf, &str)>,
+    load: impl FnOnce() -> anyhow::Result<&'a vz_core::engine::Engines>,
+) -> Result<serde_json::Value, String> {
+    use vz_core::{active_index, storage::State};
+    let _fence = verified
+        .as_ref()
+        .map(|_| active_index::existing_selection_fence(data).map_err(|_| "unverified_index"))
+        .transpose()?;
+    let root = active_index::resolve(data);
+    if let Some((home, expected)) = &verified {
+        if active_index::needs_pointer_repair(data)
+            || ai_control::validate_verified_index_at_root(home, &root, Some(expected)).is_none()
+        {
+            return Err("unverified_index".into());
+        }
+    }
+    let run = || -> anyhow::Result<serde_json::Value> {
+        let engines = load()?;
+        let (state, _) = if let Some((home, expected)) = &verified {
+            let opened = State::open_index_at_root(&root, &engines.recipe)
+                .map_err(|_| anyhow::anyhow!("unverified_index"))?;
+            ai_control::validate_verified_index_at_root(home, &opened.0.root, Some(expected))
+                .ok_or_else(|| anyhow::anyhow!("unverified_index"))?;
+            opened
+        } else {
+            State::open_index(&root, &engines.recipe)?
+        };
+        let report = tokio::runtime::Runtime::new()?.block_on(state.search_with_availability(
+            query,
+            &engines.vector(query, true)?,
+            5,
+        ))?;
+        let hits: Vec<_> = report.hits.into_iter().map(|hit| serde_json::json!({
+                "file_name": report.paths.get(&hit.chunk.doc_id).and_then(|path| path.rsplit(['/', '\\']).next()),
+                "chunk":{"chunk_id":hit.chunk.chunk_id,"doc_id":hit.chunk.doc_id,"text":hit.chunk.text,"page":hit.chunk.page},"score":hit.score
+            })).collect();
+        let unavailable: Vec<_> = report
+            .unavailable
+            .iter()
+            .map(|item| {
+                item.path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(&item.generation)
+            })
+            .collect();
+        Ok(serde_json::json!({
+            "hits": hits,
+            "unavailable": unavailable,
+            "lexical_degraded": !report.lexical_degraded.is_empty(),
+        }))
+    };
+    run().map_err(|e| format!("{e:#}"))
 }
 #[tauri::command]
 async fn pipeline_ask<R: tauri::Runtime>(

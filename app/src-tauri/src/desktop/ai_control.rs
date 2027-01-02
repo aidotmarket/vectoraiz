@@ -347,7 +347,19 @@ impl PublishDraft {
             if text.encode_utf16().count() > max {
                 return Err(BAD);
             }
-            *value = Value::String(text.chars().filter(|&c| !unsafe_text_char(c)).collect());
+            let multiline = matches!(key.as_str(), "brief" | "description");
+            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            *value = Value::String(
+                text.chars()
+                    .map(|c| {
+                        if multiline && c == '\n' {
+                            c
+                        } else {
+                            safe_char(c)
+                        }
+                    })
+                    .collect(),
+            );
         }
         let mut draft = json!(self);
         draft.as_object_mut().unwrap().extend(fields);
@@ -360,7 +372,15 @@ fn unsafe_text_char(c: char) -> bool {
         || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
-pub(super) fn same_folder(left: &str, right: &str) -> bool {
+fn safe_char(c: char) -> char {
+    if unsafe_text_char(c) {
+        ' '
+    } else {
+        c
+    }
+}
+
+fn same_folder(left: &str, right: &str) -> bool {
     fn normalize(path: &str) -> &str {
         path.strip_prefix("\\\\?\\")
             .unwrap_or(path)
@@ -369,32 +389,46 @@ pub(super) fn same_folder(left: &str, right: &str) -> bool {
     normalize(left) == normalize(right)
 }
 
-fn verified_output(output: &Value) -> bool {
-    output["exists"] == true
-        && output["verification_scope"] == "readback_passed"
-        && output["kept_columns_count"].as_u64() == Some(0)
+fn verified_index(home: &Path, data: &Path, expected: Option<&str>) -> bool {
+    let Ok(_fence) = vz_core::active_index::existing_selection_fence(data) else {
+        return false;
+    };
+    let root = vz_core::active_index::resolve(data);
+    !vz_core::active_index::needs_pointer_repair(data)
+        && validate_verified_index_at_root(home, &root, expected).is_some()
+}
+
+pub(super) fn validate_verified_index_at_root(
+    home: &Path,
+    root: &Path,
+    expected: Option<&str>,
+) -> Option<()> {
+    use vz_core::storage::State;
+    let selected = State::review_selected_folder(root).ok()??;
+    let binding: cleaned_outputs::VerifiedExport =
+        serde_json::from_str(&State::read_verified_export(root)?).ok()?;
+    let folder = selected.to_str()?;
+    if !same_folder(folder, binding.output_folder.to_str()?)
+        || expected.is_some_and(|path| !same_folder(folder, path))
+        || cleaned_outputs::verified_export_for_folder(home, &selected)? != binding
+    {
+        return None;
+    }
+    Some(())
 }
 
 impl Snapshot {
-    fn verified_index(&self, outputs: &[Value]) -> bool {
-        self.library
-            .indexed_folder
-            .as_ref()
-            .and_then(|path| path.to_str())
-            .is_some_and(|folder| {
-                outputs.iter().any(|output| {
-                    verified_output(output)
-                        && output["output_folder"]
-                            .as_str()
-                            .is_some_and(|path| same_folder(folder, path))
-                })
-            })
-    }
-
-    fn library_summary(&self, home: &Path, path: &str) -> Reply {
+    fn library_summary(&self, home: &Path, data: &Path, path: &str) -> Reply {
         let outputs =
-            cleaned_outputs::summary(home).map_err(|_| (500, "cleaned_outputs_unavailable"))?;
-        let verified = self.verified_index(&outputs);
+            cleaned_outputs::list(home).map_err(|_| (500, "cleaned_outputs_unavailable"))?;
+        let verified = verified_index(
+            home,
+            data,
+            self.library
+                .indexed_folder
+                .as_deref()
+                .and_then(Path::to_str),
+        );
         let publish = &self.publish;
         if path == "/v1/publish/readiness" {
             return Ok(json!({
@@ -419,8 +453,8 @@ impl Snapshot {
             },
             "fixed": {
                 "cleaned_outputs_count": outputs.len(),
-                "existing_outputs_count": outputs.iter().filter(|output| output["exists"] == true).count(),
-                "verified_clean_outputs_count": outputs.iter().filter(|output| verified_output(output)).count(),
+                "existing_outputs_count": outputs.iter().filter(|output| output.exists).count(),
+                "verified_clean_outputs_count": outputs.iter().filter(|output| output.exists && output.batch.eligible_for_ai_search()).count(),
                 "catalog_runs_count": runs,
                 "needs_attention_recorded_count": attention,
             },
@@ -500,6 +534,7 @@ struct Action {
 #[derive(Default)]
 struct Inner {
     socket: Option<Socket>,
+    data: PathBuf,
     stop: CancellationToken,
     private: Vec<PathBuf>,
     auth: Option<Authorization>,
@@ -590,6 +625,7 @@ impl AiControlState {
     fn start(
         &self,
         path: &Path,
+        data: PathBuf,
         private: Vec<PathBuf>,
         emit: impl Fn(Value) + Send + Sync + 'static,
     ) -> io::Result<Value> {
@@ -597,6 +633,7 @@ impl AiControlState {
         if inner.socket.is_none() {
             let (socket, listener) = Socket::bind(path)?;
             inner.socket = Some(socket);
+            inner.data = data;
             inner.private = private;
             inner.stop = CancellationToken::new();
             inner.emit = Some(Arc::new(emit));
@@ -763,20 +800,26 @@ impl AiControlState {
                 "/v1/state" | "/v1/library/stages" | "/v1/publish/readiness"
             )
         {
-            let (home, agent, snapshot, activity) = {
+            let (home, agent, snapshot, activity, data) = {
                 let mut inner = self.0.lock().unwrap();
                 inner.expire();
                 if stop.is_cancelled() || !inner.authorized(&req.bearer) {
                     return Err(UNAUTHORIZED);
                 }
                 let (home, agent) = inner.identity()?;
-                (home, agent, inner.snapshot.clone(), inner.activity.clone())
+                (
+                    home,
+                    agent,
+                    inner.snapshot.clone(),
+                    inner.activity.clone(),
+                    inner.data.clone(),
+                )
             };
             let path = req.path.clone();
             return self
                 .read_authorized(&req.bearer, stop, move || {
                     if path != "/v1/state" {
-                        return snapshot.library_summary(&home, &path);
+                        return snapshot.library_summary(&home, &data, &path);
                     }
                     let mut state = json!(snapshot);
                     state["agent_name"] = json!(agent);
@@ -787,7 +830,7 @@ impl AiControlState {
                 })
                 .await;
         }
-        let (private, snapshot, home) = {
+        let (private, snapshot, home, data) = {
             let mut inner = self.0.lock().unwrap();
             if stop.is_cancelled() {
                 return Err(UNAUTHORIZED);
@@ -849,6 +892,7 @@ impl AiControlState {
                 inner.private.clone(),
                 inner.snapshot.clone(),
                 inner.identity()?.0,
+                inner.data.clone(),
             )
         };
         let mut body: serde_json::Map<String, Value> =
@@ -927,13 +971,11 @@ impl AiControlState {
                     return Err(BAD);
                 }
                 let index = snapshot.library.indexed_folder.clone().ok_or(UNVERIFIED)?;
-                let checked = snapshot.clone();
+                let expected = index.clone();
                 self.read_authorized(&req.bearer, stop, move || {
-                    let outputs = cleaned_outputs::summary(&home).map_err(|_| UNVERIFIED)?;
-                    if !checked.verified_index(&outputs) {
-                        return Err(UNVERIFIED);
-                    }
-                    Ok(Value::Null)
+                    verified_index(&home, &data, Some(expected.to_str().ok_or(UNVERIFIED)?))
+                        .then_some(Value::Null)
+                        .ok_or(UNVERIFIED)
                 })
                 .await?;
                 json!({"kind":"search","query":query,"indexed_folder":index})
@@ -1153,7 +1195,7 @@ fn catalog_request(home: &Path, agent: &str, req: &Request, route: &str) -> Repl
     let result = match (req.method.as_str(), path) {
         ("GET", "runs") => {
             let page = serde_json::from_value(Value::Object(fields)).map_err(|_| BAD)?;
-            db.runs(&page).map(|runs| json!({"runs":runs}))
+            db.runs_redacted(&page).map(|runs| json!({"runs":runs}))
         }
         ("GET", "files" | "attention") => {
             let run = fields.remove("run_id");
@@ -1167,7 +1209,7 @@ fn catalog_request(home: &Path, agent: &str, req: &Request, route: &str) -> Repl
             } else {
                 filter.as_ref().and_then(Value::as_str)
             };
-            db.files(run.as_ref().and_then(Value::as_str), filter, &page)
+            db.files_redacted(run.as_ref().and_then(Value::as_str), filter, &page)
                 .map(|files| json!({"files":files}))
         }
         ("GET", "history") => {
@@ -1219,7 +1261,12 @@ fn catalog_request(home: &Path, agent: &str, req: &Request, route: &str) -> Repl
         if let Some(rows) = result.get_mut(collection).and_then(Value::as_array_mut) {
             for row in rows {
                 let fields = row.as_object_mut().ok_or(BAD)?;
-                for key in ["source_path", "output_path", "source_roots_json"] {
+                for key in [
+                    "source_path",
+                    "output_path",
+                    "output_dir",
+                    "source_roots_json",
+                ] {
                     fields.remove(key);
                 }
                 if fields
@@ -1247,7 +1294,7 @@ fn clean_text(value: &str, max: usize) -> Result<String, (u16, &'static str)> {
     }
     let text = value
         .chars()
-        .map(|c| if unsafe_text_char(c) { ' ' } else { c })
+        .map(safe_char)
         .collect::<String>()
         .trim()
         .to_owned();
@@ -1332,7 +1379,7 @@ pub(super) async fn ai_control_start<R: Runtime>(
     }
     let handle = app.clone();
     let state = control
-        .start(&path, private, move |status| {
+        .start(&path, super::data_root(&app)?, private, move |status| {
             let _ = handle.emit_to("main", EVENT, status);
         })
         .map_err(|_| "ai_control_socket_unavailable")?;
@@ -1422,7 +1469,9 @@ mod tests {
             let dir = guide.guide_path.parent().unwrap();
             let path = dir.join("control.sock");
             let state = AiControlState::default();
-            state.start(&path, vec![dir.to_owned()], |_| {}).unwrap();
+            state
+                .start(&path, home.join("data"), vec![dir.to_owned()], |_| {})
+                .unwrap();
             Self {
                 state,
                 path,
@@ -1494,16 +1543,23 @@ mod tests {
 
     impl Fixture {
         fn export(&self, id: &str, keep: bool) -> PathBuf {
-            let input = self.home.join("private.csv");
-            fs::write(&input, "Email\nsecret@example.org\n").unwrap();
-            let output = self.home.join(id);
             let mut policy = PiiScrubPolicy::default();
             if keep {
                 policy
                     .column_actions
-                    .insert("Email".into(), vz_pack::pii_scrub::Action::Keep);
+                    .insert("Name".into(), vz_pack::pii_scrub::Action::Keep);
             }
-            let plan = vz_pack::pii_scrub::preview(&[input], &output, policy, &[]).unwrap();
+            self.export_at(id, &self.home.join(id), policy)
+        }
+
+        fn export_at(&self, id: &str, output: &Path, policy: PiiScrubPolicy) -> PathBuf {
+            let input = self.home.join("private.xlsx");
+            vz_pack::pii_scrub::fixtures::xlsx(&input, ["Name", "Jane Doe", "John Smith"]);
+            if output.exists() {
+                fs::remove_dir_all(output).unwrap();
+            }
+            let allowlist_count = policy.allowlist_terms.len() as u64;
+            let plan = vz_pack::pii_scrub::preview(&[input], output, policy, &[]).unwrap();
             let roots = plan.preview.resolved_source_roots.clone();
             let receipt = plan.run_catalogued(
                 &self.home,
@@ -1513,8 +1569,108 @@ mod tests {
                 &mut |_| {},
             );
             assert_eq!(receipt.status, "done");
-            cleaned_outputs::record(&self.home, id, output.clone(), roots, &receipt).unwrap();
-            output
+            assert_eq!(receipt.allowlist_terms_count, Some(allowlist_count));
+            cleaned_outputs::record(&self.home, id, output.to_owned(), roots, &receipt).unwrap();
+            output.to_owned()
+        }
+
+        fn data(&self) -> PathBuf {
+            self.home.join("data")
+        }
+
+        fn engines() -> vz_core::engine::Engines {
+            let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            vz_core::engine::Engines::load_embedding(
+                &repo.join(".assets"),
+                &repo.join("spike/fixtures/models.json"),
+                true,
+            )
+            .unwrap()
+        }
+
+        async fn index(&self, folder: &Path) {
+            let engines = Self::engines();
+            let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.assets");
+            let verified = crate::desktop_pipeline::catalog_gate(&self.home, folder).unwrap();
+            crate::desktop_pipeline::index_command(
+                &self.data(),
+                folder,
+                &engines,
+                &assets,
+                |_| {},
+                &Default::default(),
+                None,
+                vec![],
+                verified,
+            )
+            .await
+            .unwrap();
+            self.state.0.lock().unwrap().snapshot.library.indexed_folder = Some(folder.to_owned());
+        }
+
+        fn root(&self) -> PathBuf {
+            vz_core::active_index::resolve(&self.data())
+        }
+
+        fn local_text(&self) -> String {
+            vz_core::storage::State::review_documents(&self.root())
+                .unwrap()
+                .into_iter()
+                .flat_map(|doc| doc.chunks)
+                .map(|chunk| chunk.text)
+                .collect()
+        }
+
+        async fn assert_denied(&self, token: &str) {
+            for path in ["search", "library/search"] {
+                let body = json!({"query":"Jane Doe","explanation":"Find reports"});
+                assert_eq!(
+                    self.call(path, Some(body), token).await,
+                    (409, json!({"error":"unverified_index"}))
+                );
+                assert!(self.state.0.lock().unwrap().action.is_none());
+            }
+            let stages = self.call("library/stages", None, token).await.1;
+            assert_eq!(stages["published"]["indexed_folder_verified_clean"], false);
+            let readiness = self.call("publish/readiness", None, token).await.1;
+            assert_eq!(readiness["indexed_folder_verified_clean"], false);
+        }
+
+        fn search(&self, folder: &str) -> Result<Value, String> {
+            tokio::task::block_in_place(|| {
+                let engines = Self::engines();
+                super::super::pipeline_search_blocking(
+                    &self.data(),
+                    "reports",
+                    Some((self.home.clone(), folder)),
+                    || {
+                        assert!(vz_core::active_index::selection_fence(&self.data(), true).is_err());
+                        Ok(&engines)
+                    },
+                )
+            })
+        }
+
+        async fn assert_clean(&self, token: &str) {
+            for path in ["search", "library/search"] {
+                let body = json!({"query":"reports","explanation":"Find reports"});
+                let reply = self
+                    .action(path, token, body, |action, _| {
+                        Some(
+                            self.search(action["indexed_folder"].as_str().unwrap())
+                                .unwrap(),
+                        )
+                    })
+                    .await;
+                let text: String = reply["hits"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|hit| hit["chunk"]["text"].as_str().unwrap())
+                    .collect();
+                assert!(text.contains("[PERSON_"), "{text}");
+                assert!(!text.contains("Jane Doe") && !text.contains("John Smith"));
+            }
         }
 
         async fn action(
@@ -1620,10 +1776,11 @@ mod tests {
         let clean = f.export("clean", false);
         f.export("excluded", true);
         fs::remove_dir_all(f.export("missing", false)).unwrap();
+        f.index(&clean).await;
         {
             let mut inner = f.state.0.lock().unwrap();
             let snap = &mut inner.snapshot;
-            snap.selected_sources = vec![f.home.join("private.csv")];
+            snap.selected_sources = vec![f.home.join("private.xlsx")];
             snap.files = Some(FileSummary {
                 total_files: 1,
                 total_bytes: 25,
@@ -1713,6 +1870,7 @@ mod tests {
         let excluded = f.export("excluded", true);
         let missing = f.export("missing", false);
         fs::remove_dir_all(&missing).unwrap();
+        f.index(&clean).await;
         let body = json!({"query":"reports","explanation":"Find reports"});
         for path in ["search", "library/search"] {
             assert_eq!(f.call(path, Some(body.clone()), "").await.0, 401);
@@ -1746,9 +1904,133 @@ mod tests {
             );
         }
         assert!(same_folder(r"\\?\C:/clean/", "C:/clean"));
-        assert!(!verified_output(
-            &json!({"exists":true,"verification_scope":"readback_passed","kept_columns_count":1})
-        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn raw_and_replaced_exports_require_reindexing_at_the_same_path() {
+        let f = Fixture::new();
+        let token = f.allow().await;
+        let folder = f.home.join("clean");
+        fs::create_dir(&folder).unwrap();
+        vz_pack::pii_scrub::fixtures::xlsx(
+            &folder.join("private-cleaned.xlsx"),
+            ["Name", "Jane Doe", "John Smith"],
+        );
+        f.index(&folder).await;
+        assert!(f.local_text().contains("Jane Doe"));
+        f.export("clean", false);
+        f.assert_denied(&token).await;
+        assert_eq!(
+            f.search(folder.to_str().unwrap()).unwrap_err(),
+            "unverified_index"
+        );
+        f.index(&folder).await;
+        f.assert_clean(&token).await;
+
+        // Even an identical export has a different run and receipt.
+        f.export_at("new-run", &folder, Default::default());
+        f.assert_denied(&token).await;
+        assert_eq!(
+            f.search(folder.to_str().unwrap()).unwrap_err(),
+            "unverified_index"
+        );
+        f.index(&folder).await;
+        f.assert_clean(&token).await;
+
+        // A raw reindex of the exact same bytes must clear the old binding.
+        vz_core::active_index::reindex(
+            &f.data(),
+            &folder,
+            &Fixture::engines(),
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.assets"),
+            |_| {},
+            || false,
+        )
+        .await
+        .unwrap();
+        assert!(vz_core::storage::State::read_verified_export(&f.root()).is_none());
+        f.assert_denied(&token).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kept_and_allowlisted_exports_cannot_authorize_search() {
+        let f = Fixture::new();
+        let token = f.allow().await;
+        let folder = f.export("kept", true);
+        f.index(&folder).await;
+        assert!(f.local_text().contains("Jane Doe"));
+        f.assert_denied(&token).await;
+        f.export_at("clean", &folder, Default::default());
+        f.assert_denied(&token).await;
+        f.index(&folder).await;
+        f.assert_clean(&token).await;
+
+        f.export_at(
+            "exempt",
+            &folder,
+            PiiScrubPolicy {
+                allowlist_terms: vec!["Jane Doe".into()],
+                ..Default::default()
+            },
+        );
+        f.index(&folder).await;
+        assert!(f.local_text().contains("Jane Doe"));
+        assert!(vz_core::storage::State::read_verified_export(&f.root()).is_none());
+        f.assert_denied(&token).await;
+        f.export_at("clean-again", &folder, Default::default());
+        f.assert_denied(&token).await;
+        f.index(&folder).await;
+        f.assert_clean(&token).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_metadata_and_locked_selection_fail_closed() {
+        use vz_core::{active_index, storage::State};
+        let f = Fixture::new();
+        let token = f.allow().await;
+        let folder = f.export("clean", false);
+        f.index(&folder).await;
+        let root = f.root();
+        let binding = State::read_verified_export(&root).unwrap();
+        let metadata: Value = serde_json::from_str(&binding).unwrap();
+        assert_eq!(metadata["batch_id"], "clean");
+        assert_eq!(metadata["output_folder"], json!(folder));
+        assert_eq!(metadata["allowlist_terms_count"], 0);
+        let db = State::open(&root).unwrap();
+        db.db
+            .execute("DELETE FROM index_metadata WHERE key='verified_export'", [])
+            .unwrap();
+        drop(db);
+        f.assert_denied(&token).await;
+        f.index(&folder).await;
+        assert_eq!(State::read_verified_export(&root).unwrap(), binding);
+        let registry = f.home.join(".vectoraiz/cleaned-outputs.json");
+        let original = fs::read(&registry).unwrap();
+        let mut batches: Value = serde_json::from_slice(&original).unwrap();
+        for field in ["output_manifest_sha256", "scrub_receipt_sha256"] {
+            let mut swapped = batches.clone();
+            swapped[0][field] = json!("a".repeat(64));
+            fs::write(&registry, swapped.to_string()).unwrap();
+            f.assert_denied(&token).await;
+        }
+        batches[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("allowlist_terms_count");
+        fs::write(&registry, batches.to_string()).unwrap();
+        f.assert_denied(&token).await;
+        fs::write(&registry, original).unwrap();
+        let expected = folder.to_str().unwrap();
+        assert_eq!(f.search("/wrong").unwrap_err(), "unverified_index");
+        assert!(f.search(expected).is_ok());
+        let writer = active_index::selection_fence(&f.data(), true).unwrap();
+        assert_eq!(f.search(expected).unwrap_err(), "unverified_index");
+        f.assert_denied(&token).await;
+        drop(writer);
+        assert!(f.search(expected).is_ok());
+        fs::remove_file(f.data().join("index-selection.lock")).unwrap();
+        assert_eq!(f.search(expected).unwrap_err(), "unverified_index");
+        f.assert_denied(&token).await;
     }
 
     #[tokio::test]
@@ -1775,14 +2057,14 @@ mod tests {
             body[field] = json!("x".repeat(max + 1));
             assert_eq!(f.call("publish/draft", Some(body), &token).await.0, 400);
         }
-        let mut expected = json!({"title":"Reports","brief":"Details","description":"","category":"","tags":"2026"});
+        let mut expected = json!({"title":"Re po rts","brief":"First\nSecond\nThird","description":"A\nB C D","category":"","tags":"2026 2027"});
         for body in [
-            json!({"title":"Re\u{0}po\u{202e}rts","brief":"Details","tags":"2026","explanation":"Prefill"}),
-            json!({"brief":"","category":"Data\u{200f}","explanation":"Revise"}),
+            json!({"title":"Re\u{0}po\u{202e}rts","brief":"First\r\nSecond\rThird","description":"A\nB\tC\u{2066}D","tags":"2026\n2027","explanation":"Prefill"}),
+            json!({"brief":"","category":"Data\u{200f}Q\t1","explanation":"Revise"}),
         ] {
             if body["explanation"] == "Revise" {
                 expected["brief"] = json!("");
-                expected["category"] = json!("Data");
+                expected["category"] = json!("Data Q 1");
             }
             let reply = f
                 .action("publish/draft", &token, body, |action, snapshot| {
@@ -1808,7 +2090,7 @@ mod tests {
     #[tokio::test]
     async fn catalog_grant_attribution_and_revocation() {
         let f = Fixture::new();
-        let input = f.home.join("test.csv");
+        let input = f.home.join("uniqueprivatefilename.csv");
         fs::write(&input, "Email\nsecret@example.org\n").unwrap();
         let policy = PiiScrubPolicy {
             column_actions: std::collections::BTreeMap::from([(
@@ -1841,8 +2123,29 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(files["files"][0]["kept_columns_count"], 1);
         assert!(!files.to_string().contains("secret@example.org"));
-        assert!(!files.to_string().contains("test.csv"));
-        assert!(!runs.to_string().contains("test.csv"));
+        assert!(!files.to_string().contains("uniqueprivatefilename"));
+        assert!(!runs.to_string().contains("uniqueprivatefilename"));
+        for route in ["files", "attention", "runs"] {
+            let key = if route == "runs" { "runs" } else { "files" };
+            let path = format!("catalog/{route}?search=privatefilename");
+            assert_eq!(f.call(&path, None, &token).await.1[key], json!([]));
+            let path = format!("catalog/{route}?search=export");
+            assert_eq!(
+                f.call(&path, None, &token).await.1[key]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        for key in ["source_sha256", "output_sha256", "id"] {
+            let search = &files["files"][0][key];
+            let path = format!(
+                "catalog/files?search={}",
+                search.as_str().unwrap_or(&search.to_string())
+            );
+            assert_eq!(f.call(&path, None, &token).await.1, files);
+        }
         assert_eq!(
             f.call("catalog/attention", None, &token).await.1["files"]
                 .as_array()
@@ -1915,7 +2218,7 @@ mod tests {
             json!([{
                 "id": "export", "output_folder": output, "completed_at": receipt.completed_at,
                 "files_processed": 1, "policy_mode": receipt.policy_mode, "exists": true,
-                "verification_scope": "readback_passed", "kept_columns_count": 0
+                "verification_scope": "readback_passed", "kept_columns_count": 0, "allowlist_terms_count": 0
             }])
         );
         fs::remove_dir_all(output).unwrap();
@@ -2000,7 +2303,9 @@ mod tests {
             json!({"disconnected":true})
         );
         assert!(!f.path.exists());
-        f.state.start(&f.path, vec![], |_| {}).unwrap();
+        f.state
+            .start(&f.path, f.home.join("data"), vec![], |_| {})
+            .unwrap();
         assert_eq!(f.call("state", None, &token).await.0, 401);
         f.state.stop();
         assert!(!f.path.exists());
@@ -2321,7 +2626,9 @@ mod tests {
         let f = Fixture::new();
         f.state.stop();
         drop(UnixListener::bind(&f.path).unwrap());
-        f.state.start(&f.path, vec![], |_| {}).unwrap();
+        f.state
+            .start(&f.path, f.home.join("data"), vec![], |_| {})
+            .unwrap();
         f.state.stop();
         fs::write(&f.path, "keep").unwrap();
         assert!(Socket::bind(&f.path).is_err());

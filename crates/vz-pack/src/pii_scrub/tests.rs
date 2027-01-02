@@ -287,6 +287,14 @@ fn pii_scrub_relational_csv_text_and_receipt() {
     let receipt = run(prepared);
     assert_eq!(receipt.columns_dropped_count, 1);
     assert_eq!(receipt.tokens_replaced_by_kind["EMAIL"], 3);
+    assert_eq!(receipt.allowlist_terms_count, Some(0));
+    let mut legacy = serde_json::to_value(&receipt).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("allowlist_terms_count");
+    let legacy: ScrubProvenanceReceipt = serde_json::from_value(legacy).unwrap();
+    assert_eq!(legacy.allowlist_terms_count, None);
     assert_eq!(fs::read_to_string(input.join("customer.csv")).unwrap(), raw);
     let csv = fs::read_to_string(output.join("dataset-000001.csv")).unwrap();
     assert_eq!(csv,"Name,Email,keep,details\n[PERSON_001],[EMAIL_001],keep@sample.org,\"[TERM_001]_wh2, quoted\"\n[PERSON_001],[EMAIL_001],keep@sample.org,ok\n");
