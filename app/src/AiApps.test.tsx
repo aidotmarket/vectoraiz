@@ -309,7 +309,7 @@ it("A8 announces removal immediately below surviving clients, before errors and 
   expect(feedback.compareDocumentPosition(screen.getByRole("region", {name:"Connect another app"})) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });
 
-it("A8 generic action pairs share one row and disclosure names AI apps for removal", async () => {
+it("A8 generic action pairs share one row and disclosure preserves the native removal instructions", async () => {
   const base = invoke.getMockImplementation()!;
   const removal = "You can remove the connection at any time in AI apps. What vectorAIz already sent to Research app can't be taken back.";
   invoke.mockImplementation(async (command,args) => command === "app_disclosure" ? {version:"current",strings:["Connect Research app","Transfer",removal,"Connect Research app"]} : base(command,args));
@@ -321,6 +321,7 @@ it("A8 generic action pairs share one row and disclosure names AI apps for remov
   await userEvent.type(screen.getByLabelText("App name"),"Research app");
   await userEvent.click(screen.getByRole("button", {name:"Continue"}));
   expect(await screen.findByText(removal)).toBeInTheDocument();
+  expect(screen.getByRole("complementary", {name: "AI apps"})).toContainElement(cancel);
   expect(screen.getByRole("button", {name:"Connect Research app"}).parentElement).toContainElement(screen.getByRole("button", {name:"Cancel"}));
   expect(within(screen.getByRole("article", {name:"Research app"})).getByRole("button", {name:"Remove Research app"})).toBeInTheDocument();
 });

@@ -261,4 +261,4 @@ export interface InstallFailure {
   currentVersionUnchanged?: boolean;
   checkAgain?: boolean;
 }
-export type View = "Home" | "Library" | "Ask" | "Clean data" | "AI apps" | "Publish" | "Settings";
+export type View = "Prepare Data" | "Manage Data" | "Published Data" | "Search" | "Connect to My AI" | "Settings";

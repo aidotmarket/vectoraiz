@@ -29,7 +29,10 @@ export function usePicker(
         const selection = paths ?? (await pickPaths(kind === "files" ? "files" : "folder"));
         if (!selection.length) return;
         const { resolved, rejected } = await resolvePaths(selection);
-        if (rejected.length || !resolved.length) {
+        if (onSources && resolved.length && rejected.length) {
+          onSources(resolved);
+          setMessage(rejected.map((item) => `${item.path} — ${item.reason}`).join("\n"));
+        } else if (rejected.length || !resolved.length) {
           setMessage([...rejected.map((item) => `${item.path} — ${item.reason}`), accessHelp].join("\n"));
         } else if (!onSources && (kind === "files" || selection.length !== 1 || resolved.length !== 1)) {
           setMessage(folderOnly);

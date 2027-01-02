@@ -28,17 +28,17 @@ export function ImportZone({ state }: { state: AppState }) {
     downloadAndIndex,
     navigate,
   } = state;
-  const disabled = running || installing || picker.busy || modelBusy;
+  const disabled = !!state.scrubBusy || running || installing || picker.busy || modelBusy;
   const selected = readableFolder(folder);
   const existing =
     models?.last_indexed_folder && readableFolder(models.last_indexed_folder).path === selected.path;
   const completed = indexMeter && indexMeter.completed + indexMeter.failed + indexMeter.skipped;
   const pending = sources.selectedSources.length > 0;
-  const showSelection = pending || (!!folder.trim() && !picker.manual && (!existing || view === "Home"));
+  const showSelection = pending || (!!folder.trim() && !picker.manual && (!existing || view === "Prepare Data"));
   const download = pending && models && !models.ready;
   const actions = (
     <div className="actions index-actions">
-      {pending && <button className="button" onClick={() => navigate("Clean data")}>
+      {pending && <button className="button" onClick={() => navigate("Prepare Data", "#scrub-heading")}>
         Clean personal data →
       </button>}
       {pending && sources.list && !folder ? (
@@ -117,10 +117,17 @@ export function ImportZone({ state }: { state: AppState }) {
             <Folder />
             <div>
               <h3>{selected.name || "Selected sources"}</h3>
-              {folder && <small title={selected.path}>{selected.path}</small>}
+              {folder && !pending && <small title={selected.path}>{selected.path}</small>}
             </div>
           </div>
-          <SourceList sources={sources} />
+          {sources.selectedSources.map(path => <div key={path} className="actions justify-between">
+            <span className="break-all">{path}</span>
+            <button className="button" disabled={disabled} aria-label={`Remove ${path}`}
+              onClick={() => state.setSelectedSources(sources.selectedSources.filter(source => source !== path))}>
+              Remove
+            </button>
+          </div>)}
+          <SourceList sources={sources} disabled={disabled} />
         </div>
       )}
       {actions}
@@ -132,7 +139,7 @@ export function ImportZone({ state }: { state: AppState }) {
           <p>Your library needs re-indexing for the new search model.</p>
           <button
             className="button"
-            disabled={pipelineDisabled || !folder.trim() || picker.busy}
+            disabled={disabled || pipelineDisabled || !folder.trim()}
             onClick={requestIndexFolder}
           >
             Re-index

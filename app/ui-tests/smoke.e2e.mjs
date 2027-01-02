@@ -9,15 +9,15 @@ describe('native first launch (offline)', () => {
     // discovery requires the separate wdio IPC plugin, which we do not use.
     const [mainWindow] = await browser.getWindowHandles();
     await browser.switchToWindow(mainWindow);
-    const heading = await $('main > .view[aria-label="Home"] h2.page-heading');
+    const heading = await $('main > .view[aria-label="Prepare Data"] h2.page-heading');
     await heading.waitForDisplayed();
-    assert.equal(await heading.getText(), 'Your library');
+    assert.equal(await heading.getText(), 'Import and prepare data');
     await browser.waitUntil(async () => (await $('main').getText()).includes('Search model needed: download or import it first.'),
       { timeoutMsg: 'Fresh offline launch must need models' });
-    for (const name of ['Library', 'AI apps', 'Settings', 'Ask', 'Home']) {
-      const link = await $(`nav a[href="#${name.toLowerCase().replace(' ', '-')}"]`);
+    for (const name of ['Manage Data', 'Published Data', 'Connect to My AI', 'Settings', 'Search', 'Prepare Data']) {
+      const link = await $(`nav a[href="#${name.toLowerCase().replaceAll(' ', '-')}"]`);
       await link.click();
-      await $(`main > .view[aria-label="${name === 'Ask' ? 'Ask your library' : name}"]:not([hidden])`).waitForDisplayed();
+      await $(`main > .view[aria-label="${name}"]:not([hidden])`).waitForDisplayed();
       assert.equal(await link.getAttribute('aria-current'), 'page');
     }
     await $('nav a[href="#settings"]').click();
@@ -41,12 +41,16 @@ describe('native first launch (offline)', () => {
   it('A8 generic Continue/Cancel and confirmation/Cancel share a row and wrap at narrow widths', async () => {
     for (const width of [1280, 360]) {
       await browser.setWindowSize(width, 800);
-      await $('nav a[href="#ai-apps"]').click();
+      await $('nav a[href="#connect-to-my-ai"]').click();
+      const advanced = await $('main > .view[aria-label="Connect to My AI"] > details');
+      if ((await advanced.getAttribute('open')) === null) await advanced.$('summary').click();
       await $('#connect-other').click();
+      await $('[role="dialog"]').waitForDisplayed();
       await assertDialogActions(browser);
       await $('[role="dialog"] input').setValue('Layout test');
       await $('[role="dialog"] button').click();
       await $('#app-confirm').waitForDisplayed();
+      await $('[role="dialog"]').waitForDisplayed();
       await assertDialogActions(browser);
       await $('#app-done').click();
     }

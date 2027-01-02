@@ -18,10 +18,10 @@
   await wait(() => document.querySelector('nav a[href="#settings"]'));
   document.querySelector('nav a[href="#settings"]').click();
   await wait(() => document.querySelector('nav a[href="#settings"][aria-current="page"]')
-    && document.querySelector('#tab-About'));
-  document.querySelector('#tab-About').click();
-  const diagnosticsSelector = 'main > .view[aria-label="Settings"] details';
-  await wait(() => document.querySelector('#tab-About[aria-selected="true"]')
+    && document.querySelector('#tab-general-about'));
+  document.querySelector('#tab-general-about').click();
+  const diagnosticsSelector = 'main > .view[aria-label="Settings"] #panel-general-about details';
+  await wait(() => document.querySelector('#tab-general-about[aria-selected="true"]')
     && document.querySelector(diagnosticsSelector));
   const diagnostics = document.querySelector(diagnosticsSelector);
   diagnostics.querySelector('summary').click();

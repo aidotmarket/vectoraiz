@@ -68,7 +68,7 @@ export function useModels({
   const offered = models?.offer?.at(-1);
   const modelPicker = usePicker(setImportFolder, false, transferBusy || installing);
   useLayoutEffect(() => {
-    if (modelPicker.fallback && showImport && view === "Settings" && tab === "Models") {
+    if (modelPicker.fallback && showImport && view === "Settings" && tab === "Install Models") {
       document.getElementById("model-folder")?.focus();
     }
   }, [modelPicker.fallback, showImport, view, tab]);

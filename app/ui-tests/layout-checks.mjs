@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 export async function assertLayout(browser, selectView) {
     for (const width of [1280, 960]) {
       await browser.setWindowSize(width, 800);
-      for (const view of ['settings', 'ai-apps']) {
+      for (const view of ['prepare-data', 'manage-data', 'published-data', 'search', 'settings', 'connect-to-my-ai']) {
         await selectView(view);
         const geometry = await browser.execute(() => {
           const content = document.querySelector('.content');
@@ -19,7 +19,11 @@ export async function assertLayout(browser, selectView) {
             const buttons = Array.from(row.children).filter(child => child.tagName === 'BUTTON');
             return {gap:getComputedStyle(row).gap,display:getComputedStyle(row).display,wrap:getComputedStyle(row).flexWrap,width:row.clientWidth,buttons:buttons.map(bounds)};
           });
-          const result = {before,after,rows,scroll:content.scrollTop,pageScroll:window.scrollY,height:innerHeight,width:innerWidth,sidebar:bounds(document.querySelector('.sidebar'))};
+          const links = Array.from(document.querySelectorAll('.sidebar nav a'));
+          const labels = links.map(link => link.getAttribute('aria-label'));
+          const clipped = links.filter(link => link.scrollWidth > link.clientWidth || link.scrollHeight > link.clientHeight);
+          const accent = getComputedStyle(links[4]);
+          const result = {labels,clipped:clipped.length,accent:accent.backgroundColor,overflow:content.scrollWidth - content.clientWidth,before,after,rows,scroll:content.scrollTop,pageScroll:window.scrollY,height:innerHeight,width:innerWidth,sidebar:bounds(document.querySelector('.sidebar'))};
           filler.remove(); content.scrollTop = 0;
           return result;
         });
@@ -27,7 +31,16 @@ export async function assertLayout(browser, selectView) {
         assert.ok(geometry.scroll > 0, JSON.stringify(geometry));
         assert.equal(geometry.pageScroll, 0);
         assert.deepEqual(geometry.before, geometry.after);
+        assert.deepEqual(geometry.labels, ['Prepare Data', 'Manage Data', 'Published Data', 'Search', 'Connect to My AI', 'Settings']);
         assert.equal(geometry.after.length, 7);
+        assert.equal(geometry.clipped, 0, JSON.stringify(geometry));
+        assert.ok(geometry.overflow <= 1, JSON.stringify(geometry));
+        assert.notEqual(geometry.accent, 'rgba(0, 0, 0, 0)');
+        assert.ok(geometry.after[4].top - geometry.after[3].bottom > 12);
+        assert.ok(geometry.after[5].top - geometry.after[4].bottom > 12);
+        for (let i = 1; i < geometry.after.length; i++) {
+          assert.ok(geometry.after[i].top >= geometry.after[i - 1].bottom);
+        }
         for (const item of geometry.after) {
           assert.ok(item.top >= 0 && item.bottom <= geometry.height, JSON.stringify(geometry));
         }

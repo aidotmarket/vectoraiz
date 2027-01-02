@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import { aiControlDisconnect, aiControlRespond, aiControlStatus, onAiControl, type AiControl } from "./lib/native";
 import {
-  LayoutDashboard,
   Database,
   Search,
   ShieldCheck,
@@ -18,7 +17,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { version } from "../package.json";
-import { AiApps } from "./AiApps";
+import { ListingDatasets } from "./components/ListingDatasets";
 import { ListingReview } from "./components/ListingReview";
 import { PiiStudio } from "./pages/PiiStudio";
 import { EstateInventory } from "./components/EstateInventory";
@@ -26,7 +25,6 @@ import { Dialog } from "./components/ui/Dialog";
 import { Progress } from "./components/ui/Progress";
 import { useApp, type AppState } from "./hooks/useApp";
 import { M1_COPY, readableFolder, type View } from "./lib/desktop";
-import { Home } from "./pages/Home";
 import { Library } from "./pages/Library";
 import { Ask } from "./pages/Ask";
 import { Settings } from "./pages/Settings";
@@ -35,20 +33,17 @@ import logo from "./vectoraiz-logo.png";
 export { readableFolder, formatIndexProgress, M1_COPY, M2_COPY } from "./lib/desktop";
 
 const icons = {
-  Home: LayoutDashboard,
-  Library: Database,
-  Ask: Search,
-  "Clean data": ShieldCheck,
-  "AI apps": Blocks,
-  Publish: Store,
+  "Prepare Data": ShieldCheck,
+  "Manage Data": Database,
+  "Published Data": Store,
+  Search,
+  "Connect to My AI": Blocks,
   Settings: SettingsIcon,
 };
 
 function Sidebar({ state, collapsed, toggle }: { state: AppState; collapsed: boolean; toggle: () => void }) {
-  const { view, navigate, listingPreview, installing } = state;
-  const items = (Object.keys(icons) as View[]).filter(
-    (item) => item !== "Publish" || listingPreview,
-  );
+  const { view, navigate, installing } = state;
+  const items = Object.keys(icons) as View[];
   return (
     <aside className="sidebar">
       <div className="wordmark">
@@ -63,7 +58,8 @@ function Sidebar({ state, collapsed, toggle }: { state: AppState; collapsed: boo
           return (
             <a
               key={item}
-              href={`#${item.toLowerCase().replace(" ", "-")}`}
+              className={item === "Connect to My AI" ? "connect-ai" : undefined}
+              href={`#${item.toLowerCase().replaceAll(" ", "-")}`}
               aria-label={item}
               title={collapsed ? item : undefined}
               aria-current={view === item ? "page" : undefined}
@@ -143,7 +139,7 @@ function TopBar({ state, control }: { state: AppState; control?: AiControl }) {
             href="#models"
             onClick={(event) => {
               event.preventDefault();
-              navigate("Settings", undefined, "Models");
+              navigate("Settings", undefined, "Install Models");
             }}
           >
             <Download />
@@ -160,8 +156,8 @@ function TopBar({ state, control }: { state: AppState; control?: AiControl }) {
         <strong>AI activity</strong> {control.explanation}
       </p>}
       {request && <Dialog label="Allow AI Control" onCancel={() => void respond(false)}>
-        <h2>Allow {request.agent_name} to control vectorAIz?</h2>
-        <p className="break-words">{request.summary}</p>
+        <h2>Do you allow your AI to control vectorAIz?</h2>
+        <p className="break-words"><strong>{request.agent_name}</strong> · {request.summary}</p>
         <p className="muted">This agent can select files, run cleaning and indexing, and read library search results for up to two hours. Disconnect at any time.</p>
         <div className="actions">
           <button className="button primary" onClick={() => void respond(true)}>Allow AI Control</button>
@@ -184,14 +180,26 @@ function Publish({ state }: { state: AppState }) {
     setShowEstateInventory,
   } = state;
   return (
-    <section className="view stack publish" aria-label="Publish">
+    <section className="view stack publish" aria-label="Published Data">
+      <ListingDatasets state={state} />
+      <section className="card stack" aria-label="Listing readiness">
+        <h2>Before listing on ai.market</h2>
+        <ul className="list-disc pl-5">
+          <li>Document where the data came from and keep the provenance receipt.</li>
+          <li>Confirm you have the rights and permissions to share and sell the data.</li>
+          <li>Check the cleaned export receipt for a passed zero-leak readback and zero remaining leaks.</li>
+          <li>Index the intended folder and review the exact package your buyer will receive.</li>
+        </ul>
+      </section>
       <section className="card stack" aria-label="Listing availability">
         <h2>
           <Store />
           Listing availability
         </h2>
         <p aria-live="polite">{listingReason}</p>
-        <p>Local indexing, search and answers remain available.</p>
+        {listingPreview
+          ? <p>Review and accept a package to prepare a draft for ai.market.</p>
+          : <p>Live listing submission opens when enabled. You can prepare your data locally now.</p>}
         <div className="actions">
           {listingPreview && (
             <button onClick={() => setShowListingReview((value) => !value)} aria-expanded={showListingReview}>
@@ -208,7 +216,10 @@ function Publish({ state }: { state: AppState }) {
           )}
         </div>
       </section>
-      {listingPreview && showListingReview && <ListingReview />}
+      {listingPreview && showListingReview && <ListingReview
+        key={state.models?.last_indexed_folder}
+        onStaged={(staged) => state.setDraftFolder(staged ? state.models?.last_indexed_folder : undefined)}
+      />}
       {estatePreview && showEstateInventory && <EstateInventory />}
     </section>
   );
@@ -337,12 +348,6 @@ export default function App() {
     buttonStyle,
     dismissUpdate,
     updateProgress,
-    chooserVisible,
-    setClaudeDisclosure,
-    models,
-    appSetup,
-    setAppClients,
-    finishClaude,
     content,
   } = state;
   return (
@@ -386,25 +391,11 @@ export default function App() {
             </div>
           )}
         </aside>
-        {view === "Home" && <Home state={state} />}
-        {view === "Library" && <Library state={state} />}
-        {view === "Ask" && <Ask state={state} />}
-        {(view === "Clean data" || control?.enabled) && <div hidden={view !== "Clean data"}>
-          <PiiStudio state={state} control={control} onStart={setControl} />
-        </div>}
-        <section className="view" hidden={view !== "AI apps"} aria-label="AI apps">
-          <AiApps
-            chooserOpen={chooserVisible}
-            onDisclosure={setClaudeDisclosure}
-            installing={installing}
-            ready={!!models?.ready}
-            setupRequest={appSetup}
-            onClients={setAppClients}
-            onSetupClose={finishClaude}
-          />
-        </section>
-        {view === "Publish" && state.listingPreview && <Publish state={state} />}
-        {view === "Settings" && <Settings state={state} />}
+        <PiiStudio state={state} control={control} onStart={setControl} />
+        {view === "Manage Data" && <Library state={state} />}
+        {view === "Search" && <Ask state={state} />}
+        {view === "Published Data" && <Publish state={state} />}
+        {view === "Settings" && <Settings state={state} control={control} />}
         <Dialogs state={state} />
       </main>
     </div>

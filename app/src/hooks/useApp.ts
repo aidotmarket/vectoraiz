@@ -67,31 +67,40 @@ export function useApp() {
 
   function viewCleanedOutput(id: string) {
     setExpandedOutput(id);
-    navigate("Library", "#focused-cleaned-output");
+    navigate("Manage Data", "#focused-cleaned-output");
   }
 
   const [indexedCount, setIndexedCount] = useState<{ folder: string; count: number; indexedAt: Date }>();
-  const [view, setView] = useState<View>("Home");
+  const [view, setView] = useState<View>("Prepare Data");
+  const [dataTab, setDataTab] = useState<"Raw" | "Fixed" | "Published">("Fixed");
+  const [estate, setEstate] = useState(false);
+  const [scrubBusy, setScrubBusy] = useState<"picking" | "scanning" | "exporting">();
   const [catalogRun, setCatalogRun] = useState<string>();
   useEffect(() => {
-    if (view === "Home" || view === "Library") void refreshCleanedOutputs();
+    if (view === "Prepare Data" || view === "Manage Data" || view === "Published Data") void refreshCleanedOutputs();
   }, [view, refreshCleanedOutputs]);
   const focusTarget = useRef<string | undefined>(undefined);
-  const setupOrigin = useRef<{ view: View; id: string }>({ view: "Ask", id: "chooser-api" });
-  const claudeOrigin = useRef<{ view: View; id: string }>({ view: "Ask", id: "chooser-claude" });
-  const [tab, setTab] = useState<Tab>("Answers");
+  const setupOrigin = useRef<{ view: View; id: string }>({ view: "Search", id: "chooser-api" });
+  const claudeOrigin = useRef<{ view: View; id: string }>({ view: "Search", id: "chooser-claude" });
+  const [tab, setTab] = useState<Tab>("Install Models");
   const content = useRef<HTMLElement>(null);
   function navigate(next: View, target?: string, section?: Tab) {
-    if (next !== "Library") setCatalogRun(undefined);
+    if (next === "Prepare Data") setEstate(false);
+    if (next === "Manage Data") setDataTab("Fixed");
+    setCatalogRun(undefined);
     setShowFirstRunBrand(false);
     focusTarget.current = target;
-    if (next === "Settings") setTab(section ?? (models && !models.ready ? "Models" : "Answers"));
+    if (next === "Settings") setTab(section ?? "Install Models");
     if (content.current) content.current.scrollTop = 0;
     setView(next);
   }
+  function viewRawSources(target: "#pick-folder" | "#index-feedback") {
+    navigate("Manage Data", target);
+    setDataTab("Raw");
+  }
   function viewCatalogRun(runId?: string) {
+    navigate("Manage Data", runId ? "#tab-catalog-1" : "#tab-catalog-0");
     setCatalogRun(runId);
-    navigate("Library", runId ? "#tab-catalog-1" : "#tab-catalog-0");
   }
   // Keep the request until an asynchronously rendered target is available.
   useLayoutEffect(() => {
@@ -106,15 +115,15 @@ export function useApp() {
   function addAnswerModel() {
     setShowSmaller(true);
     setAskState("no_answer");
-    navigate("Settings", "[data-answer-tier] button:not(:disabled)", "Models");
+    navigate("Settings", "[data-answer-tier] button:not(:disabled)", "Install Models");
   }
   function startClaude() {
     claudeOrigin.current = { view, id: "chooser-claude" };
-    navigate("AI apps");
+    navigate("Connect to My AI");
     setAppSetup((n) => n + 1);
   }
   function finishClaude(connected: boolean) {
-    if (!connected) navigate(claudeOrigin.current.view, `#${claudeOrigin.current.id}`);
+    if (!connected) navigate(claudeOrigin.current.view, `#${claudeOrigin.current.id}`, "Prerequisites & Connections");
   }
   const [cleanAvailable, setCleanAvailable] = useState(false);
   useEffect(() => {
@@ -130,12 +139,12 @@ export function useApp() {
     };
   }, []);
   async function importModels() {
-    navigate("Settings", "#model-picker", "Models");
+    navigate("Settings", "#model-picker", "Install Models");
     setShowImport(true);
     await modelPicker.choose("folder");
   }
   function downloadSearch() {
-    navigate("Settings", "#search-model-cancel, #model-feedback", "Models");
+    navigate("Settings", "#search-model-cancel, #model-feedback", "Install Models");
     void acquireModels("download");
   }
 
@@ -192,7 +201,6 @@ export function useApp() {
   const updates = useUpdates(running, modelBusyRef);
   const { installing } = updates;
   const publishing = usePublishing(view);
-  const { listingPreview } = publishing;
   const modelState = useModels({
     modelBusyRef,
     installing,
@@ -212,7 +220,7 @@ export function useApp() {
   const brandChecked = useRef(false);
   useEffect(() => {
     if (
-      (view !== "Ask" && view !== "Home") ||
+      (view !== "Search" && view !== "Prepare Data") ||
       !models?.ready ||
       !cloud ||
       !appClients ||
@@ -268,16 +276,21 @@ export function useApp() {
       setReplaceFolder(true);
     else void indexFolder();
   }
-  async function indexCleanedOutput(batch: CleanedOutput, publish: boolean) {
-    if (!batch.exists || running || installing || modelBusyRef.current || !models) return;
-    const target = batch.output_folder;
-    selectSources([target]);
-    navigate("Library", "#index-feedback");
-    if (!models.ready && !(await acquireModels("download"))?.ready) return;
-    await indexFolder(target, publish);
+  function openListingReview() {
+    publishing.setShowListingReview(true);
+    navigate("Published Data");
   }
 
-  async function indexFolder(cleanedFolder?: string, publish = false) {
+  async function indexCleanedOutput(batch: CleanedOutput, prepareListing: boolean) {
+    if (scrubBusy || !batch.exists || running || installing || modelBusyRef.current || !models) return;
+    const target = batch.output_folder;
+    selectSources([target]);
+    viewRawSources("#index-feedback");
+    if (!models.ready && !(await acquireModels("download"))?.ready) return;
+    await indexFolder(target, prepareListing);
+  }
+
+  async function indexFolder(cleanedFolder?: string, prepareListing = false) {
     const target = cleanedFolder ?? folder;
     setIndexMeter(undefined);
     setSearched(false);
@@ -314,6 +327,7 @@ export function useApp() {
         excludeFiles: useSelection ? sources.excludeFiles : undefined,
       });
       active = false;
+      publishing.setDraftFolder(undefined);
       if (typeof result?.path === "string") setIndexProgress(formatIndexProgress(result));
       const next = await refreshModels();
       setSavedFolder(target);
@@ -330,9 +344,8 @@ export function useApp() {
             }
           : undefined,
       );
-      if (publish && result?.failed === 0 && !next?.needs_reindex && sameFolder(next?.last_indexed_folder, target)) {
-        publishing.setShowListingReview(true);
-        navigate("Publish");
+      if (prepareListing && result?.failed === 0 && !next?.needs_reindex && sameFolder(next?.last_indexed_folder, target)) {
+        openListingReview();
       }
       return result;
     } catch (cause) {
@@ -343,7 +356,7 @@ export function useApp() {
         const state = report?.mixed_relational_runs ? "mixed relational runs"
           : problem?.disk_state.replaceAll("_", " ") ?? "unverified";
         const file = problem && problem.path !== target ? " (" + problem.path + ")" : "";
-        detail = "Verification failed for " + target + file + " (" + state + "). Use Verify folder in Library before indexing again.";
+        detail = "Verification failed for " + target + file + " (" + state + "). Use Verify folder in Manage Data before indexing again.";
       }
       let skippedFolders: SkippedFolder[] = [];
       if (
@@ -368,7 +381,10 @@ export function useApp() {
             : `Re-index did not finish: ${counts.completed} indexed, ${counts.skipped} skipped, ${counts.failed} failed, ${counts.total} total; ${detail}`,
       );
       setIndexProgress(skippedFolders.length ? formatSkippedFolders(skippedFolders) : "");
-      if (detail.startsWith("Index published;")) await refreshModels().catch(() => undefined);
+      if (detail.startsWith("Index published;")) {
+        publishing.setDraftFolder(undefined);
+        await refreshModels().catch(() => undefined);
+      }
     } finally {
       active = false;
       setIndexing(false);
@@ -496,19 +512,19 @@ export function useApp() {
     void refreshCloud().catch((cause) => setCloudMessage(String(cause)));
   }, []);
   async function openSetup(p: Provider = "anthropic", fromRecovery = false, requireDisclosure = false) {
-    if (!setupActive.current || view === "Ask") {
+    if (!setupActive.current || view === "Search") {
       const active = document.activeElement as HTMLElement | null;
       setupOrigin.current = {
         view,
         id:
-          view === "Ask"
+          view === "Search"
             ? fromRecovery || askState === "cloud_error"
               ? "cloud-recovery"
               : "chooser-api"
             : active?.id || "api-setup",
       };
     }
-    navigate("Settings", "#provider", "Answers");
+    navigate("Settings", "#provider", "Prerequisites & Connections");
     const generation = ++setupGeneration.current;
     setDisclosure(undefined);
     setSetup(true);
@@ -603,7 +619,7 @@ export function useApp() {
       if (String(cause) !== "already finished") setCloudMessage(String(cause));
     } finally {
       await refreshCloud();
-      navigate(setupOrigin.current.view, `#${setupOrigin.current.id}`);
+      navigate(setupOrigin.current.view, `#${setupOrigin.current.id}`, "Prerequisites & Connections");
     }
   }
   async function cloudAction(command: "api_key_stop" | "api_key_cleanup_retry") {
@@ -634,7 +650,7 @@ export function useApp() {
       setCloud(await invoke<CloudStatus>("answer_path_set", { path }));
       setAskState("");
       focusTarget.current =
-        view === "Ask"
+        view === "Search"
           ? "#question"
           : initiator?.id
             ? `#${initiator.id}, #provider-summary`
@@ -644,7 +660,7 @@ export function useApp() {
         await openSetup(cloud.api_key.provider, false, true);
       else {
         setCloudMessage(String(cause));
-        navigate("Settings", "#provider-summary", "Answers");
+        navigate("Settings", "#provider-summary", "Prerequisites & Connections");
       }
     }
   }
@@ -663,9 +679,6 @@ export function useApp() {
     }
   }
 
-  useEffect(() => {
-    if (view === "Publish" && !listingPreview) navigate("Home");
-  }, [view, listingPreview]);
   const chooserVisible = !!models?.ready && !!(cloud && !cloud.default);
   const selectFolder = useCallback((path: string) => {
     setSelectedSources([]);
@@ -680,23 +693,31 @@ export function useApp() {
   }, [setSelectedSources]);
   const picker = usePicker(
     selectFolder,
-    view === "Home" || view === "Library",
-    running || installing || replaceFolder || modelState.modelBusy,
+    view === "Prepare Data" || (view === "Manage Data" && dataTab === "Raw"),
+    running || installing || replaceFolder || modelState.modelBusy || !!scrubBusy,
     selectSources,
   );
   return {
     ...updates,
     ...modelState,
     ...publishing,
+    openListingReview,
     view,
     navigate,
     catalogRun,
     viewCatalogRun,
+    viewRawSources,
     folderReports,
     saveFolderReport,
     content,
     tab,
     setTab,
+    dataTab,
+    setDataTab,
+    estate,
+    setEstate,
+    scrubBusy,
+    setScrubBusy,
     picker,
     indexedCount,
     indexMeter,

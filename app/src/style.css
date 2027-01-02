@@ -125,7 +125,41 @@ button:disabled { cursor: default; color: #647083; background: var(--color-secon
   line-height: 24px;
   white-space: nowrap;
 }
-.sidebar svg { width: 20px; height: 20px; }
+.sidebar svg { width: 20px; height: 20px; flex: none; }
+.sidebar nav a.connect-ai {
+  color: var(--color-primary);
+  background: #e6efff;
+  font-weight: 600;
+}
+.sidebar nav a.connect-ai[aria-current], .sidebar nav a.connect-ai:hover {
+  background: var(--color-primary);
+  color: white;
+}
+@media (min-width: 720px) {
+  .sidebar nav { flex: 1; grid-template-rows: repeat(5, auto) 1fr; align-content: start; }
+  .sidebar nav a.connect-ai, .sidebar nav a:last-child { margin-top: 20px; position: relative; }
+  .sidebar nav a:last-child { align-self: end; }
+  .sidebar nav a.connect-ai::before, .sidebar nav a:last-child::before {
+    content: "";
+    position: absolute;
+    top: -12px;
+    inset-inline: 8px;
+    border-top: 1px solid var(--color-sidebar-border);
+  }
+}
+.connect-card { padding: 28px; }
+.connect-card ol { line-height: 1.8; }
+.connect-card details[open] { display: grid; gap: 12px; }
+.connect-card details[open] > :not(summary) { margin-top: 0; }
+.connect-card .ai-browser { justify-self: start; }
+.connect-card .button { justify-self: start; }
+.connect-card summary, .connect-card .ai-browser { font-weight: 600; }
+.connect-card textarea { resize: vertical; }
+.home .selection .actions { min-width: 0; }
+.home .selection .actions > div { min-width: 0; }
+.connect-card .ai-prompt { margin: 0; font-size: 16px; line-height: 1.6; overflow-wrap: anywhere; }
+.settings > .tabs { max-width: 100%; flex-wrap: wrap; }
+.settings > .tabs button { padding-inline: 12px; }
 .sidebar nav a:hover, .collapse-toggle:hover:enabled { color: var(--color-foreground); background: var(--color-sidebar-accent); }
 .sidebar nav a[aria-current] { color: var(--color-primary); background: var(--color-sidebar-accent); font-weight: 500; }
 .sidebar footer { margin: auto 8px 0; padding: 14px 12px 4px; border-top: 1px solid var(--color-sidebar-border); color: var(--subtle); font-size: 12px; }
@@ -252,7 +286,7 @@ tbody tr:hover { background: #f9fafb; }
 .empty p { color: var(--subtle); max-width: 440px; font-size: 16px; }
 .view.card.empty { padding-block: 64px; }
 
-.home { display: grid; gap: 30px; }
+.home { display: grid; gap: 30px; grid-template-columns: minmax(0, 1fr); }
 .stats, .home-grid, .choices { display: grid; gap: 16px; }
 .stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .stat { padding: 23px 24px; }
@@ -431,7 +465,6 @@ button.primary:hover:enabled { box-shadow: 0 4px 12px #2563eb26; }
   .stat-value .unknown { font-size: 14px; }
   .home-grid { grid-template-columns: minmax(0, 1fr) minmax(280px, .75fr); }
   .drop-zone { padding: 20px 8px; }
-  .home .drop-zone .actions { gap: 8px; }
   .home .drop-zone .button { padding: 8px; font-size: 13px; }
   .home .drop-icon { width: 46px; height: 46px; margin-bottom: 0; }
   .home .next button { gap: 8px; font-size: 13px; }
@@ -529,7 +562,7 @@ button.primary:hover:enabled { box-shadow: 0 4px 12px #2563eb26; }
 .policy-reference p { margin-block: 8px; }
 .policy-reference table { table-layout: fixed; overflow-wrap: anywhere; }
 .ai-prompt { padding: 14px; background: var(--color-secondary); border-radius: 8px; user-select: text; }
-.modal button.ai-browser { padding: 0; text-align: left; color: var(--color-primary); background: transparent; border: none; font-size: 13px; }
+.connect-card button.ai-browser { padding: 0; text-align: left; color: var(--color-primary); background: transparent; border: none; font-size: 13px; }
 .ai-loaded { color: #166534; font-weight: 600; }
 
 .ai-control {

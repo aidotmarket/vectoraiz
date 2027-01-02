@@ -42,7 +42,7 @@ function RunRow({ run, state, open }: {
       <button className="button" onClick={open}>View files</button>
       {batch && <>
         <RevealOutput state={state} batch={batch} />
-        <button className="button" disabled={!state.models || state.running || state.installing || state.modelBusy}
+        <button className="button" disabled={!!state.scrubBusy || !state.models || state.running || state.installing || state.modelBusy}
           onClick={() => state.indexCleanedOutput(batch, false)}>Index output</button>
       </>}
       <VerifyFolder folder={run.output_dir} reports={state.folderReports} save={state.saveFolderReport} />
@@ -152,7 +152,7 @@ export function LibraryCatalog(props: CatalogProps) {
 
   return <section className="card stack library-catalog" aria-label="File and process catalog">
     <div className="actions justify-between">
-      <TabList label="Library views" items={lenses} active={lens} select={selectLens}
+      <TabList label="Catalog views" items={lenses} active={lens} select={selectLens}
         idFor={(_, i) => `catalog-${i}`}
         renderLabel={tab => <>{tab}{tab === "Needs attention" && attention > 0 &&
           <span className="chip warning">{attention}</span>}</>} />

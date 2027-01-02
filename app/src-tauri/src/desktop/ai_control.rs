@@ -254,7 +254,7 @@ impl From<&PiiScrubPreview> for PreviewSummary {
                     if warning.ends_with("is kept unchanged and excluded from readback.") {
                         "A kept column is excluded from readback."
                     } else {
-                        "Review the warning in Clean data."
+                        "Review the warning in Prepare Data."
                     }
                 })
                 .collect(),
@@ -687,13 +687,18 @@ impl AiControlState {
         let payload = match path {
             "/v1/navigate" => {
                 let view = body.remove("view").ok_or(BAD)?;
-                if !matches!(
-                    view.as_str(),
-                    Some("Home" | "Library" | "Ask" | "Clean data" | "Settings")
-                ) || !body.is_empty()
-                {
+                if !body.is_empty() {
                     return Err(BAD);
                 }
+                let view = match view.as_str() {
+                    Some("Prepare Data" | "Home" | "Clean data") => "Prepare Data",
+                    Some("Manage Data" | "Library") => "Manage Data",
+                    Some("Published Data") => "Published Data",
+                    Some("Search" | "Ask") => "Search",
+                    Some("Connect to My AI" | "AI apps") => "Connect to My AI",
+                    Some("Settings") => "Settings",
+                    _ => return Err(BAD),
+                };
                 json!({"kind":"navigate","view":view})
             }
             "/v1/sources" => {
@@ -1632,6 +1637,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn navigation_normalizes_legacy_views_and_accepts_business_views() {
+        let f = Fixture::new();
+        let token = f.allow().await;
+        for (name, expected) in [
+            ("Home", "Prepare Data"),
+            ("Clean data", "Prepare Data"),
+            ("Library", "Manage Data"),
+            ("Ask", "Search"),
+            ("AI apps", "Connect to My AI"),
+            ("Prepare Data", "Prepare Data"),
+            ("Manage Data", "Manage Data"),
+            ("Published Data", "Published Data"),
+            ("Search", "Search"),
+            ("Connect to My AI", "Connect to My AI"),
+            ("Settings", "Settings"),
+        ] {
+            let mut changed = f.state.0.lock().unwrap().changed.subscribe();
+            let request = f.call(
+                "navigate",
+                Some(json!({"view":name,"explanation":"Change view"})),
+                &token,
+            );
+            let ack = async {
+                changed.changed().await.unwrap();
+                let status = f.state.0.lock().unwrap().status();
+                assert_eq!(status["action"], json!({"kind":"navigate","view":expected}));
+                let snapshot = Snapshot {
+                    view: expected.into(),
+                    ..Default::default()
+                };
+                f.state
+                    .finish(status["action_id"].as_str().unwrap(), snapshot, None, None)
+                    .unwrap();
+            };
+            let ((code, reply), ()) = tokio::join!(request, ack);
+            assert_eq!(code, 200);
+            assert_eq!(reply["view"], expected);
+        }
+        let invalid = json!({"view":"Unknown","explanation":"Change view"});
+        assert_eq!(f.call("navigate", Some(invalid), &token).await.0, 400);
+    }
+
+    #[tokio::test]
     async fn polling_and_action_acknowledgement_are_scoped_to_the_request() {
         let f = Fixture::new();
         let id = f.authorize().await;
@@ -1660,7 +1708,7 @@ mod tests {
             assert_eq!(
                 f.call(
                     "navigate",
-                    Some(json!({"view":"Ask","explanation":"Go to search"})),
+                    Some(json!({"view":"Search","explanation":"Go to search"})),
                     token
                 )
                 .await

@@ -18,11 +18,11 @@ const report = checkpoint => window.__TAURI_INTERNALS__.invoke('self_test', { ch
     }
   };
   const navigate = async name => {
-    const selector = `nav a[href="#${name.toLowerCase().replace(' ', '-')}"]`;
+    const selector = `nav a[href="#${name.toLowerCase().replaceAll(' ', '-')}"]`;
     await wait(() => document.querySelector(selector));
     document.querySelector(selector).click();
     await wait(() => document.querySelector(selector)?.getAttribute('aria-current') === 'page'
-      && activeView()?.getAttribute('aria-label') === (name === 'Ask' ? 'Ask your library' : name));
+      && activeView()?.getAttribute('aria-label') === name);
     await report('view: ' + name);
   };
   const ipc = (command, args) => window.__TAURI_INTERNALS__.invoke(command, args);
@@ -175,8 +175,8 @@ const report = checkpoint => window.__TAURI_INTERNALS__.invoke('self_test', { ch
   }
   if (window.__VZ_SMOKE__.acquisition) {
     await navigate('Settings');
-    await wait(() => document.querySelector('#tab-Models'));
-    document.querySelector('#tab-Models').click();
+    await wait(() => document.querySelector('#tab-install-models'));
+    document.querySelector('#tab-install-models').click();
     await report('acquisition: empty model directory, awaiting model status');
     await wait(() => downloadButton() && !downloadButton().disabled);
     // Acquisition owns a 900s total budget and at most three UI attempts, in
@@ -201,7 +201,9 @@ const report = checkpoint => window.__TAURI_INTERNALS__.invoke('self_test', { ch
   }
   const pipelineDeadline = Date.now() + 300000;
   const pipelineWait = predicate => wait(predicate, Math.max(1, pipelineDeadline - Date.now()));
-  await navigate('Library');
+  await navigate('Manage Data');
+  await pipelineWait(() => document.querySelector('#tab-Raw'));
+  document.querySelector('#tab-Raw').click();
   await pipelineWait(() => activeView().querySelector('#library-folder'));
   const folder = activeView().querySelector('#library-folder');
   const pathEntry = folder.closest('details');
@@ -215,7 +217,7 @@ const report = checkpoint => window.__TAURI_INTERNALS__.invoke('self_test', { ch
   button('Index folder').click();
   await pipelineWait(() => document.querySelector('#index-feedback').textContent.includes('20/20') && !button('Index folder').disabled);
   await report('indexed');
-  await navigate('Ask');
+  await navigate('Search');
   const question = document.querySelector('#question');
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(question, query);
   question.dispatchEvent(new Event('input', { bubbles: true }));
@@ -322,10 +324,10 @@ const report = checkpoint => window.__TAURI_INTERNALS__.invoke('self_test', { ch
     }
   }
   await navigate('Settings');
-  await pipelineWait(() => document.querySelector('#tab-About'));
-  document.querySelector('#tab-About').click();
-  const diagnosticsSelector = 'main > .view[aria-label="Settings"] details';
-  await pipelineWait(() => document.querySelector('#tab-About[aria-selected="true"]')
+  await pipelineWait(() => document.querySelector('#tab-general-about'));
+  document.querySelector('#tab-general-about').click();
+  const diagnosticsSelector = 'main > .view[aria-label="Settings"] #panel-general-about details';
+  await pipelineWait(() => document.querySelector('#tab-general-about[aria-selected="true"]')
     && document.querySelector(diagnosticsSelector));
   const diagnostics = document.querySelector(diagnosticsSelector);
   diagnostics.querySelector('summary').click();

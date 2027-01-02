@@ -6,6 +6,7 @@ import userEvent from "@testing-library/user-event";
 import App, { readableFolder, formatIndexProgress } from "./App";
 import { version } from "../package.json";
 import { licenceName } from "./licence";
+import { readFileSync } from "node:fs";
 
 const listingCurrent = {pack_id: "550e8400-e29b-41d4-a716-446655440000", generation: "550e8400-e29b-41d4-a716-446655440001", review_hash: "a".repeat(64)};
 function listingFixture() {
@@ -32,16 +33,95 @@ function mockListing(protectedColumns = ["embedding", "doc_id", "chunk_id", "tex
       if (params.changes?.edits["README.md"]) review.metadata_inventory[0].value = params.changes.edits["README.md"];
       return {current: listingCurrent, review};
     }
-    if (command === "listing_review") return {...review, accepted_review_hash: listingCurrent.review_hash};
+    if (command === "listing_review") return {...review, accepted_review_hash: listingCurrent.review_hash,
+      staged_artifacts: [{artifact: "review/documents.parquet"}]};
     return {available: false};
   });
 }
 async function openListing() {
   render(<App />);
-  await userEvent.click(await screen.findByRole("link", {name: "Publish"}));
+  await userEvent.click(await screen.findByRole("link", {name: "Published Data"}));
   await userEvent.click(await screen.findByRole("button", {name: "Review what your buyer receives"}));
   return screen.findByRole("region", {name: "What your buyer receives"});
 }
+
+it("keeps Published Data available without preview and reflects the current index and staged draft", async () => {
+  modelsInvoke.mockResolvedValue({...readyModels, last_indexed_folder: "/reports"});
+  render(<App />);
+  const link = screen.getByRole("link", {name: "Published Data"});
+  fireEvent.click(link);
+  expect(await screen.findByText("Indexed — ready when publishing is enabled")).toBeVisible();
+  expect(screen.getByText(/Live listing submission opens when enabled/)).toBeVisible();
+  expect(screen.queryByRole("button", {name: /submit|publish/i})).not.toBeInTheDocument();
+  expect(invoke).not.toHaveBeenCalledWith("listing_sources", undefined);
+  mockListing();
+  fireEvent.click(screen.getByRole("link", {name: "Manage Data"}));
+  expect(screen.getByRole("tab", {name: "Fixed"})).toHaveAttribute("aria-selected", "true");
+  fireEvent.click(link);
+  fireEvent.click(await screen.findByRole("button", {name: "Review what your buyer receives"}));
+  fireEvent.click(await screen.findByRole("checkbox", {name: /Include unsupported.pdf/}));
+  fireEvent.click(screen.getByRole("button", {name: "Rebuild purchaser preview"}));
+  const accept = await screen.findByRole("button", {name: "Accept this exact generation"});
+  expect(screen.getByText("Indexed — ready to prepare")).toBeVisible();
+  expect(screen.queryByText("Draft staged")).toBeNull();
+  fireEvent.click(screen.getByRole("checkbox", {name: /I reviewed/}));
+  fireEvent.click(accept);
+  expect(await screen.findByText("Draft staged")).toBeVisible();
+  expect(at("Published").getByText("Draft staged")).toBeVisible();
+  expect(screen.getByRole("table", {name: "Indexed folder"})).toBeVisible();
+  expect(screen.queryByText("Published", {selector: ".chip"})).toBeNull();
+});
+
+it("offers the browser prompt independently of local control and keeps advanced setup collapsed", async () => {
+  const user = userEvent.setup();
+  const guideDir = "../crates/vz-pack/src/pii_scrub";
+  const guideTemplate = readFileSync(guideDir + "/handoff.rs", "utf8");
+  const guideSchema = readFileSync(guideDir + "/handoff-schema.json", "utf8");
+  const template = guideTemplate.split('r#"')[1].split('"#,')[0];
+  const guide_markdown = template
+    .replaceAll("{{", "{").replaceAll("}}", "}").replace("{schema}", guideSchema);
+  piiInvoke.mockResolvedValue({ guide_markdown });
+  render(<App />);
+  await user.click(screen.getByRole("link", {name: "Connect to My AI"}));
+  expect(screen.getByText(/Advanced: Claude Desktop/).closest("details")!.open).toBe(false);
+  await user.click(screen.getByText("Browser AI and saved configuration"));
+  await user.click(screen.getByRole("button", {name: "Copy self-contained browser prompt"}));
+  await screen.findByText("Prompt copied.");
+  const prompt = await navigator.clipboard.readText();
+  expect(prompt).toContain("## Session paths");
+  expect(prompt).toContain("## Ask me four questions");
+  expect(prompt).toContain(guideSchema.trim());
+  expect(prompt).not.toMatch(/live API|Live local control|control\.sock|\/v1\/|authorize|bearer|token in memory/i);
+  expect(piiInvoke).toHaveBeenCalledWith("pii_prepare_ai_handoff", undefined);
+  expect(piiInvoke).not.toHaveBeenCalledWith("ai_control_start", expect.anything());
+});
+
+it("prepares a Gateway handoff only after acceptance and clears it when the draft changes", async () => {
+  mockListing();
+  const original = invoke.getMockImplementation()!;
+  invoke.mockImplementation((command, args) => command === "get_listing_handoff" ? {handoff: "local-draft"} : original(command, args));
+  const review = within(await openListing());
+  fireEvent.click(await review.findByRole("checkbox", {name: /Include unsupported.pdf/}));
+  fireEvent.click(review.getByRole("button", {name: "Rebuild purchaser preview"}));
+  const accept = await review.findByRole("button", {name: "Accept this exact generation"});
+  expect(review.queryByRole("region", {name: "ai.market draft"})).toBeNull();
+  fireEvent.click(review.getByRole("checkbox", {name: /I reviewed/}));
+  fireEvent.click(accept);
+  const draft = within(await review.findByRole("region", {name: "ai.market draft"}));
+  fireEvent.change(draft.getByLabelText("Title"), {target: {value: "Reports"}});
+  fireEvent.click(draft.getByRole("checkbox", {name: /rights/}));
+  fireEvent.click(draft.getByRole("button", {name: "Prepare listing handoff"}));
+  expect(await draft.findByDisplayValue("local-draft")).toBeVisible();
+  expect(invoke).toHaveBeenCalledWith("get_listing_handoff", {
+    current: listingCurrent,
+    request: {
+      draft: {title: "Reports", brief: "", description: "", category: "", tags: ""},
+      target: {type: "gateway", names: ["documents.parquet"]},
+    },
+  });
+  fireEvent.change(draft.getByLabelText("Title"), {target: {value: "Updated"}});
+  expect(draft.queryByDisplayValue("local-draft")).toBeNull();
+});
 
 it("requires explicit unsupported exclusions, exposes full inventory pages/search and never preselects acceptance", async () => {
   mockListing();
@@ -274,13 +354,24 @@ beforeEach(() => {
   invoke.mockResolvedValue({ available: false });
   modelsInvoke.mockResolvedValue(readyModels);
 });
-// Tests select the owning view before reaching controls moved by A7.
-function at(view: "Ask" | "Library" | "AI apps" | "Settings" | "Diagnostics" | "Models" | "About" | "Updates") {
-  const link = within(screen.getByRole("navigation", {name: "Main navigation"})).getByRole("link", {name: ["Diagnostics", "Models", "Updates", "About"].includes(view) ? "Settings" : view});
+// Select the owning view and panel before interacting with its controls.
+function at(view: "Search" | "Raw" | "Fixed" | "Published" | "Connect to My AI" | "Settings" | "Diagnostics" | "Models" | "About" | "Updates") {
+  const panel = {
+    Raw: "Raw", Fixed: "Fixed", Published: "Published",
+    Settings: "Prerequisites & Connections", Models: "Install Models",
+    Updates: "General & About", About: "General & About", Diagnostics: "General & About",
+    Search: undefined, "Connect to My AI": undefined,
+  }[view];
+  const name = ["Raw", "Fixed", "Published"].includes(view) ? "Manage Data" : panel ? "Settings" : view;
+  const link = within(screen.getByRole("navigation", {name: "Main navigation"})).getByRole("link", {name});
   if (!link.hasAttribute("aria-current")) fireEvent.click(link);
-  if (view === "Settings" || view === "Models" || view === "Updates" || view === "About" || view === "Diagnostics") {
-    const tab = screen.getByRole("tab", {name: view === "Diagnostics" ? "About" : view === "Settings" ? "Answers" : view});
+  if (panel) {
+    const tab = screen.getByRole("tab", {name: panel});
     if (tab.getAttribute("aria-selected") !== "true") fireEvent.click(tab);
+  }
+  if (view === "Connect to My AI") {
+    const advanced = screen.getByText("Advanced: Claude Desktop & local MCP extensions").closest("details")!;
+    if (!advanced.open) fireEvent.click(advanced.querySelector("summary")!);
   }
   if (view === "Diagnostics") {
     const details = screen.getByText("Network activity and diagnostics").closest("details")!;
@@ -291,16 +382,16 @@ function at(view: "Ask" | "Library" | "AI apps" | "Settings" | "Diagnostics" | "
   return screen;
 }
 async function pathField() {
-  at("Library");
+  at("Raw");
   const summary = await screen.findByText("Enter a path instead");
   if (!summary.closest("details")!.open) fireEvent.click(summary);
   return screen.getByLabelText("Folder");
 }
 function controlView(name: string) {
-  return at(name === "Index folder" ? "Library" : name === "Run self-test" ? "Diagnostics" : "Ask");
+  return at(name === "Index folder" ? "Raw" : name === "Run self-test" ? "Diagnostics" : "Search");
 }
 async function typeQuery() {
-  await userEvent.type(at("Ask").getByLabelText("Question or search"), "Retention policy?");
+  await userEvent.type(at("Search").getByLabelText("Question or search"), "Retention policy?");
 }
 const installCalls = () => vi.mocked(invoke).mock.calls.filter(([command]) => command === "update_install");
 const selfTestCalls = () => vi.mocked(invoke).mock.calls.filter(([command]) => command === "self_test");
@@ -351,7 +442,7 @@ it("disables the button while the command is pending", async () => {
 
 it("disables Search and Ask until the user enters a query", async () => {
   render(<App />);
-  const input = at("Ask").getByPlaceholderText("Ask a question or search your library");
+  const input = at("Search").getByPlaceholderText("Ask a question or search your library");
   const search = screen.getByRole("button", { name: "Search" });
   const ask = screen.getByRole("button", { name: "Ask" });
   await screen.findByText(/Your library is ready to search/);
@@ -383,11 +474,11 @@ it("indexes with progress then runs a search and a streaming chat", async () => 
   render(<App />);
   await typeQuery();
   await userEvent.type(await pathField(), "/documents");
-  await userEvent.click(at("Library").getByRole("button", { name: "Index folder" }));
+  await userEvent.click(at("Raw").getByRole("button", { name: "Index folder" }));
   expect(screen.getByRole("status")).toHaveTextContent("1/1 · 1 indexed · 0 skipped · 0 failed · fixture.txt");
-  await userEvent.click(at("Ask").getByRole("button", { name: "Search" }));
+  await userEvent.click(at("Search").getByRole("button", { name: "Search" }));
   expect(await screen.findByText("thirty days")).toBeInTheDocument();
-  await userEvent.click(at("Ask").getByRole("button", { name: "Ask" }));
+  await userEvent.click(at("Search").getByRole("button", { name: "Ask" }));
   expect(await screen.findByText("Thirty days [1].")).toBeInTheDocument();
   expect(screen.getByText(/\[1\] Document doc/)).toBeInTheDocument();
 });
@@ -549,7 +640,7 @@ it("shows model pins and disables the pipeline without ever downloading on start
   render(<StrictMode><App /></StrictMode>);
   await typeQuery();
   expect(await at("Models").findByRole("region", {name: "Models"})).toHaveTextContent("Search model, 1 MB · Embedding model · MIT");
-  expect(at("Ask").getByText("Search model needed: download or import it first.")).toBeInTheDocument();
+  expect(at("Search").getByText("Search model needed: download or import it first.")).toBeInTheDocument();
   for (const name of ["Index folder", "Search", "Ask"]) expect(controlView(name).getByRole("button", { name })).toBeDisabled();
   expect(modelsInvoke.mock.calls.map(([command]) => command)).toEqual(["models_status"]);
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -580,7 +671,7 @@ it("downloads only on click, streams progress, cancels, clears failure progress 
   await at("Models").findByRole("region", {name: "Models"});
   await userEvent.click(at("Models").getByRole("button", { name: /Download search model/ }));
   expect(await screen.findByText(/40 \/ 100 bytes/)).toBeInTheDocument();
-  expect(at("Ask").getByRole("button", { name: "Search" })).toBeDisabled();
+  expect(at("Search").getByRole("button", { name: "Search" })).toBeDisabled();
   await userEvent.click(at("Models").getByRole("button", { name: "Cancel" }));
   expect(await screen.findByText("Model acquisition cancelled")).toBeInTheDocument();
   expect(screen.queryByText(/40 \/ 100 bytes/)).not.toBeInTheDocument();
@@ -588,7 +679,7 @@ it("downloads only on click, streams progress, cancels, clears failure progress 
   expect(screen.queryByText(/ · Downloading$/)).not.toBeInTheDocument();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   await userEvent.click(screen.getByRole("button", { name: "Retry" }));
-  await waitFor(() => expect(at("Ask").getByRole("button", { name: "Search" })).toBeEnabled());
+  await waitFor(() => expect(at("Search").getByRole("button", { name: "Search" })).toBeEnabled());
   expect(attempts).toBe(2);
 });
 
@@ -609,7 +700,7 @@ it("imports the typed folder and displays each result without an alert", async (
 
 it("offers a collapsed manual path with the folder picker and opens it on fallback", async () => {
   render(<App />);
-  const library = at("Library");
+  const library = at("Raw");
   const details = library.getByText("Enter a path instead").closest("details")!;
   expect(details.open).toBe(false);
   expect(library.getByLabelText("Folder")).toHaveAttribute("id", "library-folder");
@@ -620,11 +711,11 @@ it("offers a collapsed manual path with the folder picker and opens it on fallba
 it.each(["", "   "])("keeps Index disabled for Folder %j", async folder => {
   render(<App />);
   await typeQuery();
-  await waitFor(() => expect(at("Ask").getByRole("button", { name: "Search" })).toBeEnabled());
+  await waitFor(() => expect(at("Search").getByRole("button", { name: "Search" })).toBeEnabled());
   expect(await pathField()).toHaveAttribute("placeholder", "Choose a folder to index");
   if (folder) await userEvent.type(await pathField(), folder);
-  expect(at("Library").getByRole("button", { name: "Index folder" })).toBeDisabled();
-  await userEvent.click(at("Library").getByRole("button", { name: "Index folder" }));
+  expect(at("Raw").getByRole("button", { name: "Index folder" })).toBeDisabled();
+  await userEvent.click(at("Raw").getByRole("button", { name: "Index folder" }));
   expect(invoke.mock.calls.some(([command]) => command === "pipeline_index")).toBe(false);
 });
 
@@ -633,7 +724,7 @@ it("indexes a manually entered library folder without file filters", async () =>
   const folder = await pathField();
   expect(folder).toHaveAttribute("id", "library-folder");
   await userEvent.type(folder, "/documents");
-  await userEvent.click(at("Library").getByRole("button", { name: "Index folder" }));
+  await userEvent.click(at("Raw").getByRole("button", { name: "Index folder" }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith("pipeline_index", {
     folder: "/documents", progress: expect.anything(), includeFiles: undefined, excludeFiles: undefined,
   }));
@@ -649,8 +740,8 @@ it("shows the folder and verification state when the catalog blocks indexing", a
   });
   render(<App />);
   await userEvent.type(await pathField(), "/clean");
-  await userEvent.click(at("Library").getByRole("button", { name: "Index folder" }));
-  const alert = await screen.findByText(/Verify folder in Library/);
+  await userEvent.click(at("Raw").getByRole("button", { name: "Index folder" }));
+  const alert = await screen.findByText(/Verify folder in Manage Data/);
   expect(alert).toHaveTextContent("/clean/report.txt");
   expect(alert).toHaveTextContent("modified since verification");
   expect(alert).not.toHaveTextContent("[object Object]");
@@ -660,7 +751,7 @@ it("shows the final skipped-folder report when no files could be processed", asy
   const pending = deferred();
   invoke.mockImplementation(async command => command === "pipeline_index" ? pending.promise : { available: false });
   render(<App />);
-  const library = at("Library");
+  const library = at("Raw");
   await userEvent.type(await pathField(), "/source");
   await userEvent.click(library.getByRole("button", { name: "Index folder" }));
   const status = library.getByRole("status");
@@ -684,7 +775,7 @@ it("shows committed removals alongside an unfinished re-index alert", async () =
     return { available: false };
   });
   render(<App />);
-  const library = at("Library");
+  const library = at("Raw");
   const index = library.getByRole("button", { name: "Index folder" });
   await waitFor(() => expect(index).toBeEnabled());
   await userEvent.click(index);
@@ -706,7 +797,7 @@ it.each([true, false])("shows a keyword search warning with semantic hits availa
   });
   render(<App />);
   await typeQuery();
-  const askView = at("Ask");
+  const askView = at("Search");
   await userEvent.click(askView.getByRole("button", { name: "Search" }));
   const notice = hasHits ? "Keyword search unavailable for some files; showing meaning-based results" : "Keyword search unavailable for some files";
   expect(await askView.findByText(notice)).toBeInTheDocument();
@@ -723,14 +814,14 @@ it.each(["pipeline_index", "pipeline_search", "pipeline_ask"])("clears progress 
   });
   render(<App />);
   await typeQuery();
-  await waitFor(() => expect(at("Ask").getByRole("button", { name: "Search" })).toBeEnabled());
+  await waitFor(() => expect(at("Search").getByRole("button", { name: "Search" })).toBeEnabled());
   await userEvent.type(await pathField(), "/missing");
   const name = command === "pipeline_index" ? "Index folder" : command === "pipeline_search" ? "Search" : "Ask";
   await userEvent.click(controlView(name).getByRole("button", { name }));
   const alert = await screen.findByRole("alert");
   expect(alert).toHaveTextContent("Folder not found");
   expect(screen.getByRole("status")).not.toHaveTextContent("Scanning…");
-  expect(alert.closest("section")).toHaveAccessibleName(command === "pipeline_index" ? "Folders" : "Ask your library");
+  expect(alert.closest("section")).toHaveAccessibleName(command === "pipeline_index" ? "Folders" : "Search");
   expect(screen.getAllByRole("alert")).toHaveLength(1);
 });
 
@@ -744,20 +835,20 @@ it.each([readyModels, missingModels])("shows only Checking models until the firs
   expect(panel).toHaveTextContent("Checking models…");
   expect(within(panel).queryByRole("button")).not.toBeInTheDocument();
   expect(within(panel).queryByRole("list")).not.toBeInTheDocument();
-  expect(at("Ask").queryByText("Search model needed: download or import it first.")).not.toBeInTheDocument();
+  expect(at("Search").queryByText("Search model needed: download or import it first.")).not.toBeInTheDocument();
   await userEvent.type(await pathField(), "/docs");
   for (const name of ["Index folder", "Search", "Ask"]) expect(controlView(name).getByRole("button", { name })).toBeDisabled();
   expect(modelsInvoke).toHaveBeenCalledExactlyOnceWith("models_status", undefined);
   await act(async () => pending.resolve(status));
   expect(screen.queryByText("Checking models…")).not.toBeInTheDocument();
-  expect(!!at("Ask").queryByText("Search model needed: download or import it first.")).toBe(!status.ready);
+  expect(!!at("Search").queryByText("Search model needed: download or import it first.")).toBe(!status.ready);
 });
 
 it("offers retry after a startup status error without claiming models are missing", async () => {
   modelsInvoke.mockRejectedValue("Cannot read model files");
   render(<App />);
   expect(await at("Models").findByText("Cannot read model files")).toBeInTheDocument();
-  expect(at("Ask").queryByText("Search model needed: download or import it first.")).not.toBeInTheDocument();
+  expect(at("Search").queryByText("Search model needed: download or import it first.")).not.toBeInTheDocument();
   expect(at("Models").getByRole("button", { name: "Retry" })).toBeEnabled();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   modelsInvoke.mockResolvedValue(readyModels);
@@ -799,7 +890,7 @@ it("closes the Models panel after a ready import and shows one plain success lin
   expect(screen.getAllByText("Models imported and verified.")).toHaveLength(1);
   expect(screen.queryByRole("complementary", {name:"Models"})).not.toBeInTheDocument();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-  expect(at("Ask").getByRole("button", { name: "Search" })).toBeEnabled();
+  expect(at("Search").getByRole("button", { name: "Search" })).toBeEnabled();
 });
 
 it.each(["Index folder", "Search", "Ask"])("keeps the self-test label while %s runs", async name => {
@@ -807,7 +898,7 @@ it.each(["Index folder", "Search", "Ask"])("keeps the self-test label while %s r
   invoke.mockImplementation(async command => command === "update_check" ? { available: false } : pending.promise);
   render(<App />);
   await typeQuery();
-  await waitFor(() => expect(at("Ask").getByRole("button", { name: "Search" })).toBeEnabled());
+  await waitFor(() => expect(at("Search").getByRole("button", { name: "Search" })).toBeEnabled());
   await userEvent.type(await pathField(), "/docs");
   await userEvent.click(controlView(name).getByRole("button", { name }));
   expect(at("Diagnostics").getByRole("button", { name: "Run self-test" })).toBeDisabled();
@@ -823,11 +914,11 @@ it.each(["lighthouse.txt", undefined, null, ""])("renders filenames or the ID fa
   });
   render(<App />);
   await typeQuery();
-  await waitFor(() => expect(at("Ask").getByRole("button", { name: "Search" })).toBeEnabled());
-  await userEvent.click(at("Ask").getByRole("button", { name: "Search" }));
+  await waitFor(() => expect(at("Search").getByRole("button", { name: "Search" })).toBeEnabled());
+  await userEvent.click(at("Search").getByRole("button", { name: "Search" }));
   const label = `${file_name || "Document 12345678"} · Page 2`;
   expect(screen.getByRole("heading", {name: label.replace(" · ", " ")})).toBeInTheDocument();
-  await userEvent.click(at("Ask").getByRole("button", { name: "Ask" }));
+  await userEvent.click(at("Search").getByRole("button", { name: "Ask" }));
   expect(screen.queryByRole("heading", {name: label.replace(" · ", " ")})).not.toBeInTheDocument();
   expect(screen.getByText(`[1] ${label}`)).toBeInTheDocument();
 });
@@ -916,7 +1007,7 @@ it.each([false, true])("recovers from import rejection/cancellation (cancel=%s)"
   await userEvent.type(at("Models").getByLabelText("Model folder"), "/offline/models");
   await userEvent.click(at("Models").getByRole("button", { name: "Import models" }));
   expect(at("Models").getByRole("button", { name: "Import models" })).toBeDisabled();
-  expect(at("Ask").getByRole("button", { name: "Search" })).toBeDisabled();
+  expect(at("Search").getByRole("button", { name: "Search" })).toBeDisabled();
   if (cancel) await userEvent.click(at("Models").getByRole("button", { name: "Cancel" }));
   else await act(async () => pending.resolve(undefined));
   await at("Models").findByText(cancel ? "Model acquisition cancelled" : "Import failed");
@@ -928,7 +1019,7 @@ it.each([false, true])("recovers from import rejection/cancellation (cancel=%s)"
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   await userEvent.click(screen.getByRole("button", { name: "Retry" }));
   await screen.findByText("Models imported and verified.");
-  expect(at("Ask").getByRole("button", { name: "Search" })).toBeEnabled();
+  expect(at("Search").getByRole("button", { name: "Search" })).toBeEnabled();
   expect(modelsInvoke.mock.calls.filter(([command]) => command === "models_import")).toHaveLength(2);
 });
 
@@ -997,9 +1088,9 @@ it.each(["Ask", "Search"])("clears the previous %s result when Index folder star
   expect(await screen.findByText(name === "Ask" ? "Previous answer" : "Previous search hit")).toBeInTheDocument();
   if (name === "Ask") expect(screen.getByText(/Previous source.txt/)).toBeInTheDocument();
   await userEvent.type(await pathField(), "/documents");
-  await userEvent.click(at("Library").getByRole("button", { name: "Index folder" }));
+  await userEvent.click(at("Raw").getByRole("button", { name: "Index folder" }));
   expect(screen.getByRole("status")).toHaveTextContent("Scanning…");
-  expect(at("Library").getByRole("button", { name: "Index folder" })).toBeDisabled();
+  expect(at("Raw").getByRole("button", { name: "Index folder" })).toBeDisabled();
   expect(screen.queryByText("Previous answer")).not.toBeInTheDocument();
   expect(screen.queryByText(/Previous source.txt/)).not.toBeInTheDocument();
   expect(screen.queryByText("Previous search hit")).not.toBeInTheDocument();
@@ -1016,24 +1107,24 @@ it("ignores settled Ask tokens while Search runs and after its results arrive", 
   });
   render(<App />);
   await typeQuery();
-  await waitFor(() => expect(at("Ask").getByRole("button", { name: "Ask" })).toBeEnabled());
-  await userEvent.click(at("Ask").getByRole("button", { name: "Ask" }));
+  await waitFor(() => expect(at("Search").getByRole("button", { name: "Ask" })).toBeEnabled());
+  await userEvent.click(at("Search").getByRole("button", { name: "Ask" }));
   const channel = invoke.mock.calls.find(([command]) => command === "pipeline_ask")![1].tokens;
   await act(async () => askPending.resolve({ kind: "answer", text: "Completed answer", citations: [{ number: 1, doc_id: "doc", page: 1, file_name: "Old source.txt" }] }));
   const answer = screen.getByText("Completed answer");
-  await userEvent.click(at("Ask").getByRole("button", { name: "Search" }));
+  await userEvent.click(at("Search").getByRole("button", { name: "Search" }));
   expect(answer).not.toBeInTheDocument();
   expect(screen.queryByText(/Old source.txt/)).not.toBeInTheDocument();
   act(() => channel.onmessage("Late Ask token"));
   expect(answer).not.toBeInTheDocument();
   expect(screen.getByRole("status")).toHaveTextContent("Searching…");
-  expect(at("Ask").getByRole("button", { name: "Search" })).toBeDisabled();
+  expect(at("Search").getByRole("button", { name: "Search" })).toBeDisabled();
   await act(async () => searchPending.resolve({ hits: [{ chunk: { chunk_id: "new", doc_id: "doc", page: 2, text: "New search result" }, score: 1 }], unavailable: ["Unavailable.txt"] }));
   expect(screen.getByText("New search result")).toBeInTheDocument();
   expect(screen.getByText("Unavailable for search: Unavailable.txt")).toBeInTheDocument();
   expect(screen.getByRole("status")).not.toHaveTextContent("Searching…");
   expect(answer).not.toBeInTheDocument();
-  expect(at("Ask").getByRole("button", { name: "Search" })).toBeEnabled();
+  expect(at("Search").getByRole("button", { name: "Search" })).toBeEnabled();
 });
 
 
@@ -1053,8 +1144,8 @@ it("disables Search and Ask on a recipe mismatch at launch", async () => {
   render(<App />);
   await typeQuery();
   expect(await screen.findByRole("alert")).toHaveTextContent("Your library needs re-indexing for the new search model");
-  expect(at("Ask").getByRole("button", {name: "Search"})).toBeDisabled();
-  expect(at("Ask").getByRole("button", {name: "Ask"})).toBeDisabled();
+  expect(at("Search").getByRole("button", {name: "Search"})).toBeDisabled();
+  expect(at("Search").getByRole("button", {name: "Ask"})).toBeDisabled();
   expect(invoke.mock.calls.some(([command]) => command === "pipeline_search" || command === "pipeline_ask")).toBe(false);
 });
 
@@ -1063,17 +1154,17 @@ it("prefills Re-index and enables search after the recipe switch", async () => {
     .mockResolvedValue({...readyModels, needs_reindex: false});
   render(<App />);
   await typeQuery();
-  const button = await at("Library").findByRole("button", {name: "Re-index"});
+  const button = await at("Raw").findByRole("button", {name: "Re-index"});
   expect(await pathField()).toHaveValue("/previous/documents");
   await userEvent.click(button);
-  await waitFor(() => expect(at("Ask").getByRole("button", {name: "Search"})).toBeEnabled());
+  await waitFor(() => expect(at("Search").getByRole("button", {name: "Search"})).toBeEnabled());
   expect(invoke.mock.calls.some(([command, args]) => command === "pipeline_index" && args?.folder === "/previous/documents")).toBe(true);
 });
 
 it("asks for a folder when Re-index has no known source", async () => {
   modelsInvoke.mockResolvedValue({...readyModels, needs_reindex: true});
   render(<App />);
-  expect(await at("Library").findByRole("button", {name: "Re-index"})).toBeDisabled();
+  expect(await at("Raw").findByRole("button", {name: "Re-index"})).toBeDisabled();
   expect(await pathField()).toHaveValue("");
 });
 
@@ -1083,13 +1174,13 @@ it("keeps Search disabled when Re-index is cancelled", async () => {
   invoke.mockImplementation((command: string) => command === "pipeline_index" ? pending.promise : Promise.resolve({available: false}));
   render(<App />);
   await typeQuery();
-  await userEvent.click(await at("Library").findByRole("button", {name: "Re-index"}));
-  await userEvent.click(at("Library").getByRole("button", {name: "Cancel indexing"}));
+  await userEvent.click(await at("Raw").findByRole("button", {name: "Re-index"}));
+  await userEvent.click(at("Raw").getByRole("button", {name: "Cancel indexing"}));
   expect(modelsInvoke.mock.calls.some(([command]) => command === "models_cancel")).toBe(true);
   await act(async () => pending.resolve(Promise.reject("Indexing cancelled; Re-index to resume")));
-  expect(at("Ask").getByRole("button", {name: "Search"})).toBeDisabled();
-  expect(at("Ask").getByRole("button", {name: "Ask"})).toBeDisabled();
-  expect(at("Library").getByRole("button", {name: "Re-index"})).toBeEnabled();
+  expect(at("Search").getByRole("button", {name: "Search"})).toBeDisabled();
+  expect(at("Search").getByRole("button", {name: "Ask"})).toBeDisabled();
+  expect(at("Raw").getByRole("button", {name: "Re-index"})).toBeEnabled();
 });
 
 it.each([true, false])("reports unfinished Re-index with counts and allows retry while Search stays disabled (backend counts=%s)", async backendCounts => {
@@ -1103,13 +1194,13 @@ it.each([true, false])("reports unfinished Re-index with counts and allows retry
   });
   render(<App />);
   await typeQuery();
-  await userEvent.click(await at("Library").findByRole("button", {name: "Re-index"}));
+  await userEvent.click(await at("Raw").findByRole("button", {name: "Re-index"}));
   const error = await screen.findByText(/Re-index did not finish: 1 indexed, 0 skipped, 1 failed/);
   expect(error).toHaveTextContent("file.pdf: PDFium asset missing");
   expect(error.textContent?.match(/Re-index did not finish/g)).toHaveLength(1);
-  expect(at("Ask").getByRole("button", {name: "Search"})).toBeDisabled();
-  expect(at("Ask").getByRole("button", {name: "Ask"})).toBeDisabled();
-  expect(at("Library").getByRole("button", {name: "Re-index"})).toBeEnabled();
+  expect(at("Search").getByRole("button", {name: "Search"})).toBeDisabled();
+  expect(at("Search").getByRole("button", {name: "Ask"})).toBeDisabled();
+  expect(at("Raw").getByRole("button", {name: "Re-index"})).toBeEnabled();
 });
 
 it.each(["durability", "generation cleanup"])("shows a published index warning and refreshes the selected library after %s failure", async step => {
@@ -1122,10 +1213,10 @@ it.each(["durability", "generation cleanup"])("shows a published index warning a
   });
   render(<App />);
   await typeQuery();
-  await userEvent.click(await at("Library").findByRole("button", {name: "Re-index"}));
+  await userEvent.click(await at("Raw").findByRole("button", {name: "Re-index"}));
   expect(await screen.findByText(message)).toBeInTheDocument();
   expect(screen.queryByText(/Re-index did not finish/)).not.toBeInTheDocument();
-  await waitFor(() => expect(at("Ask").getByRole("button", {name: "Search"})).toBeEnabled());
+  await waitFor(() => expect(at("Search").getByRole("button", {name: "Search"})).toBeEnabled());
 });
 
 it("reports setup failure without invented zero counts", async () => {
@@ -1135,7 +1226,7 @@ it("reports setup failure without invented zero counts", async () => {
     return {available: false};
   });
   render(<App />);
-  await userEvent.click(await at("Library").findByRole("button", {name: "Re-index"}));
+  await userEvent.click(await at("Raw").findByRole("button", {name: "Re-index"}));
   expect(await screen.findByText("Re-index did not finish: engine load failed")).toBeInTheDocument();
   expect(screen.queryByText(/0 indexed/)).not.toBeInTheDocument();
 });
@@ -1166,8 +1257,8 @@ it("renders both answer paths for no_answer without a failure", async () => {
   invoke.mockImplementation(async command => command === "pipeline_ask" ? {kind:"no_answer"} : {available:false});
   render(<App />);
   await typeQuery();
-  await waitFor(() => expect(at("Ask").getByRole("button", {name:"Ask"})).toBeEnabled());
-  await userEvent.click(at("Ask").getByRole("button", {name:"Ask"}));
+  await waitFor(() => expect(at("Search").getByRole("button", {name:"Ask"})).toBeEnabled());
+  await userEvent.click(at("Search").getByRole("button", {name:"Ask"}));
   expect(await at("Models").findByText("Get written answers on this computer.")).toBeInTheDocument();
   expect(screen.getAllByText(/uses about 4.0 GB of memory \(estimate\)/).every(element => element.textContent?.includes("Works offline. Search keeps working without it."))).toBe(true);
   expect(screen.getAllByText("Disk space needed: 2.2 GB").length).toBeGreaterThan(0);
@@ -1181,8 +1272,8 @@ it.each(["downloading","checking","paused","failed"])("keeps Search and the acti
   modelsInvoke.mockResolvedValue({...readyModels,answer:{state:"ready",pin:answerPin},target:{pin:{...answerPin,sha256:"new"},state},offer:[answerTier]});
   render(<App />);
   await typeQuery();
-  await waitFor(() => expect(at("Ask").getByRole("button",{name:"Search"})).toBeEnabled());
-  expect(at("Ask").getByRole("button",{name:"Ask"})).toBeEnabled();
+  await waitFor(() => expect(at("Search").getByRole("button",{name:"Search"})).toBeEnabled());
+  expect(at("Search").getByRole("button",{name:"Ask"})).toBeEnabled();
 });
 
 it("refreshes background checking from models_changed without polling", async () => {
@@ -1190,7 +1281,7 @@ it("refreshes background checking from models_changed without polling", async ()
   render(<App />);
   await typeQuery();
   expect(await at("Models").findByText("Checking your answer model")).toBeInTheDocument();
-  expect(at("Ask").getByRole("button",{name:"Search"})).toBeEnabled();
+  expect(at("Search").getByRole("button",{name:"Search"})).toBeEnabled();
   modelsInvoke.mockResolvedValue({...readyModels,answer:{state:"ready",pin:answerPin}});
   await act(async () => { modelEvents.callback?.(); });
   await waitFor(() => expect(screen.queryByText("Checking your answer model")).not.toBeInTheDocument());
@@ -1204,11 +1295,11 @@ it("sends only the transfer cancel while adding answers and keeps Search enabled
   invoke.mockImplementation(command => command === "pipeline_ask" ? Promise.resolve({kind:"no_answer"}) : command === "answer_add" ? pending.promise : Promise.resolve({available:false}));
   render(<App />);
   await typeQuery();
-  await waitFor(() => expect(at("Ask").getByRole("button",{name:"Ask"})).toBeEnabled());
-  await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
+  await waitFor(() => expect(at("Search").getByRole("button",{name:"Ask"})).toBeEnabled());
+  await userEvent.click(at("Search").getByRole("button",{name:"Ask"}));
   await userEvent.click(await at("Models").findByRole("button",{name:/^Add answer model · /}));
-  expect(at("Ask").getByRole("button",{name:"Search"})).toBeEnabled();
-  expect(at("Ask").getByRole("button",{name:"Ask"})).toBeEnabled();
+  expect(at("Search").getByRole("button",{name:"Search"})).toBeEnabled();
+  expect(at("Search").getByRole("button",{name:"Ask"})).toBeEnabled();
   await userEvent.click(at("Models").getByRole("button",{name:"Cancel"}));
   expect(modelsInvoke).toHaveBeenCalledWith("models_cancel",{kind:"transfer"});
   await act(async () => pending.resolve(undefined));
@@ -1218,13 +1309,13 @@ it("keeps import failures visible while the verified search model remains usable
   modelsInvoke.mockImplementation(async command => command === "models_status" ? readyModels : [{file:"answer.gguf",result:"sha256 mismatch"}]);
   render(<App />);
   await typeQuery();
-  await waitFor(() => expect(at("Ask").getByRole("button",{name:"Search"})).toBeEnabled());
+  await waitFor(() => expect(at("Search").getByRole("button",{name:"Search"})).toBeEnabled());
   await userEvent.click(at("Models").getByRole("button",{name:"Import from a folder"}));
   await userEvent.type(at("Models").getByLabelText("Model folder"),"/offline/models");
   await userEvent.click(at("Models").getByRole("button",{name:"Import models"}));
   expect(await screen.findByText("answer.gguf: sha256 mismatch")).toBeInTheDocument();
-  expect(at("Ask").getByRole("button",{name:"Search"})).toBeEnabled();
-  expect(at("Ask").getByRole("button",{name:"Ask"})).toBeEnabled();
+  expect(at("Search").getByRole("button",{name:"Search"})).toBeEnabled();
+  expect(at("Search").getByRole("button",{name:"Ask"})).toBeEnabled();
   expect(screen.queryByText("Models imported and verified.")).not.toBeInTheDocument();
 });
 
@@ -1233,10 +1324,10 @@ it.each(["ready", "failed"])("clears checking Ask state when models_changed repo
   invoke.mockImplementation(async command => command === "pipeline_ask" ? {kind:"checking"} : {available:false});
   render(<App />);
   await typeQuery();
-  await waitFor(() => expect(at("Ask").getByRole("button",{name:"Ask"})).toBeEnabled());
-  await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
+  await waitFor(() => expect(at("Search").getByRole("button",{name:"Ask"})).toBeEnabled());
+  await userEvent.click(at("Search").getByRole("button",{name:"Ask"}));
   expect(at("Models").getAllByText("Checking your answer model")).toHaveLength(1);
-  expect(at("Ask").getByRole("button",{name:"Search"})).toBeEnabled();
+  expect(at("Search").getByRole("button",{name:"Search"})).toBeEnabled();
   modelsInvoke.mockResolvedValue({...readyModels,answer:{state,pin:answerPin}});
   await act(async () => { modelEvents.callback?.(); });
   await waitFor(() => expect(screen.queryByText("Checking your answer model")).not.toBeInTheDocument());
@@ -1249,8 +1340,8 @@ it("shows Checking during a cold Ask when verification could not be recorded", a
   invoke.mockImplementation(command => command === "pipeline_ask" ? pending.promise : Promise.resolve({available:false}));
   render(<App />);
   await typeQuery();
-  await waitFor(() => expect(at("Ask").getByRole("button",{name:"Ask"})).toBeEnabled());
-  await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
+  await waitFor(() => expect(at("Search").getByRole("button",{name:"Ask"})).toBeEnabled());
+  await userEvent.click(at("Search").getByRole("button",{name:"Ask"}));
   expect(screen.getByRole("status")).toHaveTextContent("Checking your answer model");
   await act(async () => pending.resolve({kind:"answer",text:"Thirty days [1].",citations:[{number:1,doc_id:"doc",page:1}]}));
   expect(screen.getByRole("status")).not.toHaveTextContent("Checking your answer model");
@@ -1267,8 +1358,8 @@ it("offers every eligible tier largest first and adds Qwen3-4B directly on a sea
   invoke.mockImplementation(async command => command === "pipeline_ask" ? {kind:"no_answer"} : {available:false});
   render(<App />);
   await typeQuery();
-  await waitFor(() => expect(at("Ask").getByRole("button",{name:"Ask"})).toBeEnabled());
-  await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
+  await waitFor(() => expect(at("Search").getByRole("button",{name:"Ask"})).toBeEnabled());
+  await userEvent.click(at("Search").getByRole("button",{name:"Ask"}));
   const buttons = await at("Models").findAllByRole("button",{name:/^Add answer model · /});
   expect(buttons).toHaveLength(3);
   expect(buttons.map(button => button.parentElement?.textContent)).toEqual([
@@ -1336,7 +1427,7 @@ it.each(["downloading", "checking"])("polls %s progress at most every 500 ms and
 const apiReady = {default:"api_key",api_key:{enabled:true,provider:"anthropic",key_present:true,key_last4:"1234"},consent_current:true,cleanup_pending:false};
 it("shows both answer paths and the ChatGPT explanation before setup", async () => {
  cloudInvoke.mockResolvedValue({...apiReady,default:null,api_key:{enabled:false,provider:null,key_present:false,key_last4:null}});
- render(<App />); at("Ask");
+ render(<App />); at("Search");
  expect(await screen.findByText("How should vectorAIz write answers?")).toBeInTheDocument();
  expect(screen.getByText("On this computer.")).toBeInTheDocument();
  expect(screen.getByText("With your API key.")).toBeInTheDocument();
@@ -1352,7 +1443,7 @@ it("requires disclosure, masks the key and clears it after checking", async () =
   if(command==="api_key_confirm") return fresh;
   if(command==="api_key_set") return pending.promise;
  });
- render(<App />); at("Ask");await screen.findByText("How should vectorAIz write answers?");
+ render(<App />); at("Search");await screen.findByText("How should vectorAIz write answers?");
  await userEvent.click(within(screen.getByRole("complementary",{name:"How should vectorAIz write answers?"})).getByRole("button",{name:"Set up"}));
  expect(await screen.findByText("Question and matching passages go to Anthropic.")).toBeInTheDocument();expect(screen.queryByLabelText("API key")).not.toBeInTheDocument();
  await userEvent.click(screen.getByRole("button",{name:"Use Anthropic"}));
@@ -1398,12 +1489,12 @@ it("keeps Search and Index enabled during cloud Ask and ignores cancelled callba
  render(<App />);
  await typeQuery();
  await at("Settings").findByText("Saved key ending in 1234",{exact:false});
- await userEvent.type(await pathField(),"/documents");await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
- expect(await screen.findByText("First token")).toBeInTheDocument();expect(at("Ask").getByRole("button",{name:"Search"})).toBeEnabled();expect(at("Library").getByRole("button",{name:"Index folder"})).toBeEnabled();
- await userEvent.click(at("Ask").getByRole("button",{name:"Search"}));expect(await screen.findByText("Search hit")).toBeInTheDocument();expect(screen.getByText("First token")).toBeInTheDocument();
- await userEvent.click(at("Library").getByRole("button",{name:"Index folder"}));await waitFor(()=>expect(invoke).toHaveBeenCalledWith("pipeline_index",expect.anything()));
- expect(at("Ask").getByText("First token")).toBeInTheDocument();
- await userEvent.click(at("Ask").getByRole("button",{name:"Cancel answer"}));expect(modelsInvoke).toHaveBeenCalledWith("models_cancel",{kind:"cloud"});
+ await userEvent.type(await pathField(),"/documents");await userEvent.click(at("Search").getByRole("button",{name:"Ask"}));
+ expect(await screen.findByText("First token")).toBeInTheDocument();expect(at("Search").getByRole("button",{name:"Search"})).toBeEnabled();expect(at("Raw").getByRole("button",{name:"Index folder"})).toBeEnabled();
+ await userEvent.click(at("Search").getByRole("button",{name:"Search"}));expect(await screen.findByText("Search hit")).toBeInTheDocument();expect(screen.getByText("First token")).toBeInTheDocument();
+ await userEvent.click(at("Raw").getByRole("button",{name:"Index folder"}));await waitFor(()=>expect(invoke).toHaveBeenCalledWith("pipeline_index",expect.anything()));
+ expect(at("Search").getByText("First token")).toBeInTheDocument();
+ await userEvent.click(at("Search").getByRole("button",{name:"Cancel answer"}));expect(modelsInvoke).toHaveBeenCalledWith("models_cancel",{kind:"cloud"});
  await act(async()=>{tokens!.onmessage("stale");pending.resolve({kind:"cancelled",answered_by:null});});expect(screen.queryByText(/First token|stale/)).not.toBeInTheDocument();
 });
 it("labels the chosen provider and replaces partial tokens on failure", async () => {
@@ -1411,10 +1502,10 @@ it("labels the chosen provider and replaces partial tokens on failure", async ()
  invoke.mockImplementation(async(command,args)=>{if(command==="pipeline_ask"){args.tokens.onmessage("Partial answer");return {kind:"cloud_error",reason:"quota",message:"Account out of credit",answered_by:null};}return {available:false};});
  render(<App />);
  await typeQuery();
- await at("Settings").findByText("Saved key ending in 1234",{exact:false});await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));expect(await screen.findByText("Account out of credit")).toBeInTheDocument();expect(screen.queryByText("Partial answer")).not.toBeInTheDocument();
+ await at("Settings").findByText("Saved key ending in 1234",{exact:false});await userEvent.click(at("Search").getByRole("button",{name:"Ask"}));expect(await screen.findByText("Account out of credit")).toBeInTheDocument();expect(screen.queryByText("Partial answer")).not.toBeInTheDocument();
  invoke.mockImplementation(async(command)=>command==="pipeline_ask"?{kind:"answer",text:"Answer",citations:[],answered_by:"anthropic"}:{available:false});
  expect(screen.getByText("Answered by Anthropic")).toBeVisible();
- await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));expect(within(screen.getByRole("article")).getByText("Answered by Anthropic")).toBeVisible();
+ await userEvent.click(at("Search").getByRole("button",{name:"Ask"}));expect(within(screen.getByRole("article")).getByText("Answered by Anthropic")).toBeVisible();
 });
 
 it("completes a local Ask and releases the pipeline after cloud Stop", async () => {
@@ -1430,14 +1521,14 @@ it("completes a local Ask and releases the pipeline after cloud Stop", async () 
  await typeQuery();
  await at("Settings").findByText("Saved key ending in 1234",{exact:false});
  await userEvent.type(await pathField(),"/documents");
- expect(at("Ask").getByText("Answered on this computer")).toBeVisible();
- await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
+ expect(at("Search").getByText("Answered on this computer")).toBeVisible();
+ await userEvent.click(at("Search").getByRole("button",{name:"Ask"}));
  expect(await screen.findByText("Local start")).toBeInTheDocument();
- expect(at("Ask").getByRole("button",{name:"Search"})).toBeDisabled();
+ expect(at("Search").getByRole("button",{name:"Search"})).toBeDisabled();
  await userEvent.click(at("Settings").getByRole("button",{name:"Stop using Anthropic"}));
  expect(cloudInvoke).toHaveBeenCalledWith("api_key_stop",undefined);
  await act(async () => {tokens!.onmessage(" complete");pending.resolve({kind:"answer",text:"Local start complete",citations:[],answered_by:"local"});});
- expect(await at("Ask").findByText("Local start complete")).toBeInTheDocument();
+ expect(await at("Search").findByText("Local start complete")).toBeInTheDocument();
  expect(within(screen.getByRole("article")).getByText("Answered on this computer")).toBeVisible();
  for(const name of ["Index folder","Search","Ask"]) expect(controlView(name).getByRole("button",{name})).toBeEnabled();
 });
@@ -1487,7 +1578,7 @@ it.each(["wrong provider", "keyless", "saved current"])("A8 reuses only matching
 it("uses the saved OpenAI provider from the chooser", async () => {
   const status = {...apiReady,default:null,consent_current:false,api_key:{enabled:false,provider:"openai",key_present:false,key_last4:null}};
   cloudInvoke.mockImplementation(async (command,args) => command === "api_key_disclosure" ? {version:"current",strings:[`Use your ${args.provider === "openai" ? "OpenAI" : "Anthropic"} API key`]} : status);
-  render(<App />); at("Ask");
+  render(<App />); at("Search");
   const chooser = await screen.findByRole("complementary",{name:"How should vectorAIz write answers?"});
   await userEvent.click(within(chooser).getByRole("button",{name:"Set up"}));
   expect(await screen.findByText("Use your OpenAI API key")).toBeInTheDocument();
@@ -1516,7 +1607,7 @@ it("offers answer models after turning off the smallest model from the smaller-m
   expect(screen.queryByRole("button",{name:/^Switch to /})).not.toBeInTheDocument();
   await userEvent.click(at("Models").getByRole("button",{name:"Turn off"}));
   await waitFor(() => expect(screen.queryByRole("button",{name:"Turn off"})).not.toBeInTheDocument());
-  await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
+  await userEvent.click(at("Search").getByRole("button",{name:"Ask"}));
   expect(await screen.findByRole("complementary",{name:"How should vectorAIz write answers?"})).toBeInTheDocument();
   expect(await at("Models").findAllByRole("button",{name:/^Add answer model · /})).toHaveLength(3);
 });
@@ -1531,8 +1622,8 @@ it("keeps the offered tier rows in place through download, checking and completi
   invoke.mockImplementation(async command => command === "pipeline_ask" ? {kind:"no_answer"} : command === "answer_add" ? pending.promise : {available:false});
   const {container} = render(<App />);
   await typeQuery();
-  await waitFor(() => expect(at("Ask").getByRole("button",{name:"Ask"})).toBeEnabled());
-  await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
+  await waitFor(() => expect(at("Search").getByRole("button",{name:"Ask"})).toBeEnabled());
+  await userEvent.click(at("Search").getByRole("button",{name:"Ask"}));
   await at("Models").findAllByRole("button",{name:/^Add answer model · /});
   const rows = Array.from(container.querySelectorAll("[data-answer-tier]"));
   expect(rows.map(row => row.getAttribute("data-answer-tier"))).toEqual(["2","1","0"]);
@@ -1554,8 +1645,8 @@ it("renders safe answer Markdown and leaves citations unchanged", async () => {
   invoke.mockImplementation(async command => command === "pipeline_ask" ? {kind:"answer",text:'**bold** and *italic* [1]\n- item\n<script>alert(1)</script> [web](https://example.com)',citations:[{number:1,doc_id:"doc",page:2}],answered_by:"local"} : {available:false});
   const {container} = render(<App />);
   await typeQuery();
-  await waitFor(() => expect(at("Ask").getByRole("button",{name:"Ask"})).toBeEnabled());
-  await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
+  await waitFor(() => expect(at("Search").getByRole("button",{name:"Ask"})).toBeEnabled());
+  await userEvent.click(at("Search").getByRole("button",{name:"Ask"}));
   expect(await screen.findByText("bold")).toHaveProperty("tagName","STRONG");
   expect(screen.getByText("italic")).toHaveProperty("tagName","EM");
   expect(screen.getByText("item")).toHaveProperty("tagName","LI");
@@ -1569,7 +1660,7 @@ it("A8 requires disclosure for an upgraded keyless confirmation", async () => {
   const status = {...apiReady,default:null,consent_provider:"anthropic",consent_version_current:true,consent_current:false,
     api_key:{enabled:false,provider:null,key_present:false,key_last4:null}};
   cloudInvoke.mockImplementation(async command => command === "api_key_disclosure" ? {version:"current",strings:["Use your Anthropic API key"]} : status);
-  render(<App />); at("Ask");
+  render(<App />); at("Search");
   const chooser = await screen.findByRole("complementary",{name:"How should vectorAIz write answers?"});
   expect(screen.getAllByRole("button",{name:"Set up"})).toHaveLength(1);
   await userEvent.click(within(chooser).getByRole("button",{name:"Set up"}));
@@ -1588,7 +1679,7 @@ it("requires the named app disclosure before exposing connection snippets", asyn
     if (command === "app_connect_other") return {client_id: connectedApp.client_id, bridge: "/Applications/vectorAIz.app/Contents/MacOS/vectoraiz-mcp", json: "JSON snippet", toml: "TOML snippet", command: "bridge --client id"};
   });
   render(<App />);
-  await userEvent.click(at("AI apps").getByRole("button", {name: "Connect another app"}));
+  await userEvent.click(at("Connect to My AI").getByRole("button", {name: "Connect another app"}));
   await userEvent.type(screen.getByLabelText("App name"), "Research app");
   await userEvent.click(screen.getByRole("button", {name: "Continue"}));
   expect(await screen.findByText("Your whole library")).toBeInTheDocument();
@@ -1604,7 +1695,7 @@ it("reconfirms the same AI app id without creating a replacement", async () => {
     if (command === "app_disclosure") return {version: "new", strings: ["Connect Research app", "Disclosure", "Removal boundary", "Connect Research app"]};
   });
   render(<App />);
-  await userEvent.click(await at("AI apps").findByRole("button", {name: "Review and confirm"}));
+  await userEvent.click(await at("Connect to My AI").findByRole("button", {name: "Review and confirm"}));
   await userEvent.click(await within(screen.getByRole("dialog")).findByRole("button", {name: "Connect Research app"}));
   await waitFor(() => expect(appInvoke).toHaveBeenCalledWith("app_confirm", {clientId: connectedApp.client_id, disclosureVersion: "new"}));
   expect(appInvoke.mock.calls.some(([c]) => c === "app_connect_other")).toBe(false);
@@ -1618,17 +1709,17 @@ it("shows the handoff boundary after removal and retains the working Ask path", 
   render(<App />);
   await typeQuery();
   expect(await screen.findByText("Connected to Research app. Ask in Research app, and it searches your library here.")).toBeInTheDocument();
-  expect(at("Ask").getByRole("button", {name: "Ask"})).toBeEnabled();
-  await userEvent.click(at("AI apps").getByRole("button", {name: "Remove Research app"}));
+  expect(at("Search").getByRole("button", {name: "Ask"})).toBeEnabled();
+  await userEvent.click(at("Connect to My AI").getByRole("button", {name: "Remove Research app"}));
   expect(await screen.findByText(/A result vectorAIz already sent may still arrive/)).toBeInTheDocument();
-  expect(at("Ask").getByRole("button", {name: "Ask"})).toBeEnabled();
+  expect(at("Search").getByRole("button", {name: "Ask"})).toBeEnabled();
 });
 it("shows channel and failed-save notices, activity and Retry", async () => {
   appInvoke.mockImplementation(async command => command === "app_status" ? {...appStatus(), channel_error: "vectorAIz can't open its local channel. Restart your computer, then try again.", save_failed: "Research app can't read your library until vectorAIz restarts.", recent: [{time: "now", client: "Research app", tool: "search", allowed: false, refusal_code: "access_denied", result_count: 0}]} : {});
   render(<App />);
   expect(await screen.findByText(/can't open its local channel/)).toBeInTheDocument();
   expect(screen.getByText("Research app can't read your library until vectorAIz restarts.")).toBeInTheDocument();
-  expect(at("AI apps").getByText("Refused")).toBeInTheDocument();
+  expect(at("Connect to My AI").getByText("Refused")).toBeInTheDocument();
   await userEvent.click(screen.getByRole("button", {name: "Retry"}));
   expect(appInvoke).toHaveBeenCalledWith("app_access_retry", undefined);
   expect(at("Diagnostics").getByText("AI apps connect through a local channel on this computer. vectorAIz opens no network port for them.")).toBeInTheDocument();
@@ -1641,9 +1732,9 @@ it("keeps Search retryable after an MCP-held inference lock reports busy", async
   });
   render(<App />);
   await typeQuery();
-  await userEvent.click(at("Ask").getByRole("button", {name: "Search"}));
+  await userEvent.click(at("Search").getByRole("button", {name: "Search"}));
   expect(await screen.findByRole("alert")).toHaveTextContent("vectorAIz is busy indexing. Try again in a moment.");
-  await userEvent.click(at("Ask").getByRole("button", {name: "Search"}));
+  await userEvent.click(at("Search").getByRole("button", {name: "Search"}));
   expect(await screen.findByText("Available after MCP")).toBeInTheDocument();
 });
 
@@ -1653,7 +1744,7 @@ it("shows the connected-app line and in-app chooser when no in-app answer path i
   render(<App />);
   await typeQuery();
   expect(await screen.findByText("Connected to Research app. Ask in Research app, and it searches your library here.")).toBeInTheDocument();
-  expect(at("Ask").getByRole("button", {name: "Search"})).toBeEnabled();
+  expect(at("Search").getByRole("button", {name: "Search"})).toBeEnabled();
   expect(screen.getByRole("button", {name: "Ask"})).toBeEnabled();
   expect(screen.getByRole("heading", {name:"Claude Desktop", level:3})).toBeInTheDocument();
   const chooser = screen.getByRole("complementary", {name: "How should vectorAIz write answers?"});
@@ -1664,7 +1755,7 @@ it("shows the connected-app line and in-app chooser when no in-app answer path i
 it("gives generic clients the no-call connection message", async () => {
   appInvoke.mockImplementation(async command => command === "app_status" ? appStatus() : {connected: false, reason: "no_call"});
   render(<App />);
-  await userEvent.click(await at("AI apps").findByRole("button", {name: "Test the connection"}));
+  await userEvent.click(await at("Connect to My AI").findByRole("button", {name: "Test the connection"}));
   expect(await screen.findByText("No request from this app yet. Ask it to search your vectorAIz library during the test.")).toBeInTheDocument();
   expect(screen.queryByText(/The Claude Desktop entry/)).not.toBeInTheDocument();
 });
@@ -1702,8 +1793,8 @@ it("hides unfinished emphasis during Ask and restores a finished unmatched marke
   });
   render(<App />);
   await typeQuery();
-  await waitFor(() => expect(at("Ask").getByRole("button",{name:"Ask"})).toBeEnabled());
-  await userEvent.click(at("Ask").getByRole("button",{name:"Ask"}));
+  await waitFor(() => expect(at("Search").getByRole("button",{name:"Ask"})).toBeEnabled());
+  await userEvent.click(at("Search").getByRole("button",{name:"Ask"}));
   expect(await screen.findByText("Key fa")).toBeInTheDocument();
   expect(screen.queryByText("**Key fa")).not.toBeInTheDocument();
   await act(async () => pending.resolve({kind:"answer",text:"price*",citations:[],answered_by:"local"}));
@@ -1742,7 +1833,7 @@ it.each([
 it("A3.3.1 keeps exactly one Claude connect button with chooser and open disclosure", async () => {
   cloudInvoke.mockResolvedValue({default:null,api_key:{enabled:false},consent_current:false});
   appInvoke.mockImplementation(async command => command === "app_disclosure" ? {version:"current", strings:["Connect Claude Desktop","Disclosure","Removal","Connect Claude Desktop"], extension:"Extension disclosure"} : appStatus([]));
-  render(<App />); at("Ask");
+  render(<App />); at("Search");
   await screen.findByRole("complementary",{name:"How should vectorAIz write answers?"});
   expect(screen.getAllByRole("button",{name:"Connect Claude Desktop"})).toHaveLength(1);
   await userEvent.click(screen.getByRole("button",{name:"Connect Claude Desktop"}));
@@ -1759,7 +1850,7 @@ it("A4.4 Done clears the connection dialog and every snippet", async () => {
     if(command === "app_disconnect") {connected=false; return {message:"Removed"};}
   });
   render(<App />);
-  await userEvent.click(at("AI apps").getByRole("button",{name:"Connect another app"}));
+  await userEvent.click(at("Connect to My AI").getByRole("button",{name:"Connect another app"}));
   await userEvent.type(screen.getByLabelText("App name"),"Research app");
   await userEvent.click(screen.getByRole("button",{name:"Continue"}));
   await userEvent.click(await screen.findByRole("button",{name:"Connect Research app"}));
@@ -1772,7 +1863,7 @@ it("A4.4 Done clears the connection dialog and every snippet", async () => {
 it("A4.5 renders OS display strings unchanged", async () => {
   appInvoke.mockResolvedValue({...appStatus([{...connectedApp,created_at_display:"OS connected",last_call_display:"OS last"}]),recent:[{time:"2026-11-04T11:32:45.123456Z",time_display:"OS activity",client:"Research app",tool:"search",allowed:true,result_count:2}]});
   render(<App />);
-  expect(await at("AI apps").findByText("Connected OS connected")).toBeInTheDocument();
+  expect(await at("Connect to My AI").findByText("Connected OS connected")).toBeInTheDocument();
   expect(screen.getByText("Last request OS last")).toBeInTheDocument();
   expect(screen.getByRole("row", {name:"OS activity Research app search Allowed 2"})).toBeInTheDocument();
   expect(screen.queryByText(/123456Z/)).not.toBeInTheDocument();
@@ -1781,10 +1872,10 @@ it("A3.3.4 uses set up until an allowed request and keeps Test waiting for a fre
   const pending=deferred();
   const claude={...connectedApp,app:"claude_desktop",name:"Claude Desktop",last_call:null};
   appInvoke.mockImplementation(async command => command === "app_status" ? appStatus([claude]) : pending.promise);
-  render(<App />); at("Ask");
+  render(<App />); at("Search");
   expect(await screen.findByText("Finish setting up vectorAIz in Claude Desktop, then ask it to search your vectorAIz library.")).toBeInTheDocument();
-  expect(within(screen.getByRole("region", {name:"Ask your library"})).queryByText(/^Connected to/)).not.toBeInTheDocument();
-  await userEvent.click(at("AI apps").getByRole("button",{name:"Test the connection"}));
+  expect(within(screen.getByRole("region", {name:"Search"})).queryByText(/^Connected to/)).not.toBeInTheDocument();
+  await userEvent.click(at("Connect to My AI").getByRole("button",{name:"Test the connection"}));
   expect(screen.getByText("Waiting for Claude Desktop. In a new chat in Claude Desktop, ask it to search your vectorAIz library.")).toBeInTheDocument();
   await act(async () => pending.resolve({connected:false}));
   expect(await screen.findByText(/^No request from Claude Desktop yet/)).toBeInTheDocument();
@@ -1793,7 +1884,7 @@ it("A3.3.5 refreshes delayed completion counts and tool errors on activity event
   let count=0; let error:string|undefined;
   appInvoke.mockImplementation(async () => ({...appStatus(),recent:[{time:"2026-11-04T12:00:00Z",client:"Research app",tool:"search",allowed:true,result_count:count,refusal_code:error}]}));
   render(<App />);
-  await at("AI apps").findByRole("row", {name:"Research app search Allowed 0"});
+  await at("Connect to My AI").findByRole("row", {name:"Research app search Allowed 0"});
   await act(async () => {count=3; appEvents.callback?.();});
   expect(await screen.findByRole("row", {name:"Research app search Allowed 3"})).toBeInTheDocument();
   await act(async () => {error="tool_error"; appEvents.callback?.();});
@@ -1833,7 +1924,7 @@ it.each(["/data/ai-apps/vectoraiz-claude.mcpb", "C:\\Users\\Test User\\ai-apps\\
     if(command === "app_connect_claude") return {client_id:"a".repeat(32),bundle,moved:true,opened:"reveal"};
   });
   render(<App />);
-  await userEvent.click(at("AI apps").getByRole("button",{name:"Connect Claude Desktop"}));
+  await userEvent.click(at("Connect to My AI").getByRole("button",{name:"Connect Claude Desktop"}));
   await userEvent.click(await within(screen.getByRole("dialog")).findByRole("button",{name:"Connect Claude Desktop"}));
   expect(await screen.findByText(/^Drag this file onto Claude Desktop/)).toBeInTheDocument();
   expect(screen.getByText(bundle)).toBeInTheDocument();
@@ -1850,22 +1941,22 @@ it.each(["claude_desktop", "other"])("A5.3 hides chooser Connect throughout the 
     if (command === "app_connect_other") return {client_id:connectedApp.client_id,bridge:"bridge",json:"JSON snippet",toml:"TOML snippet",command:"command"};
     return appStatus([]);
   });
-  render(<App />); at("Ask");
+  render(<App />); at("Search");
   await screen.findByRole("complementary", {name:"How should vectorAIz write answers?"});
   const opener = kind === "claude_desktop" ? "Connect Claude Desktop" : "Connect another app";
   const expectOpeners = (visible: boolean) => {
     for (const name of ["Connect Claude Desktop", "Connect another app"]) {
-      if (visible) expect(at(name === "Connect Claude Desktop" ? "Ask" : "AI apps").getByRole("button", {name})).toBeInTheDocument();
+      if (visible) expect(at(name === "Connect Claude Desktop" ? "Search" : "Connect to My AI").getByRole("button", {name})).toBeInTheDocument();
       else expect(screen.queryByRole("button", {name})).not.toBeInTheDocument();
     }
-    if (visible) expect(within(at("Ask").getByRole("complementary", {name:"How should vectorAIz write answers?"})).getByRole("button", {name:"Connect Claude Desktop"})).toBeInTheDocument();
+    if (visible) expect(within(at("Search").getByRole("complementary", {name:"How should vectorAIz write answers?"})).getByRole("button", {name:"Connect Claude Desktop"})).toBeInTheDocument();
   };
-  await userEvent.click(at(kind === "claude_desktop" ? "Ask" : "AI apps").getByRole("button", {name:opener}));
+  await userEvent.click(at(kind === "claude_desktop" ? "Search" : "Connect to My AI").getByRole("button", {name:opener}));
   await screen.findByRole("dialog");
   expectOpeners(false);
   await userEvent.click(screen.getByRole("button", {name:"Cancel"}));
   expectOpeners(true);
-  await userEvent.click(at(kind === "claude_desktop" ? "Ask" : "AI apps").getByRole("button", {name:opener}));
+  await userEvent.click(at(kind === "claude_desktop" ? "Search" : "Connect to My AI").getByRole("button", {name:opener}));
   if (kind === "other") {
     await userEvent.type(screen.getByLabelText("App name"), "Research app");
     await userEvent.click(screen.getByRole("button", {name:"Continue"}));
@@ -1906,12 +1997,12 @@ it.each([true, false])("A6.2 hides chooser Connect for a Claude client (current=
     if (command === "app_confirm") {clients = clients.map(c => c.client_id === args.clientId ? {...c,consent_current:true} : c); return {};}
     if (command === "app_disconnect") {clients = clients.filter(c => c.client_id !== args.clientId); return {message:"Removed"};}
   });
-  render(<App />); at("Ask");
+  render(<App />); at("Search");
   const chooser = await screen.findByRole("complementary", {name:"How should vectorAIz write answers?"});
-  await at("AI apps").findByRole("button", {name:"Remove Claude Desktop"});
+  await at("Connect to My AI").findByRole("button", {name:"Remove Claude Desktop"});
   expect(within(chooser).queryByRole("button", {name:"Connect Claude Desktop"})).not.toBeInTheDocument();
   if (!current) {
-    await userEvent.click(at("AI apps").getByRole("button", {name:"Review and confirm"}));
+    await userEvent.click(at("Connect to My AI").getByRole("button", {name:"Review and confirm"}));
     expect(screen.queryByRole("button", {name:"Review and confirm"})).not.toBeInTheDocument();
     await userEvent.click(await screen.findByRole("button", {name:"Grant access"}));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
@@ -1921,25 +2012,25 @@ it.each([true, false])("A6.2 hides chooser Connect for a Claude client (current=
     expect(screen.queryByRole("button", {name:"Review and confirm"})).not.toBeInTheDocument();
     expect(within(chooser).queryByRole("button", {name:"Connect Claude Desktop"})).not.toBeInTheDocument();
   }
-  await userEvent.click(at("AI apps").getByRole("button", {name:"Remove Claude Desktop"}));
-  expect(await within(at("Ask").getByRole("complementary", {name:"How should vectorAIz write answers?"})).findByRole("button", {name:"Connect Claude Desktop"})).toBeInTheDocument();
+  await userEvent.click(at("Connect to My AI").getByRole("button", {name:"Remove Claude Desktop"}));
+  expect(await within(at("Search").getByRole("complementary", {name:"How should vectorAIz write answers?"})).findByRole("button", {name:"Connect Claude Desktop"})).toBeInTheDocument();
 });
 
 it.each(["revoked Claude", "other app"])("A6.2 shows chooser Connect with only a %s client", async kind => {
   const client = kind === "revoked Claude" ? {...connectedApp,app:"claude_desktop",name:"Claude Desktop",revoked:true} : connectedApp;
   cloudInvoke.mockResolvedValue({default:null,api_key:{enabled:false},consent_current:false});
   appInvoke.mockResolvedValue(appStatus([client]));
-  render(<App />); at("Ask");
+  render(<App />); at("Search");
   const chooser = await screen.findByRole("complementary", {name:"How should vectorAIz write answers?"});
   await waitFor(() => expect(appInvoke).toHaveBeenCalledWith("app_status", undefined));
   expect(within(chooser).getByRole("button", {name:"Connect Claude Desktop"})).toBeInTheDocument();
 });
 
-it("A7 opens on Home and reaches all six views by Tab and Enter with aria-current", async () => {
+it("A7 opens on Prepare Data and reaches all six views by Tab and Enter with aria-current", async () => {
   render(<App />);
-  expect(screen.getByRole("heading", {name:"Home"})).toBeVisible();
+  expect(screen.getByRole("heading", {name:"Prepare Data"})).toBeVisible();
   const user = userEvent.setup();
-  for (const name of ["Home", "Library", "Ask", "Clean data", "AI apps", "Settings"]) {
+  for (const name of ["Prepare Data", "Manage Data", "Published Data", "Search", "Connect to My AI", "Settings"]) {
     await user.tab();
     const link = screen.getByRole("link", {name});
     expect(link).toHaveFocus();
@@ -1949,28 +2040,28 @@ it("A7 opens on Home and reaches all six views by Tab and Enter with aria-curren
   }
 });
 
-it("A7 keeps the update banner on every view and manual results in Settings > Updates", async () => {
+it("A7 keeps the update banner on every view and manual results in Settings > General & About", async () => {
   invoke.mockResolvedValue(available);
   render(<App />);
   await screen.findByText("vectorAIz 0.0.3 is available");
-  for (const name of ["Library", "AI apps", "Settings", "Ask"]) {
+  for (const name of ["Manage Data", "Connect to My AI", "Settings", "Search"]) {
     await userEvent.click(screen.getByRole("link", {name}));
     expect(screen.getByRole("button", {name:"Install and restart"})).toBeVisible();
     expect(screen.getByRole("button", {name:"Later"})).toBeVisible();
   }
   await userEvent.click(screen.getByRole("link", {name:"Settings"}));
   invoke.mockResolvedValue({available:false});
-  await userEvent.click(screen.getByRole("tab", {name:"Updates"}));
+  await userEvent.click(screen.getByRole("tab", {name:"General & About"}));
   await userEvent.click(screen.getByRole("button", {name:"Check for updates"}));
   const updates = screen.getByRole("region", {name:"Updates"});
   expect(await within(updates).findByText("vectorAIz is up to date.")).toBeVisible();
-  await userEvent.click(screen.getByRole("tab", {name:"About"}));
+  await userEvent.click(screen.getByRole("tab", {name:"General & About"}));
   const diagnostics = screen.getByText("Network activity and diagnostics").closest("details")!;
   expect(diagnostics.open).toBe(false);
   expect(within(diagnostics).getByText("Update checks: github.com (aidotmarket release downloads)")).toBeInTheDocument();
 });
 
-it.each(["download", "cancel", "error"])("A7 fresh profile downloads from Ask, focuses Cancel, and keeps %s feedback in Models", async outcome => {
+it.each(["download", "cancel", "error"])("A7 fresh profile downloads from Search, focuses Cancel, and keeps %s feedback in Models", async outcome => {
   const pending = deferred();
   modelsInvoke.mockImplementation(async (command, args) => {
     if (command === "models_status") return missingModels;
@@ -1982,7 +2073,7 @@ it.each(["download", "cancel", "error"])("A7 fresh profile downloads from Ask, f
       modelsInvoke.mockResolvedValue(readyModels);
     }
   });
-  render(<App />); at("Ask");
+  render(<App />); at("Search");
   await userEvent.click(await screen.findByRole("button", {name:/Download search model/}));
   expect(screen.getByRole("link", {name:"Settings"})).toHaveAttribute("aria-current", "page");
   expect(screen.getByRole("button", {name:"Cancel"})).toHaveFocus();
@@ -1994,9 +2085,9 @@ it.each(["download", "cancel", "error"])("A7 fresh profile downloads from Ask, f
   if (outcome !== "download") expect(within(models).getByRole("button", {name:"Retry"})).toBeVisible();
 });
 
-it("A7 import from Ask focuses Model folder and keeps import results in Settings > Models", async () => {
+it("A7 import from Search focuses Model folder and keeps import results in Settings > Install Models", async () => {
   modelsInvoke.mockImplementation(async command => command === "models_status" ? missingModels : [{file:"test.gguf",result:"sha256 mismatch"}]);
-  render(<App />); at("Ask");
+  render(<App />); at("Search");
   await userEvent.click(await screen.findByRole("button", {name:"Import from a folder"}));
   expect(screen.getByLabelText("Model folder")).toHaveFocus();
   await userEvent.type(screen.getByLabelText("Model folder"), "/models");
@@ -2004,7 +2095,7 @@ it("A7 import from Ask focuses Model folder and keeps import results in Settings
   expect(await within(screen.getByRole("region", {name:"Models"})).findByText("test.gguf: sha256 mismatch")).toBeVisible();
 });
 
-it.each(["success", "error", "cancel"])("A7 Add answer model from Ask reveals and focuses offers; acquisition %s stays in Models", async outcome => {
+it.each(["success", "error", "cancel"])("A7 Add answer model from Search reveals and focuses offers; acquisition %s stays in Models", async outcome => {
   const pending = deferred();
   const status = {...readyModels,answer:{state:"none"},offer:[answerTier]};
   modelsInvoke.mockImplementation(async command => {
@@ -2016,7 +2107,7 @@ it.each(["success", "error", "cancel"])("A7 Add answer model from Ask reveals an
     if (command === "answer_add") {await pending.promise; if (outcome !== "success") throw outcome === "cancel" ? "Model acquisition cancelled" : "Download failed";}
     return {available:false};
   });
-  render(<App />); at("Ask");
+  render(<App />); at("Search");
   await userEvent.click(await screen.findByRole("button", {name:"Add answer model"}));
   const add = await screen.findByRole("button", {name:/^Add answer model · /});
   expect(add).toHaveFocus();
@@ -2028,16 +2119,16 @@ it.each(["success", "error", "cancel"])("A7 Add answer model from Ask reveals an
   expect(screen.getByRole("link", {name:"Settings"})).toHaveAttribute("aria-current", "page");
 });
 
-it.each(["local", "api_key"])("A7 inline %s choice on Ask focuses the surviving Question or search input", async path => {
+it.each(["local", "api_key"])("A7 inline %s choice on Search focuses the surviving Question or search input", async path => {
   modelsInvoke.mockResolvedValue({...readyModels,answer:{state:"ready",pin:answerPin}});
   cloudInvoke.mockImplementation(async (command, args) => command === "answer_path_set" ? {...apiReady,default:args.path} : {...apiReady,default:null});
-  render(<App />); at("Ask");
+  render(<App />); at("Search");
   await userEvent.click(await screen.findByRole("button", {name:path === "local" ? "Use on this computer" : "Use your API key"}));
   expect(screen.getByLabelText("Question or search")).toHaveFocus();
   expect(screen.queryByRole("complementary", {name:"How should vectorAIz write answers?"})).not.toBeInTheDocument();
 });
 
-it.each(["success", "cancel", "disclosure error", "confirm error", "save error"])("A7 API setup from Ask keeps %s in Answers and follows focus targets", async outcome => {
+it.each(["success", "cancel", "disclosure error", "confirm error", "save error"])("A7 API setup from Search keeps %s in Answers and follows focus targets", async outcome => {
   let saved = false;
   const fresh = {...apiReady,default:null,api_key:{enabled:false,provider:null,key_present:false,key_last4:null},consent_current:false};
   cloudInvoke.mockImplementation(async command => {
@@ -2046,7 +2137,7 @@ it.each(["success", "cancel", "disclosure error", "confirm error", "save error"]
     if (command === "api_key_confirm") {if (outcome === "confirm error") throw "Consent failed"; return fresh;}
     if (command === "api_key_set") {if (outcome === "save error") throw "Key rejected"; saved = true; return apiReady;}
   });
-  render(<App />); at("Ask");
+  render(<App />); at("Search");
   await userEvent.click(await screen.findByRole("button", {name:"Set up"}));
   const answers = screen.getByRole("region", {name:"Answers"});
   expect(within(answers).getByRole("dialog")).toBeVisible();
@@ -2054,7 +2145,7 @@ it.each(["success", "cancel", "disclosure error", "confirm error", "save error"]
   if (outcome === "cancel" || outcome === "disclosure error") {
     if (outcome === "disclosure error") expect(await within(answers).findByText("Disclosure unavailable")).toBeVisible();
     await userEvent.click(screen.getByRole("button", {name:"Cancel"}));
-    expect(screen.getByRole("link", {name:"Ask"})).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("link", {name:"Search"})).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("button", {name:"Set up"})).toHaveFocus();
     return;
   }
@@ -2075,7 +2166,7 @@ it.each(["success", "cancel", "disclosure error", "confirm error", "save error"]
   }
 });
 
-it.each(["success", "cancel", "error"])("A7 Claude from Ask follows disclosure, card install and %s focus", async outcome => {
+it.each(["success", "cancel", "error"])("A7 Claude from Search follows disclosure, card install and %s focus", async outcome => {
   let clients: typeof connectedApp[] = [];
   const claude = {...connectedApp,app:"claude_desktop",name:"Claude Desktop",last_call:""};
   const moveMessage = "Move vectorAIz to your Applications folder and reopen it before connecting AI apps.";
@@ -2089,18 +2180,18 @@ it.each(["success", "cancel", "error"])("A7 Claude from Ask follows disclosure, 
       return {client_id:claude.client_id,bundle:"vectoraiz.mcpb",opened:"reveal"};
     }
   });
-  render(<App />); at("Ask");
+  render(<App />); at("Search");
   await userEvent.click(await screen.findByRole("button", {name:"Connect Claude Desktop"}));
   expect(await screen.findByRole("button", {name:"Grant access"})).toHaveFocus();
   if (outcome === "cancel") {
     await userEvent.click(screen.getByRole("button", {name:"Cancel"}));
-    expect(screen.getByRole("link", {name:"Ask"})).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("link", {name:"Search"})).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("button", {name:"Connect Claude Desktop"})).toHaveFocus();
     return;
   }
   await userEvent.click(screen.getByRole("button", {name:"Grant access"}));
   if (outcome === "error") {
-    expect(await screen.findByRole("status")).toHaveTextContent(moveMessage);
+    expect(await screen.findByText(moveMessage)).toBeVisible();
     await userEvent.click(screen.getByRole("button", {name:"Cancel"}));
     expect(screen.getByRole("button", {name:"Connect Claude Desktop"})).toHaveFocus();
     return;
@@ -2113,10 +2204,10 @@ it.each(["success", "cancel", "error"])("A7 Claude from Ask follows disclosure, 
   expect(appInvoke).toHaveBeenCalledWith("app_show_extension", undefined);
   await userEvent.click(within(card).getByRole("button", {name:"Done"}));
   expect(within(card).getByRole("button", {name:"Test the connection"})).toHaveFocus();
-  expect(screen.getByRole("link", {name:"AI apps"})).toHaveAttribute("aria-current", "page");
+  expect(screen.getByRole("link", {name:"Connect to My AI"})).toHaveAttribute("aria-current", "page");
 });
 
-it.each(["local", "setup cancel", "setup error", "consent_required"])("A7 cloud recovery from Ask: %s navigates and focuses its target", async outcome => {
+it.each(["local", "setup cancel", "setup error", "consent_required"])("A7 cloud recovery from Search: %s navigates and focuses its target", async outcome => {
   modelsInvoke.mockResolvedValue({...readyModels,answer:{state:"ready",pin:answerPin}});
   invoke.mockImplementation(async command => command === "pipeline_ask" ? {kind:"cloud_error",reason:outcome === "consent_required" ? "consent_required" : "quota",message:"Cloud unavailable"} : {available:false});
   cloudInvoke.mockImplementation(async (command, args) => {
@@ -2143,7 +2234,7 @@ it.each(["local", "setup cancel", "setup error", "consent_required"])("A7 cloud 
 it.each([[true,false], [false,true], [true,true], [false,false]])("A7 empty-library privacy (API enabled=%s, Claude connected=%s)", async (api, claude) => {
   cloudInvoke.mockResolvedValue({...apiReady,default:api ? "api_key" : null,api_key:{...apiReady.api_key,enabled:api,key_present:api}});
   appInvoke.mockResolvedValue(appStatus(claude ? [{...connectedApp,app:"claude_desktop",name:"Claude Desktop"}] : []));
-  render(<App />); at("Ask");
+  render(<App />); at("Search");
   await screen.findByRole("complementary", {name:"How should vectorAIz write answers?"}).catch(() => {});
   await waitFor(() => expect(appInvoke).toHaveBeenCalledWith("app_status",undefined));
   const footer = document.querySelector(".sidebar footer")!;
@@ -2152,7 +2243,7 @@ it.each([[true,false], [false,true], [true,true], [false,false]])("A7 empty-libr
   expect(screen.queryByText("Your documents and questions stay on this computer.")).not.toBeInTheDocument();
   if (api) expect(screen.getByText("Answered by Anthropic")).toBeVisible();
   else expect(screen.queryByText("Answered on this computer")).not.toBeInTheDocument();
-  await userEvent.click(screen.getByRole("link", {name:"Settings"}));
+  at("Settings");
   // Transfer descriptions remain in the chooser whenever its original condition holds.
   if (!api) {
     expect(screen.getByText(/Your question and the matching passages go to the provider/)).toBeVisible();
@@ -2160,15 +2251,15 @@ it.each([[true,false], [false,true], [true,true], [false,false]])("A7 empty-libr
   }
 });
 
-it("A7 routes Ask Re-index to Library and keeps indexing errors out of Ask", async () => {
+it("A7 routes Ask Re-index to Manage Data and keeps indexing errors out of Ask", async () => {
   modelsInvoke.mockResolvedValue({...readyModels,needs_reindex:true,last_indexed_folder:"/docs"});
   invoke.mockImplementation(async command => {if (command === "pipeline_index") throw "Index failed"; return {available:false};});
-  render(<App />); at("Ask");
+  render(<App />); at("Search");
   await userEvent.click(await screen.findByRole("button", {name:"Re-index"}));
-  expect(screen.getByRole("link", {name:"Library"})).toHaveAttribute("aria-current", "page");
+  expect(screen.getByRole("link", {name:"Manage Data"})).toHaveAttribute("aria-current", "page");
   const folders = screen.getByRole("region", {name:"Folders"});
   expect(await within(folders).findByRole("alert")).toHaveTextContent("Re-index did not finish: Index failed");
-  await userEvent.click(screen.getByRole("link", {name:"Ask"}));
+  await userEvent.click(screen.getByRole("link", {name:"Search"}));
   expect(screen.queryByText(/Re-index did not finish/)).not.toBeInTheDocument();
 });
 
@@ -2194,7 +2285,7 @@ it("A7 keeps focus on the Settings answer-path select after an inline selection"
   modelsInvoke.mockResolvedValue({...readyModels,answer:{state:"ready",pin:answerPin}});
   cloudInvoke.mockImplementation(async (command, args) => command === "answer_path_set" ? {...apiReady,default:args.path} : apiReady);
   render(<App />);
-  await userEvent.click(screen.getByRole("link", {name:"Settings"}));
+  at("Settings");
   const select = await screen.findByLabelText("Answer path");
   select.focus();
   await userEvent.selectOptions(select, "local");
@@ -2202,7 +2293,7 @@ it("A7 keeps focus on the Settings answer-path select after an inline selection"
   expect(select).toHaveValue("local");
 });
 
-it("A7 attributes a cloud error finishing during indexing to Ask, then an index error to Library", async () => {
+it("A7 attributes a cloud error finishing during indexing to Ask, then an index error to Manage Data", async () => {
   const asking = deferred();
   const indexing = deferred();
   cloudInvoke.mockResolvedValue(apiReady);
@@ -2214,28 +2305,28 @@ it("A7 attributes a cloud error finishing during indexing to Ask, then an index 
   render(<App />);
   await typeQuery();
   await userEvent.click(await screen.findByRole("button", {name:"Ask"}));
-  await userEvent.click(screen.getByRole("link", {name:"Library"}));
+  at("Raw");
   await userEvent.type(await pathField(), "/docs");
   await userEvent.click(screen.getByRole("button", {name:"Index folder"}));
   await act(async () => asking.resolve({kind:"cloud_error",message:"Cloud unavailable"}));
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-  await userEvent.click(screen.getByRole("link", {name:"Ask"}));
+  await userEvent.click(screen.getByRole("link", {name:"Search"}));
   expect(screen.getByRole("alert")).toHaveTextContent("Cloud unavailable");
   await act(async () => progress.onmessage({completed:1,failed:0,skipped:0,total:2,path:"fixture.txt"}));
   expect(screen.getByRole("alert")).toHaveTextContent("Cloud unavailable");
   expect(screen.queryByText(/1\/2 · 1 indexed/)).not.toBeInTheDocument();
-  await userEvent.click(screen.getByRole("link", {name:"Library"}));
+  at("Raw");
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   expect(screen.getByRole("status")).toHaveTextContent("1/2 · 1 indexed");
-  await userEvent.click(screen.getByRole("link", {name:"Ask"}));
+  await userEvent.click(screen.getByRole("link", {name:"Search"}));
   await act(async () => indexing.resolve(Promise.reject("Index unavailable")));
   expect(screen.getByRole("alert")).toHaveTextContent("Cloud unavailable");
   expect(screen.queryByText(/Index unavailable/)).not.toBeInTheDocument();
-  await userEvent.click(screen.getByRole("link", {name:"Library"}));
+  at("Raw");
   expect(within(screen.getByRole("region", {name:"Folders"})).getByRole("alert")).toHaveTextContent("Re-index did not finish: 1 indexed, 0 skipped, 0 failed, 2 total; Index unavailable");
 });
 
-it.each(["chooser", "cloud recovery", "automatic consent recovery"])("A7 reopens active API setup from Ask via %s", async origin => {
+it.each(["chooser", "cloud recovery", "automatic consent recovery"])("A7 reopens active API setup from Search via %s", async origin => {
   const fresh = {...apiReady,default:null,api_key:{enabled:false,provider:null,key_present:false,key_last4:null},consent_current:false};
   cloudInvoke.mockImplementation(async command => command === "api_key_disclosure"
     ? {version:"current",strings:["Title", "Transfer", "Billing", "Removal", "I understand"]}
@@ -2243,13 +2334,13 @@ it.each(["chooser", "cloud recovery", "automatic consent recovery"])("A7 reopens
   invoke.mockImplementation(async command => command === "pipeline_ask"
     ? {kind:"cloud_error",reason:origin === "automatic consent recovery" ? "consent_required" : "quota",message:"Cloud unavailable"}
     : {available:false});
-  render(<App />); at("Ask");
+  render(<App />); at("Search");
   if (origin !== "chooser") await typeQuery();
   if (origin !== "chooser") await userEvent.click(await screen.findByRole("button", {name:"Ask"}));
   const trigger = () => screen.getByRole("button", {name:origin === "chooser" ? "Set up" : "Use your Anthropic or OpenAI API key"});
   if (origin !== "automatic consent recovery") await userEvent.click(await screen.findByRole("button", {name:origin === "chooser" ? "Set up" : "Use your Anthropic or OpenAI API key"}));
   expect(await screen.findByLabelText("Provider")).toHaveFocus();
-  await userEvent.click(screen.getByRole("link", {name:"Ask"}));
+  await userEvent.click(screen.getByRole("link", {name:"Search"}));
   await userEvent.click(trigger());
   expect(screen.getByRole("link", {name:"Settings"})).toHaveAttribute("aria-current", "page");
   const answers = screen.getByRole("region", {name:"Answers"});
@@ -2262,7 +2353,7 @@ it.each(["chooser", "cloud recovery", "automatic consent recovery"])("A7 reopens
 it.each(["stored disabled key", "credential cleanup", "non-revoked app", "revoked app", "fresh"])("A7 first-run privacy respects %s", async state => {
   cloudInvoke.mockResolvedValue({...apiReady,default:null,api_key:{...apiReady.api_key,enabled:false,key_present:state === "stored disabled key"},cleanup_pending:state === "credential cleanup"});
   appInvoke.mockResolvedValue(appStatus(state.includes("app") ? [{...connectedApp,revoked:state === "revoked app"}] : []));
-  render(<App />); at("Ask");
+  render(<App />); at("Search");
   await screen.findByRole("complementary", {name:"How should vectorAIz write answers?"});
   await waitFor(() => expect(appInvoke).toHaveBeenCalledWith("app_status", undefined));
   expect(!!screen.queryByText(/Everything stays on this computer/)).toBe(state === "fresh" || state === "revoked app");
@@ -2294,16 +2385,16 @@ it.each([
 ])("A8 folder summary normalizes %s in both views", async (folder, path, name) => {
   expect(readableFolder(folder)).toEqual({path, name});
   modelsInvoke.mockResolvedValue({...readyModels,last_indexed_folder:folder});
-  render(<App />); at("Ask");
+  render(<App />); at("Search");
   expect(await screen.findByTitle(path)).toHaveTextContent(name);
   expect(screen.getByTitle(path).textContent).toBe(name);
-  expect(within(at("Library").getByRole("table", { name: "Indexed folder" })).getByText(path)).toBeInTheDocument();
+  expect(within(at("Published").getByRole("table", { name: "Indexed folder" })).getByText(path)).toBeInTheDocument();
   expect(await pathField()).toHaveValue(path);
   expect(screen.queryByText(/\\\\\?\\/)).not.toBeInTheDocument();
   invoke.mockImplementation(async command => command === "pipeline_index" ? {completed:2,skipped:1,failed:0,total:3} : {available:false});
   await userEvent.click(screen.getByRole("button", {name:"Index folder"}));
   await waitFor(() => expect(screen.getByRole("button", {name:"Index folder"})).toBeEnabled());
-  at("Ask");
+  at("Search");
   expect(screen.getByTitle(path).textContent).toBe(`${name} · 3`);
 });
 it("A8 omits an unknown library summary and does not invent a count", async () => {
@@ -2316,7 +2407,7 @@ it.each([null, "local", "api_key"] as const)("A8 chooser reflects selected sourc
   modelsInvoke.mockResolvedValue({...readyModels,answer:{state:"ready",pin:answerPin}});
   render(<App />);
   await waitFor(() => expect(cloudInvoke).toHaveBeenCalled());
-  for (const view of ["Ask", "Settings"] as const) {
+  for (const view of ["Search", "Settings"] as const) {
     at(view);
     expect(!!screen.queryByRole("complementary", {name:"How should vectorAIz write answers?"})).toBe(source === null);
     if (view === "Settings" && source === "local") expect(screen.getByText("Answered on this computer")).toBeInTheDocument();
@@ -2335,7 +2426,7 @@ it.each([null, "local", "api_key"] as const)("A8 Search and Ask survive every cl
     expect(screen.getByRole("button", {name:"Search"})).toBeEnabled();
     expect(screen.getByRole("button", {name:"Ask"})).toBeEnabled();
     expect(!!screen.queryByRole("complementary", {name:"How should vectorAIz write answers?"})).toBe(!source);
-    expect(within(screen.getByRole("region", {name:"Ask your library"})).queryByText(/^Connected to/)).not.toBeInTheDocument();
+    expect(within(screen.getByRole("region", {name:"Search"})).queryByText(/^Connected to/)).not.toBeInTheDocument();
     cleanup();
   }
 });
@@ -2347,7 +2438,7 @@ it("A8 a stale no_answer cannot override a newly selected source", async () => {
   await typeQuery();
   await userEvent.click(await screen.findByRole("button", {name:"Ask"}));
   await userEvent.click(await screen.findByRole("button", {name:"Use on this computer"}));
-  for (const view of ["Ask", "Settings"] as const) {
+  for (const view of ["Search", "Settings"] as const) {
     at(view);
     expect(screen.queryByRole("complementary", {name:"How should vectorAIz write answers?"})).not.toBeInTheDocument();
   }
@@ -2367,7 +2458,7 @@ it.each(["cancel", "failure"])("A8 local chooser survives offers and acquisition
   if (outcome === "cancel") await userEvent.click(screen.getByRole("button", {name:"Cancel"}));
   await act(async () => { if (outcome === "failure") acquisition.reject("Download failed"); else acquisition.resolve(undefined); });
   if (outcome === "failure") expect(screen.getByText("Download failed")).toBeInTheDocument();
-  at("Ask");
+  at("Search");
   await userEvent.click(screen.getByRole("button", {name:"Ask"}));
   await userEvent.click(screen.getByRole("button", {name:"Add answer model"}));
   expect(at("Settings").getByRole("button", {name:"Add answer model"})).toBeInTheDocument();
@@ -2390,7 +2481,7 @@ it("A8 uses only a known document count from existing indexing progress", async 
   await userEvent.type(await pathField(), "/Users/max/Documents");
   await userEvent.click(screen.getByRole("button", {name:"Index folder"}));
   await waitFor(() => expect(screen.getByRole("button", {name:"Index folder"})).toBeEnabled());
-  at("Ask");
+  at("Search");
   expect(await screen.findByTitle("/Users/max/Documents")).toHaveTextContent("Documents · 3");
 });
 
@@ -2407,7 +2498,7 @@ it.each(["anthropic", "openai"] as const)("A8 %s setup confirms before entry, di
     if (command === "api_key_stop") state = {...state,default:null,consent_current:false,consent_provider:undefined,api_key:{...state.api_key,enabled:false,key_present:false,key_last4:null}};
     return state;
   });
-  render(<App />); at("Ask");
+  render(<App />); at("Search");
   await userEvent.click(await screen.findByRole("button", {name:"Set up"}));
   await userEvent.selectOptions(screen.getByLabelText("Provider"),provider);
   expect(screen.queryByLabelText("API key")).not.toBeInTheDocument();
@@ -2458,7 +2549,7 @@ it("A8 confirming a different provider leaves the streamed saved-provider answer
   await userEvent.click(await screen.findByRole("button", {name:"Use OpenAI"}));
   expect(await screen.findByLabelText("API key")).toBeInTheDocument();
   await act(async () => {tokens!.onmessage(" second");});
-  expect(at("Ask").getByText("First second")).toBeInTheDocument();
+  expect(at("Search").getByText("First second")).toBeInTheDocument();
   expect(screen.getByRole("button", {name:"Cancel answer"})).toBeInTheDocument();
   expect(modelsInvoke.mock.calls.some(([command,args]) => command === "models_cancel" && args?.kind === "cloud")).toBe(false);
   await act(async () => pending.resolve({kind:"answer",text:"Final",answered_by:"anthropic"}));
@@ -2516,7 +2607,7 @@ it("A8 a backend consent refusal while selecting an apparently current saved key
     if (command === "api_key_disclosure") return {version:"new",strings:["Use your Anthropic API key","Transfer","Billing","Removal","Use Anthropic"]};
     return {...apiReady,default:null};
   });
-  render(<App />); at("Ask");
+  render(<App />); at("Search");
   await userEvent.click(await screen.findByRole("button", {name:"Use your API key"}));
   expect(await screen.findByRole("button", {name:"Use Anthropic"})).toBeInTheDocument();
   expect(screen.queryByLabelText("API key")).not.toBeInTheDocument();
@@ -2524,32 +2615,32 @@ it("A8 a backend consent refusal while selecting an apparently current saved key
 
 const firstRunBrand = "vectorAIz is made by ai.market. It is free and source-available (Elastic License 2.0), and your documents stay on this computer. If you choose, you can list data for sale on ai.market: listing is free, and ai.market earns a 5% commission only when a listing sells.";
 
-it("B2 shows the exact branding paragraph once on first run, without repeating on Ask or restart", async () => {
+it("B2 shows the exact branding paragraph once on first run, without repeating on Search or restart", async () => {
   const mounted = render(<App />);
   await typeQuery();
   expect(await screen.findAllByText(firstRunBrand)).toHaveLength(1);
   await userEvent.click(screen.getByRole("button", {name:"Ask"}));
   expect(screen.queryByText(firstRunBrand)).not.toBeInTheDocument();
-  at("Settings"); at("Ask");
+  at("Settings"); at("Search");
   expect(screen.queryByText(firstRunBrand)).not.toBeInTheDocument();
   mounted.unmount();
-  render(<App />); at("Ask");
+  render(<App />); at("Search");
   await screen.findByText(/Your library is ready to search/);
   expect(screen.queryByText(firstRunBrand)).not.toBeInTheDocument();
 });
 
 it("B2 shows branding after the first search model becomes ready", async () => {
   modelsInvoke.mockResolvedValue(missingModels);
-  render(<App />); at("Ask");
+  render(<App />); at("Search");
   await screen.findByText("Search model needed: download or import it first.");
   expect(screen.queryByText(firstRunBrand)).not.toBeInTheDocument();
   at("Settings");
   modelsInvoke.mockResolvedValue(readyModels);
   await act(async () => { modelEvents.callback?.(); });
   expect(localStorage.getItem("vectoraiz.brand-introduction-seen")).toBeNull();
-  at("Ask");
+  at("Search");
   expect(await screen.findAllByText(firstRunBrand)).toHaveLength(1);
-  at("Library"); at("Ask");
+  at("Raw"); at("Search");
   expect(screen.queryByText(firstRunBrand)).not.toBeInTheDocument();
 });
 
@@ -2557,7 +2648,7 @@ it.each(["indexed library", "API key", "connected app"])("B2 omits the first-run
   if (state === "indexed library") modelsInvoke.mockResolvedValue({...readyModels,last_indexed_folder:"/docs"});
   if (state === "API key") cloudInvoke.mockResolvedValue(apiReady);
   if (state === "connected app") appInvoke.mockResolvedValue(appStatus([connectedApp]));
-  render(<App />); at("Ask");
+  render(<App />); at("Search");
   await waitFor(() => expect(appInvoke).toHaveBeenCalledWith("app_status", undefined));
   expect(screen.queryByText(firstRunBrand)).not.toBeInTheDocument();
 });
@@ -2609,7 +2700,7 @@ it("announces managed listing denial while keeping local library controls usable
   expect(await within(listing).findByText("Listing is disabled by your organisation. Contact IT.")).toBeInTheDocument();
   expect(within(listing).getByText("Local indexing, search and answers remain available.")).toBeInTheDocument();
   expect(within(listing).queryByRole("button")).not.toBeInTheDocument();
-  expect(at("Library").getByRole("button", {name: "Index folder"})).toBeInTheDocument();
+  expect(at("Raw").getByRole("button", {name: "Index folder"})).toBeInTheDocument();
 });
 
 it("fails closed when listing availability cannot be read", async () => {
@@ -2633,7 +2724,7 @@ it("keeps the test switch marker visible across desktop views, including managed
   at("Settings");
   expect(screen.getByText("Test switch on — listing review preview")).toBeInTheDocument();
   expect(screen.queryByRole("button", {name: "Review what your buyer receives"})).not.toBeInTheDocument();
-  at("Ask");
+  at("Search");
   expect(screen.getByText("Test switch on — listing review preview")).toBeInTheDocument();
 });
 
@@ -2677,15 +2768,16 @@ it("displays and searches specific delivered warnings including removed location
 
 it("confirms folder replacement, and cancel preserves the existing library", async () => {
   modelsInvoke.mockResolvedValue({...readyModels,last_indexed_folder:"C:/Existing library"});
-  render(<App />); at("Ask");
-  await screen.findByTitle("C:/Existing library"); at("Library");
+  render(<App />); at("Search");
+  await screen.findByTitle("C:/Existing library"); at("Raw");
   fireEvent.change(await pathField(), {target:{value:"C:/New library"}});
   await userEvent.click(screen.getByRole("button", {name:"Index folder"}));
   let dialog = within(screen.getByRole("dialog", {name:"Replace library folder?"}));
   expect(dialog.getByText("The documents in C:/Existing library will leave your library.")).toBeVisible();
   await userEvent.click(dialog.getByRole("button", {name:"Cancel"}));
   expect(invoke.mock.calls.some(([command]) => command === "pipeline_index")).toBe(false);
-  expect(screen.getByText("C:/Existing library")).toBeVisible();
+  expect(within(at("Published").getByRole("table", { name: "Indexed folder" })).getByText("C:/Existing library")).toBeVisible();
+  at("Raw");
   await userEvent.click(screen.getByRole("button", {name:"Index folder"}));
   dialog = within(screen.getByRole("dialog", {name:"Replace library folder?"}));
   await userEvent.click(dialog.getByRole("button", {name:"Replace folder"}));
@@ -2697,7 +2789,7 @@ it.each([String.raw`\\?\C:\folder\file.docx`, String.raw`\\?\UNC\server\share\fi
     if (command === "pipeline_index") { args.progress.onmessage({completed:1,failed:0,skipped:0,total:1,path}); return {completed:1,skipped:0,failed:0,total:1}; }
     return {available:false};
   });
-  render(<App />); at("Library");
+  render(<App />); at("Raw");
   fireEvent.change(await pathField(), {target:{value:"C:/folder"}});
   await userEvent.click(screen.getByRole("button", {name:"Index folder"}));
   expect(screen.getByRole("status")).toHaveTextContent(readableFolder(path).path);
@@ -2721,12 +2813,12 @@ it("pages specific warnings and searches beyond the first warning page", async (
   expect(region.getByRole("button", {name:"Previous warnings"})).toBeDisabled();
 });
 
-it("Ask Re-index confirms replacement before indexing a different Library folder", async () => {
+it("Ask Re-index confirms replacement before indexing a different input folder", async () => {
   modelsInvoke.mockResolvedValue({...readyModels,needs_reindex:true,last_indexed_folder:"C:/Existing library"});
-  render(<App />); at("Ask");
-  await screen.findByTitle("C:/Existing library"); at("Library");
+  render(<App />); at("Search");
+  await screen.findByTitle("C:/Existing library"); at("Raw");
   fireEvent.change(await pathField(), {target:{value:"C:/New library"}});
-  await userEvent.click(screen.getByRole("link", {name:"Ask"}));
+  await userEvent.click(screen.getByRole("link", {name:"Search"}));
   await userEvent.click(screen.getByRole("button", {name:"Re-index"}));
   const dialog = within(screen.getByRole("dialog", {name:"Replace library folder?"}));
   expect(dialog.getByText("The documents in C:/Existing library will leave your library.")).toBeVisible();
@@ -2757,11 +2849,11 @@ function mockSourceList(truncated = false) {
   });
 }
 
-it("selects a folder on Home and updates its stats as enumerated files are unchecked", async () => {
+it("selects a folder on Prepare Data and updates its stats as enumerated files are unchecked", async () => {
   mockSourceList(true);
   render(<App />);
   fireEvent.click(screen.getByRole("button", { name: /Index a folder/ }));
-  const home = within(screen.getByRole("region", { name: "Home" }));
+  const home = within(screen.getByRole("region", { name: "Prepare Data" }));
   const files = within(await home.findByRole("list", { name: "Selected files" }));
   expect(piiInvoke).toHaveBeenCalledWith("pii_list_sources", { paths: ["/reports"] });
   expect(home.getByRole("heading", { name: "Folder" }).closest("section")).toHaveTextContent("reports");
@@ -2798,7 +2890,7 @@ it("offers enabled inline actions for chosen files and indexes only checked file
   expect(downloaded).toBe(true);
 });
 
-it("carries chosen files into Clean data from the inline action", async () => {
+it("carries chosen files into Prepare Data from the inline action", async () => {
   mockSourceList();
   render(<App />);
   fireEvent.click(screen.getByRole("button", { name: "Choose Files…" }));
@@ -2810,7 +2902,7 @@ it("carries chosen files into Clean data from the inline action", async () => {
 
 it("preserves scrubbed filenames by default and explains anonymous IDs", () => {
   render(<App />);
-  fireEvent.click(screen.getByRole("link", { name: "Clean data" }));
+  fireEvent.click(screen.getByRole("link", { name: "Prepare Data" }));
   const name = "Replace all filenames with anonymous IDs";
   expect(screen.getByRole("checkbox", { name })).not.toBeChecked();
   fireEvent.mouseEnter(screen.getByRole("button", { name: "Info about " + name }));
@@ -2826,7 +2918,7 @@ it("preserves scrubbed filenames by default and explains anonymous IDs", () => {
 
 it("shows policy help on hover and focus and opens the matching rule from Learn more", async () => {
   render(<App />);
-  fireEvent.click(screen.getByRole("link", { name: "Clean data" }));
+  fireEvent.click(screen.getByRole("link", { name: "Prepare Data" }));
   const name = "Corporate Blocklist";
   const trigger = screen.getByRole("button", { name: "Info about " + name });
   fireEvent.mouseEnter(trigger);
@@ -2846,16 +2938,18 @@ it("shows policy help on hover and focus and opens the matching rule from Learn 
   expect(rule).toHaveFocus();
 });
 
+const aiConfig = {
+  selected_sources: ["/reports/one.csv"], output_folder: "/clean",
+  policy: {
+    mode: "category_tags", blocklist_terms: ["wh2"], allowlist_terms: ["Brand"],
+    locale: "fr-FR", strip_office_metadata: false, neutralize_filenames: true, column_actions: { Email: "keep", Private: "drop" },
+  },
+};
+
 it.each(["saved", "pasted"])("prepares the AI guide and validates %s JSON before filling PII Studio", async source => {
   const user = userEvent.setup();
   const prompt = "Read ~/.vectoraiz/WORK_WITH_MY_AI.md and connect to ~/.vectoraiz/control.sock to help me configure and run vectorAIz.";
-  const config = {
-    selected_sources: ["/reports/one.csv"], output_folder: "/clean",
-    policy: {
-      mode: "category_tags", blocklist_terms: ["wh2"], allowlist_terms: ["Brand"],
-      locale: "fr-FR", strip_office_metadata: false, neutralize_filenames: true, column_actions: { Email: "keep", Private: "drop" },
-    },
-  };
+  const config = aiConfig;
   mockSourceList();
   const picker = piiInvoke.getMockImplementation()!;
   let blocked = true;
@@ -2865,7 +2959,8 @@ it.each(["saved", "pasted"])("prepares the AI guide and validates %s JSON before
       preview_id: args.policy.column_actions.key1 ? "overridden" : "initial",
       files_scanned: 1, files_skipped: 0, warnings: [], entity_counts: {}, sample_diffs: [],
       detected_columns: [
-        { name: "Email", column_key: "key1", file_kind: "csv", entity_counts: {}, action: args.policy.column_actions.key1 ?? "keep" },
+        { name: "Email", column_key: "key1", file_kind: "csv", entity_counts: {},
+          action: args.policy.column_actions.key1 ?? args.policy.column_actions.Email ?? "replace" },
         { name: "Private", column_key: "key2", file_kind: "csv", entity_counts: {}, action: "drop" },
       ],
     };
@@ -2877,9 +2972,11 @@ it.each(["saved", "pasted"])("prepares the AI guide and validates %s JSON before
     return picker(command, args);
   });
   render(<App />);
-  fireEvent.click(screen.getByRole("link", { name: "Clean data" }));
+  fireEvent.click(screen.getByRole("link", { name: "Prepare Data" }));
   fireEvent.click(screen.getByRole("button", { name: "Work with my AI" }));
-  const dialog = within(await screen.findByRole("dialog", { name: "Work with my AI" }));
+  const dialog = within(await screen.findByRole("region", { name: "Connect to My AI" }));
+  fireEvent.click(dialog.getByRole("button", { name: "Copy one line" }));
+  await dialog.findByText("Prompt copied.");
   expect(piiInvoke).toHaveBeenCalledWith("ai_control_start", { selectedSources: [], outputFolder: null });
   expect(await navigator.clipboard.readText()).toBe(prompt);
   const pastedJson = JSON.stringify(config);
@@ -2897,7 +2994,7 @@ it.each(["saved", "pasted"])("prepares the AI guide and validates %s JSON before
   expect(screen.queryByText("/canonical/one.csv")).toBeNull();
   blocked = false;
   await user.click(load);
-  expect(await screen.findByText("/canonical/one.csv")).toBeVisible();
+  expect(await within(await screen.findByRole("region", { name: "Folders" })).findByText("/canonical/one.csv")).toBeVisible();
   expect(screen.getByText("/canonical/clean")).toBeVisible();
   expect(screen.getByRole("radio", { name: "Category Tags" })).toBeChecked();
   expect(screen.getByRole("textbox", { name: "Corporate Blocklist" })).toHaveValue("wh2");
@@ -2914,6 +3011,92 @@ it.each(["saved", "pasted"])("prepares the AI guide and validates %s JSON before
   })));
   expect(screen.getByRole("combobox", { name: /Action for Email/ })).toHaveValue("replace");
   expect(screen.getByRole("combobox", { name: /Action for Private/ })).toHaveValue("drop");
+  await user.click(screen.getByRole("checkbox", { name: "one.csv" }));
+  expect(screen.queryByRole("combobox", { name: /Action for Email/ })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Scan & Preview" }));
+  expect(await screen.findByRole("combobox", { name: /Action for Email/ })).toHaveValue("replace");
+  expect(piiInvoke).toHaveBeenCalledWith("pii_scrub_preview", expect.objectContaining({
+    sourceRoots: ["/reports/two.csv"],
+    policy: expect.objectContaining({ column_actions: { Email: "keep", Private: "drop", key1: "replace" } }),
+  }));
+  await user.click(screen.getByRole("button", { name: "Choose Folder…" }));
+  await screen.findByText("/reports");
+  await user.click(screen.getByRole("button", { name: "Scan & Preview" }));
+  expect(await screen.findByRole("combobox", { name: /Action for Email/ })).toHaveValue("replace");
+  expect(piiInvoke).toHaveBeenCalledWith("pii_scrub_preview", expect.objectContaining({
+    sourceRoots: ["/reports"], policy: expect.objectContaining({ column_actions: {} }),
+  }));
+});
+
+async function watchAiConfig() {
+  await act(async () => { fireEvent.click(screen.getByRole("link", { name: "Connect to My AI" })); });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Copy one line" })); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+}
+
+it.each(["pre-existing", "already applied"])("ignores an unchanged %s AI file across watches but allows manual loads", async scenario => {
+  mockSourceList();
+  const picker = piiInvoke.getMockImplementation()!;
+  const file = { found: true, config: aiConfig, modified_ms: Date.now() + (scenario === "pre-existing" ? -1000 : 60000) };
+  piiInvoke.mockImplementation(async (command, args) => {
+    if (command === "ai_control_start") return { prompt: "Connect", state: { enabled: true } };
+    if (command === "pii_load_ai_handoff") return file;
+    return picker(command, args);
+  });
+  render(<App />);
+  vi.useFakeTimers();
+  try {
+    const manual = async () => {
+      fireEvent.click(screen.getByText("Browser AI and saved configuration"));
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Load from my AI" })); });
+      expect(screen.getByRole("textbox", { name: "Corporate Blocklist" })).toHaveValue("wh2");
+    };
+    if (scenario === "already applied") {
+      await watchAiConfig();
+      expect(screen.getByRole("textbox", { name: "Corporate Blocklist" })).toHaveValue("wh2");
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      fireEvent.click(screen.getByRole("link", { name: "Prepare Data" }));
+      fireEvent.change(screen.getByRole("textbox", { name: "Corporate Blocklist" }), { target: { value: "my edits" } });
+      await watchAiConfig();
+      expect(screen.getByRole("region", { name: "Connect to My AI" })).toBeVisible();
+      fireEvent.click(screen.getByRole("link", { name: "Prepare Data" }));
+      expect(screen.getByRole("textbox", { name: "Corporate Blocklist" })).toHaveValue("my edits");
+    }
+    expect(piiInvoke.mock.calls.filter(([name]) => name === "pii_load_ai_handoff")).toHaveLength(
+      scenario === "pre-existing" ? 2 : 3,
+    );
+    fireEvent.click(screen.getByRole("link", { name: "Connect to My AI" }));
+    await manual();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(["pii_load_ai_handoff", "pii_resolve_paths"])("discards automatic loads suspended in %s when authorization changes", async delayed => {
+  const pending = deferred();
+  const file = { found: true, config: aiConfig, modified_ms: Date.now() + 1000 };
+  const paths = { resolved: ["/reports/one.csv", "/clean"], rejected: [] };
+  piiInvoke.mockImplementation(async command => {
+    if (command === "ai_control_start") return { prompt: "Connect", state: { enabled: true } };
+    if (command === delayed) return pending.promise;
+    if (command === "pii_load_ai_handoff") return file;
+    if (command === "pii_resolve_paths") return paths;
+    return null;
+  });
+  render(<App />);
+  vi.useFakeTimers();
+  try {
+    await watchAiConfig();
+    expect(piiInvoke.mock.calls.some(([name]) => name === delayed)).toBe(true);
+    act(() => controlEvent.callback!({ payload: { enabled: true, agent_name: "Scout" } }));
+    await act(async () => pending.resolve(delayed === "pii_load_ai_handoff" ? file : paths));
+    expect(screen.getByRole("region", { name: "Connect to My AI" })).toBeVisible();
+    fireEvent.click(screen.getByRole("link", { name: "Prepare Data" }));
+    expect(screen.getByRole("textbox", { name: "Corporate Blocklist" })).toHaveValue("");
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("opens Auto-Scrub PII from the six-link sidebar and exposes the available estate inventory", async () => {
@@ -2921,7 +3104,7 @@ it("opens Auto-Scrub PII from the six-link sidebar and exposes the available est
   render(<App />);
   const nav = within(screen.getByRole("navigation", { name: "Main navigation" }));
   expect(nav.getAllByRole("link")).toHaveLength(6);
-  fireEvent.click(nav.getByRole("link", { name: "Clean data" }));
+  fireEvent.click(nav.getByRole("link", { name: "Prepare Data" }));
   expect(screen.getByRole("heading", { name: "Auto-Scrub PII" })).toBeVisible();
   expect(screen.getByRole("button", { name: "Scan & Preview" })).toBeDisabled();
   const scrub = await screen.findByRole("tab", { name: "Auto-Scrub PII" });
@@ -2938,7 +3121,7 @@ it("opens Auto-Scrub PII from the six-link sidebar and exposes the available est
 
 async function selectScrubSources() {
   render(<App />);
-  fireEvent.click(screen.getByRole("link", { name: "Clean data" }));
+  fireEvent.click(screen.getByRole("link", { name: "Prepare Data" }));
   fireEvent.click(screen.getByRole("button", { name: "Choose Files…" }));
   await screen.findByText("/canonical/input.csv");
   fireEvent.click(screen.getByRole("button", { name: "Choose Clean Output Folder…" }));
@@ -2976,12 +3159,11 @@ it("resolves dropped sources locally and reports rejected paths with access guid
     return { resolved: [], rejected: [], rejection_reasons: [] };
   });
   render(<App />);
-  fireEvent.click(screen.getByRole("link", { name: "Clean data" }));
+  fireEvent.click(screen.getByRole("link", { name: "Prepare Data" }));
   await waitFor(() => expect(dragEvents.size).toBe(1));
   act(() => dragEvents.forEach(callback => callback({ payload: { type: "drop", paths: ["/data.csv", "/blocked"] } })));
   expect(await screen.findByText("/canonical/data.csv")).toBeVisible();
-  expect(screen.getByRole("alert")).toHaveTextContent("/blocked — permission_denied");
-  expect(screen.getByRole("alert")).toHaveTextContent("Files and Folders");
+  expect(screen.getByText(/blocked — permission_denied/)).toHaveTextContent("Files and Folders");
   expect(piiInvoke).toHaveBeenCalledWith("pii_resolve_paths", { paths: ["/data.csv", "/blocked"] });
 });
 
@@ -3067,13 +3249,78 @@ it.each(["event", "single leak", "delayed", "missing", "cancel returned false", 
   if (scenario === "cancel returned false") fireEvent.click(cancel);
   if (scenario === "event" || scenario === "single leak" || scenario === "delayed") emit("active", "failed");
   if (scenario === "missing" || scenario === "cancel returned false") {
-    expect(await screen.findByText("Zero-Leak Verified")).toBeVisible();
+    expect(await within(await screen.findByRole("region", {name:"Scrub receipt"})).findByText("Zero-Leak Verified")).toBeVisible();
   } else {
     expect(await screen.findByText(scenario === "single leak" ? "Failed — 1 leak remaining" : "Failed — 2 leaks remaining")).toBeVisible();
     expect(screen.getByText("Zero-leak verification blocked export because a residual identifier was detected in dataset-000004, column body. No files were written to your output folder.")).toBeVisible();
     expect(screen.queryByText("Zero-Leak Verified")).toBeNull();
   }
   expect(scrubEvents.size).toBe(0);
+});
+
+it.each(["resolve", "disconnect"])("protects a manual export during an AI source change (%s)", async scenario => {
+  const picker = mockScrubPicker();
+  const listing = deferred();
+  cleanedListInvoke.mockResolvedValue([cleanedBatch]);
+  piiInvoke.mockImplementation((command, args) => {
+    if (command === "pii_scrub_preview") return Promise.resolve({
+      preview_id: "dataset-a", files_scanned: 1, files_skipped: 0, warnings: [],
+      entity_counts: {}, detected_columns: [], sample_diffs: [],
+    });
+    if (command === "pii_scrub_run") return Promise.resolve({ job_id: "manual" });
+    if (command === "pii_list_sources" && args.paths[0] === "/dataset-b") return listing.promise;
+    return picker(command, args);
+  });
+  await selectScrubSources();
+  const scan = screen.getByRole("button", { name: "Scan & Preview" });
+  const run = screen.getByRole("button", { name: "Run Clean Export" });
+  await waitFor(() => expect(run).toBeEnabled());
+  const change = {
+    enabled: true, agent_name: "Scout", action_id: "switch",
+    action: { kind: "sources", sources: ["/dataset-b"], output_folder: "/output" },
+  };
+  const emit = (payload: unknown) => act(() => controlEvent.callback!({ payload }));
+  emit(change);
+  expect(piiInvoke).toHaveBeenCalledWith("pii_list_sources", { paths: ["/dataset-b"] });
+  expect(scan).toBeDisabled();
+  expect(run).toBeDisabled();
+  fireEvent.click(scan);
+  fireEvent.click(run);
+  expect(piiInvoke.mock.calls.filter(([name]) => name === "pii_scrub_preview")).toHaveLength(1);
+  expect(piiInvoke).not.toHaveBeenCalledWith("pii_scrub_run", expect.anything());
+  expect(screen.getByRole("button", { name: "Choose Files…" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Remove /canonical/input.csv" })).toBeDisabled();
+  if (scenario === "disconnect") {
+    emit({ enabled: false });
+    expect(run).toBeEnabled();
+    fireEvent.click(run);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled());
+    emit({ ...change, action_id: "blocked" });
+    await waitFor(() => expect(piiInvoke).toHaveBeenCalledWith("ai_control_action_result",
+      expect.objectContaining({ actionId: "blocked", error: "busy" })));
+    emit({ enabled: false });
+    await act(async () => listing.resolve({ files: [], total_files: 1, total_bytes: 100, truncated: false }));
+    expect(piiInvoke).not.toHaveBeenCalledWith("pii_scrub_cancel", expect.anything());
+    expect(screen.getByText("/canonical/input.csv")).toBeVisible();
+    expect(screen.queryByText("/dataset-b")).toBeNull();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
+    return;
+  }
+  at("Fixed");
+  const index = await screen.findByRole("button", { name: "Index cleaned output" });
+  expect(index).toBeDisabled();
+  fireEvent.click(index);
+  expect(invoke).not.toHaveBeenCalledWith("pipeline_index", expect.anything());
+  fireEvent.click(screen.getByRole("link", { name: "Prepare Data" }));
+  await act(async () => listing.resolve({ files: [], total_files: 1, total_bytes: 100, truncated: false }));
+  expect(screen.getByText("/dataset-b")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Scan & Preview" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Run Clean Export" })).toBeDisabled();
+  expect(screen.queryByRole("region", { name: "Scrub receipt" })).toBeNull();
+  expect(piiInvoke).toHaveBeenCalledWith("ai_control_action_result", expect.objectContaining({
+    actionId: "switch",
+    snapshot: expect.objectContaining({ selected_sources: ["/dataset-b"], preview_id: null, receipt: undefined }),
+  }));
 });
 
 it("cancels the active native preview using its start event", async () => {
@@ -3128,7 +3375,7 @@ const sweepCounts = { present: 2, possibly_changed: 1, missing: 1, unavailable: 
 
 function openCatalog() {
   render(<App />);
-  at("Library");
+  at("Fixed");
   return within(screen.getByRole("region", { name: "File and process catalog" }));
 }
 
@@ -3225,7 +3472,7 @@ it("shows conflicting relational namespaces and changed hashes in the run and it
   expect(within(screen.getByRole("region", { name: "Cleaned outputs" })).getByText("Modified since verification")).toBeVisible();
   fireEvent.click(catalog.getByRole("button", { name: "View files" }));
   expect(await catalog.findByText("Modified since verification")).toBeVisible();
-  fireEvent.click(screen.getByRole("link", { name: "Home" }));
+  fireEvent.click(screen.getByRole("link", { name: "Prepare Data" }));
   expect(screen.getByText("Modified since verification")).toBeVisible();
 });
 
@@ -3304,7 +3551,7 @@ it("inspects history, previews tracked files and writes attributed, append-only 
   expect(invoke).toHaveBeenCalledWith("clean_file_preview", expect.objectContaining({ batchId: "export", relativePath: "book-cleaned.xlsx" }));
 });
 
-it.each([false, true])("discloses kept columns and opens Library from the receipt (catalog warning: %s)", async warning => {
+it.each([false, true])("discloses kept columns and opens Manage Data from the receipt (catalog warning: %s)", async warning => {
   const picker = mockScrubPicker();
   piiInvoke.mockImplementation(async (command, args) => {
     if (command === "pii_scrub_preview") return {
@@ -3331,18 +3578,19 @@ it.each([false, true])("discloses kept columns and opens Library from the receip
   fireEvent.click(run);
   expect(await screen.findByText("Passed with exclusions (2 kept columns)")).toHaveClass("warning");
   expect(screen.queryByText("Zero-Leak Verified")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "View results in Library →" }));
+  fireEvent.click(screen.getByRole("button", { name: "View results in Manage Data →" }));
   if (warning) {
     expect(await screen.findByText(/AI: Analyst/)).toBeVisible();
     expect(screen.getByRole("tab", { name: "Runs" })).toHaveAttribute("aria-selected", "true");
     return;
   }
   expect(await screen.findByText("book.xlsx")).toBeVisible();
+  expect(screen.getByRole("tab", { name: "Fixed" })).toHaveAttribute("aria-selected", "true");
   expect(screen.getByRole("tab", { name: "Files" })).toHaveAttribute("aria-selected", "true");
   expect(invoke).toHaveBeenCalledWith("catalog_files", expect.objectContaining({ runId: "export" }));
 });
 
-it("opens the latest cleaned output from Home and expands its files in Library", async () => {
+it("opens the latest cleaned output from Prepare Data and expands its files in Manage Data", async () => {
   cleanedListInvoke.mockResolvedValue([cleanedBatch, {
     ...cleanedBatch, id: "older", output_folder: "/exports/old", exists: false,
   }]);
@@ -3374,16 +3622,21 @@ it("inspects and indexes a verified folder independently of raw file filters, th
     }
   });
   render(<App />);
-  at("Library");
+  at("Raw");
   expect(screen.getByRole("heading", { name: "Input sources" })).toBeVisible();
+  at("Published");
   expect(screen.getByRole("heading", { name: "Indexed library" })).toBeVisible();
+  at("Fixed");
   const outputs = within(screen.getByRole("region", { name: "Cleaned outputs" }));
   expect(await outputs.findByText("Cleaned from reports")).toBeVisible();
+  at("Raw");
   fireEvent.click(screen.getByRole("button", { name: "Choose Folder…" }));
   fireEvent.click(await screen.findByRole("checkbox", { name: "one.csv" }));
   expect(screen.getByText(/Indexing here uses your selected inputs/)).toBeVisible();
-  fireEvent.click(outputs.getByRole("button", { name: "View cleaned files" }));
-  fireEvent.click(await outputs.findByRole("button", { name: "book-cleaned.xlsx" }));
+  at("Fixed");
+  const fixed = within(screen.getByRole("region", { name: "Cleaned outputs" }));
+  fireEvent.click(fixed.getByRole("button", { name: "View cleaned files" }));
+  fireEvent.click(await fixed.findByRole("button", { name: "book-cleaned.xlsx" }));
   const dialog = within(await screen.findByRole("dialog", { name: "File Preview" }));
   expect(await dialog.findByText("[EMAIL_001]")).toBeVisible();
   fireEvent.click(dialog.getByRole("tab", { name: "Second" }));
@@ -3392,17 +3645,18 @@ it("inspects and indexes a verified folder independently of raw file filters, th
     batchId: "export", relativePath: "book-cleaned.xlsx", sheet: 1, offset: 200, limit: 50000,
   }));
   fireEvent.click(dialog.getByRole("button", { name: "Close" }));
-  fireEvent.click(outputs.getByRole("button", { name: "Reveal in Finder" }));
+  fireEvent.click(fixed.getByRole("button", { name: "Reveal in Finder" }));
   expect(invoke).toHaveBeenCalledWith("reveal_in_finder", { batchId: "export" });
-  fireEvent.click(outputs.getByRole("button", { name: "Index cleaned output" }));
+  fireEvent.click(fixed.getByRole("button", { name: "Index cleaned output" }));
   expect(invoke).toHaveBeenCalledWith("pipeline_index", {
     folder: cleanedBatch.output_folder, progress: expect.anything(), includeFiles: undefined, excludeFiles: undefined,
   });
-  expect(await outputs.findByText("Indexed & Ready")).toBeVisible();
+  at("Fixed");
+  expect(await screen.findByText("Indexed & Ready")).toBeVisible();
   expect(screen.queryByText(/Indexing here uses your selected inputs/)).toBeNull();
-  fireEvent.click(outputs.getByRole("button", { name: "Remove from list" }));
+  fireEvent.click(screen.getByRole("button", { name: "Remove from list" }));
   expect(invoke).toHaveBeenCalledWith("cleaned_outputs_remove", { id: "export" });
-  expect(await outputs.findByRole("button", { name: "Clean data" })).toBeVisible();
+  expect(await screen.findByRole("button", { name: "Clean data" })).toBeVisible();
 });
 
 it("downloads the search model and opens buyer review only after indexing the cleaned output", async () => {
@@ -3416,17 +3670,17 @@ it("downloads the search model and opens buyer review only after indexing the cl
     }
   });
   render(<App />);
-  at("Library");
+  at("Fixed");
   expect(await screen.findByRole("button", { name: "Download search model & index cleaned output" })).toBeEnabled();
   modelsInvoke.mockResolvedValue(readyModels);
   fireEvent.click(await screen.findByRole("button", { name: "Index & prepare for Market →" }));
-  expect(await screen.findByRole("region", { name: "Publish" })).toBeVisible();
+  expect(await screen.findByRole("region", { name: "Published Data" })).toBeVisible();
   expect(modelsInvoke).toHaveBeenCalledWith("models_download", expect.anything());
   expect(invoke).toHaveBeenCalledWith("pipeline_index", expect.objectContaining({ folder: cleanedBatch.output_folder }));
   expect(await screen.findByRole("region", { name: "What your buyer receives" })).toBeVisible();
-  at("Library");
-  fireEvent.click(await screen.findByRole("button", { name: "Publish to ai.market →" }));
-  expect(screen.getByRole("region", { name: "Publish" })).toBeVisible();
+  at("Fixed");
+  fireEvent.click(await screen.findByRole("button", { name: "Prepare for ai.market →" }));
+  expect(screen.getByRole("region", { name: "Published Data" })).toBeVisible();
   expect(invoke.mock.calls.filter(([name]) => name === "pipeline_index")).toHaveLength(1);
 });
 
@@ -3484,7 +3738,7 @@ it("filters samples, requires a fresh policy and copies only the receipt even fo
     sourceRoots: ["/canonical/input.csv"], outputDir: "/output", policy,
   });
   fireEvent.click(run);
-  expect(await screen.findByText("Zero-Leak Verified")).toBeVisible();
+  expect(await within(await screen.findByRole("region", {name:"Scrub receipt"})).findByText("Zero-Leak Verified")).toBeVisible();
   expect(piiInvoke).toHaveBeenCalledWith("pii_scrub_run", { previewId: "fresh", policy });
   expect(piiInvoke).toHaveBeenCalledWith("pii_scrub_receipt", { jobId: "export" });
   await user.click(screen.getByRole("button", { name: "Copy Receipt JSON" }));
@@ -3495,7 +3749,7 @@ it("filters samples, requires a fresh policy and copies only the receipt even fo
   fireEvent.click(screen.getByRole("button", { name: "Reveal in Finder" }));
   expect(invoke).toHaveBeenCalledWith("reveal_in_finder", { batchId: "export" });
   piiInvoke.mockResolvedValue(cleanedList);
-  fireEvent.click(screen.getByRole("button", { name: "View cleaned files in Library →" }));
+  fireEvent.click(screen.getByRole("button", { name: "View cleaned files in Manage Data →" }));
   expect(await screen.findByRole("button", { name: "book-cleaned.xlsx" })).toBeVisible();
 });
 
@@ -3516,7 +3770,7 @@ it("pages through indexed files and previews sheets, rows, truncated text and un
     return { available: false };
   });
   render(<App />);
-  at("Library");
+  at("Published");
   fireEvent.click(await screen.findByRole("button", { name: "book.xlsx" }));
   const dialog = within(screen.getByRole("dialog", { name: "File Preview" }));
   const first = await dialog.findByRole("tab", { name: "First" });
@@ -3576,13 +3830,14 @@ it("authorizes local control, applies live actions and revokes access from the t
     return picker(command, args);
   });
   render(<App />);
-  await user.click(screen.getByRole("link", { name: "Clean data" }));
+  await user.click(screen.getByRole("link", { name: "Prepare Data" }));
   await user.click(screen.getByRole("button", { name: "Work with my AI" }));
+  await user.click(screen.getByRole("button", { name: "Copy one line" }));
   expect(await screen.findByText(prompt)).toBeVisible();
   expect(await navigator.clipboard.readText()).toBe(prompt);
   emit({ enabled: true, pending_request: request });
-  expect(screen.getByText("Allow Scout to control vectorAIz?")).toBeVisible();
-  expect(screen.getByText("Preview reports")).toBeVisible();
+  expect(screen.getByText("Do you allow your AI to control vectorAIz?")).toBeVisible();
+  expect(screen.getByText(/Preview reports/)).toBeVisible();
   await user.click(screen.getByRole("button", { name: "Deny" }));
   expect(piiInvoke).toHaveBeenCalledWith("ai_control_respond", { requestId: "r1", allow: false });
   emit({ enabled: true, pending_request: { ...request, request_id: "r2" } });
@@ -3594,11 +3849,11 @@ it("authorizes local control, applies live actions and revokes access from the t
     await waitFor(() => expect(piiInvoke).toHaveBeenCalledWith("ai_control_action_result", expect.objectContaining({ actionId: id })));
     emit({ ...connected, explanation: "Preparing reports" });
   }
-  await action("1", { kind: "navigate", view: "Library" });
-  expect(screen.getByRole("heading", { name: "Library", level: 1 })).toBeVisible();
+  await action("1", { kind: "navigate", view: "Manage Data" });
+  expect(screen.getByRole("heading", { name: "Manage Data", level: 1 })).toBeVisible();
   expect(screen.getByText("Preparing reports")).toBeVisible();
   await action("2", { kind: "sources", sources: ["/reports"], output_folder: "/clean" });
-  expect(screen.getByText("/reports")).toBeVisible();
+  expect(within(screen.getByRole("region", { name: "Folders" })).getByText("/reports")).toBeVisible();
   expect(screen.getByText("/clean")).toBeVisible();
   await action("3", { kind: "policy", policy: {
     mode: "category_tags", blocklist_terms: ["project"], allowlist_terms: [], column_actions: {},
@@ -3612,7 +3867,7 @@ it("authorizes local control, applies live actions and revokes access from the t
   }));
   expect(screen.getByText("private@example.invalid")).toBeVisible();
   await action("5", { kind: "scrub" });
-  expect(screen.getByText("Zero-Leak Verified")).toBeVisible();
+  expect(within(screen.getByRole("region", {name:"Scrub receipt"})).getByText("Zero-Leak Verified")).toBeVisible();
   expect(piiInvoke).toHaveBeenCalledWith("pii_scrub_run", expect.objectContaining({ previewId: "preview" }));
   await action("6", { kind: "index" });
   expect(invoke).toHaveBeenCalledWith("pipeline_index", expect.objectContaining({ folder: "/reports" }));
