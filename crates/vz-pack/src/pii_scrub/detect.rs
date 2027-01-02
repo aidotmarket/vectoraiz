@@ -848,12 +848,12 @@ impl Detector {
                 );
             }
         } else if let Some(spill) = self.spill.as_ref().filter(|db| db.has_originals()) {
-            let Ok(matches) = spill.matches(text, cancel) else {
+            let result = spill.visit_matches(text, cancel, |start, end, kind| {
+                reserve(&mut protected, start..end, Some(kind))
+            });
+            if result.is_err() {
                 self.spill_failed = true;
                 return String::new();
-            };
-            for (start, end, kind) in matches {
-                reserve(&mut protected, start..end, Some(kind));
             }
         }
         if let Some(kind) = hint {

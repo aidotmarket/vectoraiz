@@ -226,46 +226,67 @@ impl Spill {
         self.max_words > 0 || self.min_long_len.is_some()
     }
 
+    #[cfg(test)]
     pub fn matches(&self, text: &str, cancel: &AtomicBool) -> Result<Vec<(usize, usize, Kind)>> {
         let mut matches = Vec::new();
+        self.visit_matches(text, cancel, |start, stop, kind| {
+            matches.push((start, stop, kind));
+            false
+        })?;
+        Ok(matches)
+    }
+
+    /// Visit matches left to right, longest first at each start. A reservation
+    /// rules out every shorter match at that start.
+    pub fn visit_matches(
+        &self,
+        text: &str,
+        cancel: &AtomicBool,
+        mut visit: impl FnMut(usize, usize, Kind) -> bool,
+    ) -> Result<()> {
         let lower = text.to_ascii_lowercase();
-        if self.max_words > 0 {
-            let mut lookup = self
-                .db
-                .prepare_cached("SELECT kind FROM originals WHERE key=?1")?;
-            let words: Vec<_> = word_ranges(text).collect();
-            for (i, first) in words.iter().enumerate() {
-                for last in words[i..].iter().take(self.max_words).rev() {
-                    if last.end - first.start <= self.max_len {
-                        if let Some(kind) = lookup_kind(&mut lookup, &lower[first.start..last.end])?
-                        {
-                            matches.push((first.start, last.end, kind));
-                        }
-                    }
-                }
+        let mut originals = self
+            .db
+            .prepare_cached("SELECT kind FROM originals WHERE key=?1")?;
+        let mut long = self
+            .db
+            .prepare_cached("SELECT kind FROM originals_long WHERE key=?1")?;
+        let mut prefix_lookup = self.db.prepare_cached(
+            "SELECT len FROM originals_long_lens WHERE prefix=?1 ORDER BY len DESC",
+        )?;
+        let mut last_prefix: Option<(&[u8], Vec<usize>)> = None;
+        let mut words = word_ranges(text);
+        let mut window: std::collections::VecDeque<_> =
+            words.by_ref().take(self.max_words).collect();
+        let mut candidates = Vec::new();
+
+        for (index, (start, _)) in text.char_indices().enumerate() {
+            let remaining = text.len() - start;
+            let try_long = self.min_long_len.is_some_and(|min| remaining >= min);
+            if window.is_empty() && !try_long {
+                break;
             }
-        }
-        if let Some(min) = self.min_long_len {
-            let mut lookup = self
-                .db
-                .prepare_cached("SELECT kind FROM originals_long WHERE key=?1")?;
-            let mut prefix_lookup = self.db.prepare_cached(
-                "SELECT len FROM originals_long_lens WHERE prefix=?1 ORDER BY len DESC",
-            )?;
-            let mut last_prefix: Option<(&[u8], Vec<usize>)> = None;
-            for (index, (start, _)) in text.char_indices().enumerate() {
-                if text.len() - start < min {
-                    break;
+            if index % 256 == 0 {
+                super::check(cancel)?;
+            }
+            if text[..start].chars().next_back().is_some_and(word) {
+                continue;
+            }
+
+            candidates.clear();
+            if window.front().is_some_and(|first| first.start == start) {
+                for range in &window {
+                    if range.end - start > self.max_len {
+                        break;
+                    }
+                    candidates.push((range.end, false));
                 }
-                if index % 256 == 0 {
-                    super::check(cancel)?;
-                }
-                if text[..start].chars().next_back().is_some_and(word) {
-                    continue;
-                }
-                let suffix = &lower[start..];
-                let lengths = if suffix.len() >= PREFIX_LEN {
-                    let prefix = &suffix.as_bytes()[..PREFIX_LEN];
+                window.pop_front();
+                window.extend(words.next());
+            }
+            if try_long {
+                let lengths = if remaining >= PREFIX_LEN {
+                    let prefix = &lower.as_bytes()[start..start + PREFIX_LEN];
                     if last_prefix.as_ref().is_none_or(|(last, _)| *last != prefix) {
                         let mut rows = prefix_lookup.query([prefix])?;
                         let mut lengths = Vec::new();
@@ -285,23 +306,34 @@ impl Spill {
                 };
                 for &len in self.short_long_lens.iter().chain(lengths) {
                     super::check(cancel)?;
-                    let Some(stop) = start.checked_add(len).filter(|&end| end <= text.len()) else {
-                        continue;
-                    };
-                    if !text.is_char_boundary(stop) || !bounded(text, start..stop) {
+                    if len > remaining {
                         continue;
                     }
-                    #[cfg(test)]
-                    self.long_lookups.set(self.long_lookups.get() + 1);
-                    if let Some(kind) = lookup_kind(&mut lookup, &lower[start..stop])? {
-                        // A protected span can reject a longer hit but leave this one usable.
-                        matches.push((start, stop, kind));
+                    let stop = start + len;
+                    if text.is_char_boundary(stop) && bounded(text, start..stop) {
+                        candidates.push((stop, true));
                     }
                 }
             }
-            matches.sort_by_key(|&(start, end, _)| (start, std::cmp::Reverse(end)));
+
+            candidates.sort_unstable_by_key(|&(stop, _)| std::cmp::Reverse(stop));
+            for &(stop, is_long) in &candidates {
+                let lookup = if is_long {
+                    super::check(cancel)?;
+                    #[cfg(test)]
+                    self.long_lookups.set(self.long_lookups.get() + 1);
+                    &mut long
+                } else {
+                    &mut originals
+                };
+                if let Some(kind) = lookup_kind(lookup, &lower[start..stop])? {
+                    if visit(start, stop, kind) {
+                        break;
+                    }
+                }
+            }
         }
-        Ok(matches)
+        Ok(())
     }
 }
 

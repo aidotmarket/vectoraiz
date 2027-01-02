@@ -2486,6 +2486,45 @@ fn pii_scrub_spilled_shorter_address_survives_phone_overlap() {
 }
 
 #[test]
+fn pii_scrub_spilled_overlapping_originals_stop_after_reservation() {
+    let mut detector = Detector::new(&anonymous()).unwrap();
+    detector.set_limits(100, 1);
+    detector.begin_discovery();
+    let mut spill = spill::Spill::new().unwrap();
+    for count in 13..=44 {
+        let value = "ann ".repeat(count).trim_end().to_owned();
+        detector.replace(&value, Some(detect::PERSON), false, |_, _, _| {});
+        spill
+            .insert(detect::Entry::Original(value, detect::PERSON))
+            .unwrap();
+    }
+    // Cover the four words left after 93 full matches with a short original.
+    detector.replace("ann ann ann ann", Some(detect::PERSON), false, |_, _, _| {});
+    detector.finish_source(true);
+    detector.prepare_matcher().unwrap();
+    assert!(detector.scratch_path().is_some());
+
+    let cell = "ann ".repeat(4096);
+    let actual = detector.replace(&cell, None, false, |_, _, _| {});
+    assert_eq!(actual, "[PERSON_001] ".repeat(93) + "[PERSON_002] ");
+    detector.check_spill().unwrap();
+
+    spill.prepare_matcher().unwrap();
+    let mut accepted = 0;
+    spill
+        .visit_matches(&cell, &AtomicBool::new(false), |start, stop, kind| {
+            assert_eq!(kind, detect::PERSON);
+            assert_eq!(stop - start, (4096 - start / 4).min(44) * 4 - 1);
+            accepted += 1;
+            true
+        })
+        .unwrap();
+    assert_eq!(accepted, 4096 - 12);
+    // One cached prefix with 32 lengths, then one key lookup per accepted start.
+    assert_eq!(spill.long_lookups.get(), 32 + accepted);
+}
+
+#[test]
 fn pii_scrub_spilled_dense_prefix_probes_only_distinct_lengths() {
     let mut spill = spill::Spill::new().unwrap();
     spill.begin_source().unwrap();
