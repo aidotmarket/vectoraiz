@@ -11,7 +11,14 @@ pub(crate) fn model_load_error(_: anyhow::Error) -> anyhow::Error {
 
 pub(crate) fn reindex_error(error: anyhow::Error) -> String {
     let detail = error.to_string();
-    if detail.starts_with("Re-index did not finish") || detail.starts_with("Index published;") {
+    let cause = detail
+        .strip_prefix("Re-index did not finish: ")
+        .unwrap_or(&detail);
+    if cause.starts_with(vz_core::index::CATALOG_MISMATCH) {
+        vz_core::index::CATALOG_MISMATCH.into()
+    } else if detail.starts_with("Re-index did not finish")
+        || detail.starts_with("Index published;")
+    {
         detail
     } else {
         "Re-index did not finish: indexing unavailable; retry indexing".into()
@@ -185,7 +192,13 @@ mod tests {
         std::fs::create_dir_all(source.join("nested")).unwrap();
         std::fs::write(source.join("nested/a.txt"), "A searchable original.").unwrap();
         std::fs::write(source.join("nested/b.txt"), "A searchable document.").unwrap();
-        let plan = pii_scrub::preview(&[source], &output, Default::default(), &[]).unwrap();
+        let plan = pii_scrub::preview(
+            std::slice::from_ref(&source),
+            &output,
+            Default::default(),
+            &[],
+        )
+        .unwrap();
         let receipt =
             plan.run_catalogued(&home, "run".into(), None, &Default::default(), &mut |_| {});
         assert_eq!(receipt.status, "done");
@@ -248,6 +261,18 @@ mod tests {
         scan(home.clone(), catalog_gate(&home, &home).unwrap())
             .await
             .unwrap();
+        assert_eq!(docs().len(), 2);
+
+        scan(source.clone(), catalog_gate(&home, &source).unwrap())
+            .await
+            .unwrap();
+        let active = vz_core::active_index::resolve(data.path());
+        let approved = catalog_gate(&home, &home).unwrap();
+        std::fs::create_dir(&output).unwrap();
+        std::fs::write(output.join("new.txt"), "Unverified document.").unwrap();
+        let error = scan(home.clone(), approved).await.unwrap_err();
+        assert_eq!(reindex_error(error), vz_core::index::CATALOG_MISMATCH);
+        assert_eq!(vz_core::active_index::resolve(data.path()), active);
         assert_eq!(docs().len(), 2);
     }
 
@@ -476,6 +501,18 @@ mod tests {
                 .context(outcome.clone());
             assert_eq!(reindex_error(error), outcome);
         }
+    }
+
+    #[test]
+    fn catalog_mismatch_preserves_only_fixed_guidance() {
+        let error = anyhow::anyhow!(
+            "Re-index did not finish: {}; /private/source",
+            vz_core::index::CATALOG_MISMATCH
+        );
+        assert_eq!(
+            reindex_error(error),
+            "File changed after catalog verification. Use Verify folder in Library."
+        );
     }
 
     #[test]

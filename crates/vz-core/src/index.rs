@@ -324,6 +324,9 @@ pub(crate) struct ScanOutcome {
     pub seal_updates: Vec<(String, Seal)>,
 }
 
+pub const CATALOG_MISMATCH: &str =
+    "File changed after catalog verification. Use Verify folder in Library.";
+
 /// A file under a tracked root must have an approved digest, including on reuse.
 #[derive(Default)]
 pub struct VerifiedOutputs {
@@ -496,7 +499,7 @@ pub(crate) async fn scan(
                 {
                     outcome.changed.insert(path_text.clone());
                     outcome.catalog_mismatch = true;
-                    bail!("File changed after catalog verification. Use Verify folder in Library.");
+                    bail!(CATALOG_MISMATCH);
                 }
             }
             let [staged, published] = state.unchanged(&path_text, &hash)?;

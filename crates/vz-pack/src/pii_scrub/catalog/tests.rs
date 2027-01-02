@@ -196,7 +196,7 @@ fn catalog_hash_gate_and_disk_states() {
 }
 
 #[test]
-fn catalog_gate_ignores_nested_ds_store_and_deleted_descendants() {
+fn catalog_gate_ignores_nested_ds_store_and_protects_deleted_descendants() {
     let (_temp, home, source) = setup();
     fs::create_dir(source.join("nested")).unwrap();
     fs::write(source.join("nested/one.txt"), "hello world").unwrap();
@@ -211,7 +211,10 @@ fn catalog_gate_ignores_nested_ds_store_and_deleted_descendants() {
         vz_core::pipeline::sha256(b"hello world")
     );
     fs::remove_dir_all(&folder).unwrap();
-    assert!(db.index_gate(&home, &home).unwrap().is_none());
+    let report = db.index_gate(&home, &home).unwrap().unwrap();
+    assert!(report.verified);
+    assert_eq!(report.outputs.roots, std::slice::from_ref(&folder));
+    assert!(report.outputs.digests.is_empty());
     assert!(!db.verify_folder(&home, &folder).unwrap().verified);
 }
 

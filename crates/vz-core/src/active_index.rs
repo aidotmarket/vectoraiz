@@ -1483,9 +1483,7 @@ pub(crate) async fn scan_candidate(
     if decision != ScanDecision::Publish {
         let resume = !workspace.staged()?.is_empty();
         let error = if outcome.catalog_mismatch {
-            anyhow::anyhow!(
-                "File changed after catalog verification. Use Verify folder in Library."
-            )
+            anyhow::anyhow!(crate::index::CATALOG_MISMATCH)
         } else {
             validate_publication(&outcome.stats, populated)
                 .err()

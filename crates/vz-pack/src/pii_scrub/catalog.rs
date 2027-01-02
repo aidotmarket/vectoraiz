@@ -813,7 +813,10 @@ impl Catalog {
             return Ok(None);
         }
         let mut result = Verification::default();
+        let mut all_absent = true;
         for root in tracked {
+            // Protect even absent roots against files appearing before the walk.
+            result.outputs.roots.push(root.clone());
             // The index walker never follows links below the selected directory.
             // A deleted descendant cannot contribute documents to this scan.
             if let Ok(relative) = root.strip_prefix(&folder) {
@@ -838,13 +841,10 @@ impl Catalog {
                     continue;
                 }
             }
-            result.outputs.roots.push(root.clone());
+            all_absent = false;
             self.verify_into(&root, &batches, &mut result)?;
         }
-        if result.outputs.roots.is_empty() {
-            return Ok(None);
-        }
-        result.finalize();
+        result.finalize(all_absent);
         Ok(Some(result))
     }
 
@@ -852,7 +852,7 @@ impl Catalog {
         validate_root_path(folder)?;
         let mut report = Verification::default();
         self.verify_into(folder, &super::cleaned_outputs::list(home)?, &mut report)?;
-        report.finalize();
+        report.finalize(false);
         Ok(report)
     }
 
@@ -971,10 +971,10 @@ impl Catalog {
 }
 
 impl Verification {
-    fn finalize(&mut self) {
+    fn finalize(&mut self, all_absent: bool) {
         self.mixed_relational_runs = self.run_ids.len() > 1;
         self.verified = !self.mixed_relational_runs
-            && !self.files.is_empty()
+            && (all_absent || !self.files.is_empty())
             && self.files.iter().all(|f| f.disk_state == "present");
         self.verification_scope = verification(self.verified, self.kept_columns_count);
     }

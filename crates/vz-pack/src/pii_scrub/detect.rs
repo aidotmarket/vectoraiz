@@ -874,15 +874,18 @@ fn phone_candidates(
     let mut invalid_card_end = 0;
     for (i, first) in groups.iter().enumerate() {
         let start = first.start();
-        // A date is a complete unit, even if a phone or quantity follows.
-        if overlaps(&excluded.dates, start, first.end()) {
-            continue;
-        }
         let prefix = &text[..start];
         let offset = prefix.char_indices().rev().nth(63).map_or(0, |(i, _)| i);
         let labelled = hint == Some(PHONE) || LABEL.is_match(&prefix[offset..]);
         let international = first.as_str().starts_with("00");
         let prefixed = first.as_str().starts_with(['+', '(']) || international;
+        // A phone label can introduce a date-shaped number. Never start
+        // partway through a date, including its optional time.
+        if overlaps(&excluded.dates, start, first.end())
+            && !(labelled && excluded.dates.contains_key(&start))
+        {
+            continue;
+        }
         // A trailing group inside a joined number cannot independently
         // start a phone, even if it would make a longer span with a date.
         let inside_number = matches!(prefix.as_bytes(), [.., b'0'..=b'9', b'.' | b'-' | b'/']);
@@ -896,6 +899,7 @@ fn phone_candidates(
         let joined_to_phone = follows_phone[i]
             && i > 0
             && matches!(&text[groups[i - 1].end()..start], " " | "-" | ".");
+        let area_code = first.as_str().starts_with('0') && !joined_to_phone;
         let mut digits = 0;
         let mut candidates = Vec::new();
         let mut sizes = Vec::new();
@@ -906,15 +910,19 @@ fn phone_candidates(
                 && (!matches!(separator, " " | "-" | "/" | "." | "")
                     || group.as_str().starts_with('+')
                     || excluded.boundaries.contains(&group.start())
-                    || excluded.dates.contains_key(&group.start())
+                    // A short phone prefix can precede a date-shaped local
+                    // number. A complete phone can be followed by a date.
+                    || (excluded.dates.contains_key(&group.start())
+                        && matches!(separator, " " | "/")
+                        && (digits >= 7 || !(labelled || prefixed || area_code)))
                     || (separator == "/"
                         && digits < 7
                         && group.as_str().len() >= 5
                         && !labelled
                         && !prefixed
-                        // A leading zero can be a local area code, unless
-                        // this group is the tail of an already valid phone.
-                        && (!first.as_str().starts_with('0') || joined_to_phone)
+                        // A leading-zero area code can start a second phone.
+                        && (!first.as_str().starts_with('0')
+                            || (joined_to_phone && group.as_str().starts_with('0')))
                         && (digits <= 2
                             || sizes.len() > 1
                             || group.as_str().starts_with('0')
