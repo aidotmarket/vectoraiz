@@ -199,11 +199,18 @@ impl State {
 
     pub fn read_verified_export(index_root: &Path) -> Option<String> {
         let db = Self::review_connection(index_root).ok()?;
+        if !Self::snapshot_bound(&db).ok()? {
+            return None;
+        }
         let value = Self::metadata_value(&db, "verified_export").ok()??;
         serde_json::from_str::<serde_json::Value>(&value)
             .ok()?
             .is_object()
             .then_some(value)
+    }
+
+    pub(crate) fn snapshot_bound(db: &Connection) -> Result<bool> {
+        Ok(Self::metadata_value(db, "verified_export_snapshot_bound")?.as_deref() == Some("1"))
     }
 
     pub(crate) fn metadata_value(db: &Connection, key: &str) -> Result<Option<String>> {
@@ -558,7 +565,7 @@ impl State {
         let table = self.table();
         let tx = self.db.transaction()?;
         if table == "documents" {
-            tx.execute("DELETE FROM index_metadata WHERE key='verified_export'", [])?;
+            tx.execute("DELETE FROM index_metadata WHERE key IN ('verified_export','verified_export_snapshot_bound')", [])?;
         }
         tx.execute(&format!("INSERT INTO {table} VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(doc_id) DO UPDATE SET path=excluded.path,size=excluded.size,mtime=excluded.mtime,sha256=excluded.sha256,generation=excluded.generation"), params![doc.doc_id, doc.path, doc.bytes, mtime, doc.sha256, generation])?;
         tx.commit()?;

@@ -411,6 +411,10 @@ pub(super) fn validate_verified_index_at_root(
     if !same_folder(folder, binding.output_folder.to_str()?)
         || expected.is_some_and(|path| !same_folder(folder, path))
         || cleaned_outputs::verified_export_for_folder(home, &selected)? != binding
+        || !Catalog::open(home)
+            .ok()?
+            .latest_run_matches_binding(&binding)
+            .ok()?
     {
         return None;
     }
@@ -1553,6 +1557,17 @@ mod tests {
         }
 
         fn export_at(&self, id: &str, output: &Path, policy: PiiScrubPolicy) -> PathBuf {
+            let (roots, receipt) = self.run_export(id, output, policy);
+            cleaned_outputs::record(&self.home, id, output.to_owned(), roots, &receipt).unwrap();
+            output.to_owned()
+        }
+
+        fn run_export(
+            &self,
+            id: &str,
+            output: &Path,
+            policy: PiiScrubPolicy,
+        ) -> (Vec<String>, ScrubProvenanceReceipt) {
             let input = self.home.join("private.xlsx");
             vz_pack::pii_scrub::fixtures::xlsx(&input, ["Name", "Jane Doe", "John Smith"]);
             if output.exists() {
@@ -1570,8 +1585,7 @@ mod tests {
             );
             assert_eq!(receipt.status, "done");
             assert_eq!(receipt.allowlist_terms_count, Some(allowlist_count));
-            cleaned_outputs::record(&self.home, id, output.to_owned(), roots, &receipt).unwrap();
-            output.to_owned()
+            (roots, receipt)
         }
 
         fn data(&self) -> PathBuf {
@@ -1588,11 +1602,11 @@ mod tests {
             .unwrap()
         }
 
-        async fn index(&self, folder: &Path) {
+        async fn index(&self, folder: &Path) -> usize {
             let engines = Self::engines();
             let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.assets");
             let verified = crate::desktop_pipeline::catalog_gate(&self.home, folder).unwrap();
-            crate::desktop_pipeline::index_command(
+            let progress = crate::desktop_pipeline::index_command(
                 &self.data(),
                 folder,
                 &engines,
@@ -1606,6 +1620,7 @@ mod tests {
             .await
             .unwrap();
             self.state.0.lock().unwrap().snapshot.library.indexed_folder = Some(folder.to_owned());
+            progress.completed
         }
 
         fn root(&self) -> PathBuf {
@@ -1907,6 +1922,33 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn catalog_replacement_without_registry_update_revokes_verified_index() {
+        let f = Fixture::new();
+        let token = f.allow().await;
+        let folder = f.export("first", false);
+        f.index(&folder).await;
+        f.assert_clean(&token).await;
+        let stages = f.call("library/stages", None, &token).await.1;
+        assert_eq!(stages["published"]["indexed_folder_verified_clean"], true);
+        let readiness = f.call("publish/readiness", None, &token).await.1;
+        assert_eq!(readiness["indexed_folder_verified_clean"], true);
+
+        let (_, receipt) = f.run_export("second", &folder, Default::default());
+        assert!(receipt.zero_leak_readback_passed);
+        assert_eq!(
+            cleaned_outputs::verified_export_for_folder(&f.home, &folder)
+                .unwrap()
+                .batch_id,
+            "first"
+        );
+        f.assert_denied(&token).await;
+        assert_eq!(
+            f.search(folder.to_str().unwrap()).unwrap_err(),
+            "unverified_index"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn raw_and_replaced_exports_require_reindexing_at_the_same_path() {
         let f = Fixture::new();
         let token = f.allow().await;
@@ -1998,11 +2040,14 @@ mod tests {
         assert_eq!(metadata["allowlist_terms_count"], 0);
         let db = State::open(&root).unwrap();
         db.db
-            .execute("DELETE FROM index_metadata WHERE key='verified_export'", [])
+            .execute(
+                "DELETE FROM index_metadata WHERE key='verified_export_snapshot_bound'",
+                [],
+            )
             .unwrap();
         drop(db);
         f.assert_denied(&token).await;
-        f.index(&folder).await;
+        assert_eq!(f.index(&folder).await, 1);
         assert_eq!(State::read_verified_export(&root).unwrap(), binding);
         let registry = f.home.join(".vectoraiz/cleaned-outputs.json");
         let original = fs::read(&registry).unwrap();

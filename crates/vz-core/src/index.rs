@@ -335,6 +335,54 @@ pub struct VerifiedOutputs {
     pub verified_export: Option<String>,
 }
 
+fn snapshot_verified_file(path: &Path, expected: &str) -> Result<(tempfile::TempDir, PathBuf)> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+
+    let mut source = crate::estate_inventory::open_inventory_source(path, false, None)
+        .context(CATALOG_MISMATCH)?;
+    let size = source.metadata()?.len();
+    let dir = tempfile::tempdir()?;
+    let snapshot = dir
+        .path()
+        .join("source")
+        .with_extension(path.extension().unwrap_or_default());
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        options.mode(0o600);
+    }
+    let mut file = options.write(true).create_new(true).open(&snapshot)?;
+    let mut digest = Sha256::new();
+    let mut copied = 0;
+    let mut buffer = [0; 65536];
+    loop {
+        let count = source.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        file.write_all(&buffer[..count])?;
+        digest.update(&buffer[..count]);
+        copied += count as u64;
+    }
+    file.flush()?;
+    anyhow::ensure!(
+        copied == size
+            && file.metadata()?.len() == copied
+            && format!("{:x}", digest.finalize()) == expected,
+        CATALOG_MISMATCH
+    );
+    drop(file);
+    Ok((dir, snapshot))
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_PARSE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn scan(
     state: &mut ScanWorkspace,
@@ -346,6 +394,7 @@ pub(crate) async fn scan(
     include_files: Option<Vec<PathBuf>>,
     exclude_files: Vec<PathBuf>,
     verified: Option<VerifiedOutputs>,
+    published_snapshot_bound: bool,
 ) -> Result<ScanOutcome> {
     let folder = folder.to_owned();
     if !folder.is_dir() {
@@ -454,6 +503,9 @@ pub(crate) async fn scan(
         .err()
         .filter(|error| error.kind() != std::io::ErrorKind::NotFound);
     let mut keep_staged = HashSet::new();
+    let snapshot_required = verified
+        .as_ref()
+        .is_some_and(|a| a.verified_export.is_some());
     for path in files {
         let path_text = path
             .to_str()
@@ -475,11 +527,18 @@ pub(crate) async fn scan(
                 outcome.retain.insert(path_text.clone());
                 return Err(anyhow::anyhow!("generation directory unavailable: {error}"));
             }
-            let metadata =
-                std::fs::metadata(&path).map_err(|e| crate::failures::source_io(e.into()))?;
+            let source = if snapshot_required {
+                crate::estate_inventory::open_inventory_source(&path, false, None)
+                    .context(CATALOG_MISMATCH)?
+            } else {
+                std::fs::File::open(&path).map_err(|e| crate::failures::source_io(e.into()))?
+            };
+            let metadata = source
+                .metadata()
+                .map_err(|e| crate::failures::source_io(e.into()))?;
             let mtime = format!("{:?}", metadata.modified()?);
             // Metadata detects candidates; sha256 confirms content, including same-size edits.
-            let hash = crate::pipeline::file_sha256(&path)
+            let hash = crate::pipeline::reader_sha256(source)
                 .map_err(|e| crate::failures::source_io(e.into()))?;
             if state
                 .baseline_rows
@@ -495,12 +554,9 @@ pub(crate) async fn scan(
                 return Err(anyhow::anyhow!("generation directory unavailable: {error}"));
             }
             if let Some(approval) = &verified {
-                if (approval.verified_export.is_some()
-                    || approval.roots.iter().any(|root| path.starts_with(root)))
+                if (snapshot_required || approval.roots.iter().any(|root| path.starts_with(root)))
                     && approval.digests.get(&path) != Some(&hash)
                 {
-                    outcome.changed.insert(path_text.clone());
-                    outcome.catalog_mismatch = true;
                     bail!(CATALOG_MISMATCH);
                 }
             }
@@ -511,6 +567,10 @@ pub(crate) async fn scan(
                 (published, &state.published_root, false),
             ] {
                 let Some(mut row) = row else { continue };
+                // Retry workspaces can contain rows from raw or legacy scans.
+                if snapshot_required && (staged || !published_snapshot_bound) {
+                    continue;
+                }
                 let reuse = match generation_seal::check(root, &row, &state.recipe) {
                     Ok(reuse) => reuse,
                     Err(Unavailable::Damaged) => {
@@ -561,10 +621,21 @@ pub(crate) async fn scan(
                 return Err(anyhow::Error::new(error).context("staged generation unavailable"));
             }
             let library = assets.join("pdfium/lib/libpdfium.dylib");
+            let snapshot = if snapshot_required {
+                Some(snapshot_verified_file(&path, &hash)?)
+            } else {
+                None
+            };
+            #[cfg(test)]
+            if let Some(replacement) = BEFORE_PARSE.with(|hook| hook.take()) {
+                std::fs::rename(replacement, &path)?;
+            }
             let pages = worker::run(
                 &worker::executable()?,
                 &worker::Request {
-                    path: path.clone(),
+                    path: snapshot
+                        .as_ref()
+                        .map_or_else(|| path.clone(), |(_, file)| file.clone()),
                     office: None,
                     projection: None,
                     generation_readback: None,
@@ -589,10 +660,13 @@ pub(crate) async fn scan(
                         60
                     },
                 ),
-            )?;
-            if crate::pipeline::file_sha256(&path)
-                .map_err(|e| crate::failures::source_io(e.into()))?
-                != hash
+            );
+            drop(snapshot);
+            let pages = pages?;
+            if !snapshot_required
+                && crate::pipeline::file_sha256(&path)
+                    .map_err(|e| crate::failures::source_io(e.into()))?
+                    != hash
             {
                 return Err(crate::failures::content(
                     "source changed during parsing; retry indexing",
@@ -664,6 +738,10 @@ pub(crate) async fn scan(
                 }
             }
             Err(error) => {
+                if error.to_string() == CATALOG_MISMATCH {
+                    outcome.catalog_mismatch = true;
+                    outcome.changed.insert(path_text.clone());
+                }
                 stats.failed += 1;
                 if damaged {
                     outcome.damaged.insert(path_text.clone());
@@ -853,6 +931,56 @@ fn validate_citations(text: &str, count: usize) -> Result<()> {
 mod tests {
     use super::*;
     include!("../tests/support/image_only_pdf.rs");
+
+    #[tokio::test]
+    async fn verified_export_indexes_only_snapshot_after_source_replacement() {
+        use std::fs;
+
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let assets = repo.join(".assets");
+        let engines =
+            Engines::load_embedding(&assets, &repo.join("spike/fixtures/models.json"), true)
+                .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let folder = root.join("clean");
+        let data = root.join("index");
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("report.txt");
+        let approved = "Approved report text.";
+        fs::write(&path, approved).unwrap();
+        let replacement = root.join("replacement.txt");
+        fs::write(&replacement, "Unapproved private text.").unwrap();
+        let verified = VerifiedOutputs {
+            roots: vec![folder.clone()],
+            digests: HashMap::from([(path.clone(), sha256(approved.as_bytes()))]),
+            verified_export: Some("{}".into()),
+        };
+        BEFORE_PARSE.with(|hook| hook.replace(Some(replacement)));
+        crate::active_index::reindex_controlled(
+            &data,
+            &folder,
+            &engines,
+            &assets,
+            |_| {},
+            &Default::default(),
+            None,
+            vec![],
+            Some(verified),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "Unapproved private text."
+        );
+        let published = crate::active_index::resolve(&data);
+        assert!(State::read_verified_export(&published).is_some());
+        let docs = State::review_documents(&published).unwrap();
+        assert_eq!(docs[0].path, path.to_str().unwrap());
+        assert_eq!(docs[0].chunks.len(), 1);
+        assert_eq!(docs[0].chunks[0].text, approved);
+    }
 
     #[cfg(unix)]
     struct RestoreAccess<'a>(&'a Path, std::fs::Permissions);

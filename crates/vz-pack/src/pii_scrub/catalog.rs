@@ -156,6 +156,30 @@ impl Catalog {
         Ok(Self { db, dir })
     }
 
+    pub fn latest_run_matches_binding(
+        &self,
+        binding: &super::cleaned_outputs::VerifiedExport,
+    ) -> Result<bool> {
+        let folder = binding.output_folder.to_str().context("invalid_output")?;
+        let folder = folder
+            .strip_prefix(r"\\?\")
+            .unwrap_or(folder)
+            .trim_end_matches('/');
+        // Select the latest run before testing eligibility, including failed runs.
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM (
+                SELECT * FROM runs
+                WHERE rtrim(CASE WHEN substr(output_dir,1,4)='\\\\?\' THEN substr(output_dir,5)
+                                 ELSE output_dir END, '/')=?1
+                ORDER BY rowid DESC LIMIT 1
+            ) WHERE run_id=?2 AND status='completed' AND readback_passed=1
+                AND verification_scope='readback_passed' AND kept_columns_count=0 AND allowlist_count=0
+                AND output_manifest_sha256=?3 AND scrub_receipt_sha256=?4)",
+            params![folder, binding.batch_id, binding.output_manifest_sha256, binding.scrub_receipt_sha256],
+            |row| row.get(0),
+        )?)
+    }
+
     // Only startup takes the exclusive lock. A second desktop instance must
     // leave another process's live export alone.
     fn run_lock(&self) -> Result<File> {
