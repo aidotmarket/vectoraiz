@@ -11,6 +11,7 @@ mod library;
 mod names;
 pub use library::{file_preview, library_files};
 mod scope;
+mod spill;
 #[cfg(test)]
 mod tests;
 
@@ -202,6 +203,7 @@ fn discover_entities(
     if !policy.neutralize_filenames {
         names::resolve(detector, sources, cancel)?;
     }
+    detector.check_spill()?;
     Ok(skipped)
 }
 
@@ -502,7 +504,9 @@ pub fn preview_filtered(
             500 - preview.sample_diffs.len(),
         );
         let mut output = job::Output::new(std::io::sink());
-        if let Err(error) = pass.process_source(source, &mut output) {
+        let result = pass.process_source(source, &mut output);
+        pass.detector.check_spill()?;
+        if let Err(error) = result {
             preview.files_skipped += 1;
             preview.warnings.push(skipped(&source.kind, Some(&error)));
             continue;

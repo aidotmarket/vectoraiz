@@ -2269,3 +2269,167 @@ fn pii_scrub_preflight_fails_before_creating_output() {
     assert_eq!(receipt.error.as_deref(), Some("insufficient_disk_space"));
     assert!(!output.exists());
 }
+
+#[test]
+fn pii_scrub_spilled_discovery_matches_memory_and_rolls_back() {
+    let long = "one two three four five six seven eight nine ten eleven twelve thirteen";
+    let mut memory = Detector::new(&anonymous()).unwrap();
+    let mut disk = Detector::new(&anonymous()).unwrap();
+    disk.set_limits(2, 2);
+    for detector in [&mut memory, &mut disk] {
+        let mut source = |scanned, values: &[(&str, Option<Kind>)]| {
+            detector.begin_discovery();
+            for &(value, hint) in values {
+                detector.replace(value, hint, false, |_, _, _| {});
+            }
+            detector.finish_source(scanned);
+        };
+        source(true, &[("Hannah Abbott", None), ("Mira Stone", None)]);
+        source(
+            false,
+            &[
+                ("mstone@example.com", None),
+                ("discarded", Some(detect::PERSON)),
+                ("Ghost Person", None),
+                ("discarded.", Some(detect::ADDRESS)),
+            ],
+        );
+        source(
+            true,
+            &[
+                ("habbott@example.com", None),
+                ("gperson@example.com", None),
+                ("Hannah", Some(detect::PERSON)),
+                ("O'Neil-Smith", Some(detect::PERSON)),
+                ("123 Main St.", Some(detect::ADDRESS)),
+                ("!Delta", Some(detect::ADDRESS)),
+                ("030/12-12-1234", Some(detect::PHONE)),
+                (long, Some(detect::ADDRESS)),
+                ("Renée de la Cruz", Some(detect::PERSON)),
+                ("Alpha", Some(detect::PERSON)),
+                ("alpha", Some(detect::ADDRESS)),
+            ],
+        );
+        source(
+            false,
+            &[
+                ("Hannah", Some(detect::ADDRESS)),
+                ("lost", Some(detect::PERSON)),
+            ],
+        );
+        detector.prepare_matcher().unwrap();
+    }
+    assert!(memory.scratch_path().is_none());
+    assert!(disk.scratch_path().is_some());
+    let mut replace = |value: &str| {
+        let expected = memory.replace(value, None, false, |_, _, _| {});
+        let actual = disk.replace(value, None, false, |_, _, _| {});
+        assert_eq!(actual, expected, "{value}");
+        assert!(!disk.matches(&actual), "{actual}");
+        disk.check_spill().unwrap();
+        actual
+    };
+    assert_eq!(
+        replace("HANNAH ABBOTT / Hannah"),
+        "[PERSON_001] / [PERSON_002]"
+    );
+    assert_eq!(replace("habbott@example.com"), "[EMAIL_001]");
+    assert_eq!(
+        replace("Mira Stone / Ghost Person / discarded / discarded. / lost"),
+        "Mira Stone / Ghost Person / discarded / discarded. / lost"
+    );
+    assert_eq!(
+        replace("O'NEIL-SMITH / 123 Main St. / !Delta"),
+        "[PERSON_003] / [ADDRESS_001] / [ADDRESS_002]"
+    );
+    assert_eq!(replace(long), "[ADDRESS_003]");
+    assert_eq!(replace("alpha"), "[PERSON_004]");
+    for value in [
+        "030/12-12-1234",
+        "Rene\u{301}e de la Cruz",
+        "_Hannah",
+        "Hannah2",
+        "x!Delta",
+        "123 Main St.foo",
+        "Hannah\u{301}",
+        "Hannah Abbottson",
+    ] {
+        replace(value);
+    }
+    assert!(disk.matches("Hannah Abbott"));
+    assert!(disk.matches(long));
+}
+
+#[test]
+fn pii_scrub_spilled_numbers_keep_sequence_and_remove_private_scratch() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut memory = Detector::new(&anonymous()).unwrap();
+    let mut disk = Detector::new(&anonymous()).unwrap();
+    disk.set_limits(2, 2);
+    for (index, number) in (1..=15).chain([1, 3, 2, 15, 7, 16, 1]).enumerate() {
+        assert_eq!(disk.scratch_path().is_some(), index > 2);
+        let value = format!("person{number}");
+        for detector in [&mut memory, &mut disk] {
+            let actual = detector.replace(&value, Some(detect::PERSON), false, |_, _, _| {});
+            assert_eq!(actual, format!("[PERSON_{number:03}]"));
+            assert!(!detector.matches(&actual));
+            detector.check_spill().unwrap();
+        }
+        assert!(memory.scratch_path().is_none());
+        if number == 3 {
+            assert!(disk.scratch_path().is_some());
+        }
+    }
+    let dir = disk.scratch_path().unwrap().to_owned();
+    assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    let file = dir.join("scratch.sqlite");
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    drop(disk);
+    assert!(!dir.exists());
+}
+
+#[test]
+fn pii_scrub_retried_interrupted_write_allows_later_skip() {
+    use std::io::{self, Write};
+    struct InterruptOnce(fs::File, bool);
+    impl Write for InterruptOnce {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if !std::mem::replace(&mut self.1, true) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+    let (_dir, input, output) = fixture();
+    fs::write(input.join("a.txt"), "clean").unwrap();
+    let plan = preview(&[input], &output, anonymous(), &[]).unwrap();
+    let mut detector = Detector::new(&plan.policy).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut dir = job::Directory::open(&output).unwrap();
+    let pass = Pass::new(
+        &mut detector,
+        &plan.policy,
+        &plan.scope.sources[0],
+        &cancel,
+        0,
+    );
+    let mut record = catalog::FileRecord::default();
+    let result = dir.stage_with_output(
+        0,
+        pass,
+        &mut record,
+        |file| InterruptOnce(file, false),
+        |_, output| {
+            output.write_all(b"retried")?;
+            assert_eq!(output.size, 7);
+            anyhow::bail!("malformed input")
+        },
+    );
+    assert!(result.unwrap().is_none());
+    assert!(record.reason.is_some());
+    assert_eq!(fs::read_dir(output).unwrap().count(), 0);
+}

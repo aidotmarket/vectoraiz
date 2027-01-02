@@ -32,6 +32,9 @@ impl<W> Output<W> {
 
     // Thrift turns I/O errors into transport errors without a source.
     fn record_error(&mut self, error: &io::Error) {
+        if error.kind() == io::ErrorKind::Interrupted {
+            return;
+        }
         self.write_error
             .get_or_insert_with(|| match error.raw_os_error() {
                 Some(code) => io::Error::from_raw_os_error(code),
@@ -177,6 +180,7 @@ impl Directory {
         let item = self.files.last_mut().unwrap();
         let mut output = Output::new(wrap(file));
         let result = write(&mut pass, &mut output).and_then(|_| output.flush().map_err(Into::into));
+        pass.detector.check_spill()?;
         item.hash = format!("{:x}", output.hash.finalize());
         drop(output.writer);
         if let Err(error) = result {
@@ -586,6 +590,7 @@ impl Job<'_> {
                 anyhow::bail!("Readback detected remaining PII");
             }
         }
+        detector.check_spill()?;
         dir.check()?;
         self.receipt.output_manifest_sha256 = output_hash;
         self.receipt.files_processed = dir.files.len() as u64;
@@ -613,6 +618,7 @@ impl Pass<'_> {
             file.read_to_end(&mut data)?;
             self.process(data)?;
         }
+        self.detector.check_spill()?;
         receipt.remaining_leaks_count += self.leaks;
         if self.leaks > 0 {
             let column = self

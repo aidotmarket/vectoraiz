@@ -140,6 +140,7 @@ impl Pass<'_> {
                     }
                 })
                 .collect::<Vec<String>>();
+            self.detector.check_spill()?;
             writer.write_record(values)?;
         }
         writer.flush()?;
@@ -275,6 +276,7 @@ impl Pass<'_> {
                 };
                 arrays.push(changed);
             }
+            self.detector.check_spill()?;
             if let Some(writer) = &mut writer {
                 writer.write(&RecordBatch::try_new(schema.clone(), arrays)?)?;
                 if writer.in_progress_size() >= 16 * 1024 * 1024 {
