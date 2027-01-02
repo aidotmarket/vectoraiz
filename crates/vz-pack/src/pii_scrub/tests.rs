@@ -2411,6 +2411,113 @@ fn pii_scrub_spilled_long_originals_after_utf8_match_memory_and_readback() {
 }
 
 #[test]
+fn pii_scrub_spilled_shorter_original_survives_allowlist_overlap() {
+    let policy = PiiScrubPolicy {
+        allowlist_terms: vec!["Smith. public".into()],
+        ..anonymous()
+    };
+    for force_spill in [false, true] {
+        let mut detector = Detector::new(&policy).unwrap();
+        if force_spill {
+            detector.set_limits(100, 1);
+        }
+        detector.begin_discovery();
+        for value in ["Bob.", "Bob. Smith."] {
+            detector.replace(value, Some(detect::PERSON), false, |_, _, _| {});
+        }
+        detector.finish_source(true);
+        detector.prepare_matcher().unwrap();
+        assert_eq!(detector.scratch_path().is_some(), force_spill);
+
+        let actual = detector.replace("Bob. Smith. public", None, false, |_, _, _| {});
+        assert_eq!(actual, "[PERSON_001] Smith. public");
+        assert!(!detector.matches(&actual));
+        assert_eq!(
+            detector.replace("Bob. Smith.", None, false, |_, _, _| {}),
+            "[PERSON_002]"
+        );
+        detector.check_spill().unwrap();
+    }
+}
+
+#[test]
+fn pii_scrub_spilled_shorter_address_survives_phone_overlap() {
+    let line = "12 Main St. one two three four five six seven eight nine ten +31 6 1234 5678";
+    for force_spill in [false, true] {
+        let mut detector = Detector::new(&anonymous()).unwrap();
+        if force_spill {
+            detector.set_limits(100, 1);
+        }
+        detector.begin_discovery();
+        detector.replace("12 Main St.", Some(detect::ADDRESS), false, |_, _, _| {});
+        // The ID hint suppresses phone detection while the address label captures the full line.
+        detector.replace(
+            &format!("address: {line}"),
+            Some(detect::ID),
+            false,
+            |_, _, _| {},
+        );
+        detector.finish_source(true);
+        detector.prepare_matcher().unwrap();
+        assert_eq!(detector.scratch_path().is_some(), force_spill);
+
+        let mut reserved = Vec::new();
+        let actual = detector.replace(line, None, false, |kind, value, _| {
+            reserved.push((kind, value.to_owned()));
+        });
+        assert_eq!(
+            reserved,
+            [
+                (detect::ADDRESS, "12 Main St.".to_owned()),
+                (detect::PHONE, "+31 6 1234 5678".to_owned()),
+            ]
+        );
+        assert_eq!(
+            actual,
+            "[ADDRESS_001] one two three four five six seven eight nine ten [PHONE_001]"
+        );
+        assert!(!detector.matches(&actual));
+        assert_eq!(
+            detector.replace(line, Some(detect::ID), false, |_, _, _| {}),
+            "[ADDRESS_002]"
+        );
+        detector.check_spill().unwrap();
+    }
+}
+
+#[test]
+fn pii_scrub_spilled_dense_prefix_probes_only_distinct_lengths() {
+    let mut spill = spill::Spill::new().unwrap();
+    spill.begin_source().unwrap();
+    for i in 0..50_000 {
+        // Only the 11-byte candidates end just before a space in repeated "ann ".
+        let dots = if i % 33 == 0 { 3 } else { 1 + 4 * (i % 33) };
+        let value = format!("Ann{i:05}{}", ".".repeat(dots));
+        spill
+            .insert(detect::Entry::Original(value, detect::PERSON))
+            .unwrap();
+    }
+    spill.finish_source(true).unwrap();
+    spill.prepare_matcher().unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let cell = "ann ".repeat(16_384);
+    let started = std::time::Instant::now();
+    assert!(spill.matches(&cell, &cancel).unwrap().is_empty());
+    assert_eq!(spill.long_lookups.get(), 33 + 16_384 - 2);
+
+    spill.long_lookups.set(0);
+    let hit = "ann49995...";
+    assert_eq!(
+        spill.matches(hit, &cancel).unwrap(),
+        [(0, hit.len(), detect::PERSON)]
+    );
+    assert_eq!(spill.long_lookups.get(), 33 + 1);
+    let elapsed = started.elapsed();
+    assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+}
+
+#[test]
 fn pii_scrub_spilled_sparse_lengths_bound_lookups_and_allow_cancellation() {
     let mut spill = spill::Spill::new().unwrap();
     let cell = "!".repeat(65_536);
@@ -2456,19 +2563,42 @@ fn pii_scrub_spilled_many_lengths_use_byte_prefix_and_longest_bounded_match() {
             .insert(detect::Entry::Original(value, detect::PERSON))
             .unwrap();
     }
+    spill.begin_source().unwrap();
+    spill
+        .insert(detect::Entry::Original(
+            format!("ééa{}", ".".repeat(34)),
+            detect::PERSON,
+        ))
+        .unwrap();
+    spill.finish_source(false).unwrap();
     spill.prepare_matcher().unwrap();
     let text = "abcé ééA...x";
     let matches = spill.matches(text, &AtomicBool::new(false)).unwrap();
     let start = text.find("éé").unwrap();
-    assert_eq!(matches, vec![(start, text.len() - 2, detect::PERSON)]);
-    assert_eq!(spill.long_lookups.get(), 2);
+    let expected = [
+        (start, text.len() - 2, detect::PERSON),
+        (start, text.len() - 3, detect::PERSON),
+    ];
+    assert_eq!(matches, expected);
+    // One absent prefix, 33 lengths, two hits and one miss ending at the cell boundary.
+    assert_eq!(spill.long_lookups.get(), 1 + 33 + 3);
 
     spill
         .insert(detect::Entry::Original("A.".into(), detect::PERSON))
         .unwrap();
     spill.prepare_matcher().unwrap();
+    spill.long_lookups.set(0);
     let matches = spill.matches(text, &AtomicBool::new(false)).unwrap();
-    assert_eq!(matches, vec![(start, text.len() - 2, detect::PERSON)]);
+    assert_eq!(matches, expected);
+    // The shorter minimum also admits "..x" (absent prefix) and ".x" (short key miss).
+    assert_eq!(spill.long_lookups.get(), 1 + 33 + 3 + 1 + 1);
+
+    spill.long_lookups.set(0);
+    assert_eq!(
+        spill.matches("A.", &AtomicBool::new(false)).unwrap(),
+        [(0, 2, detect::PERSON)]
+    );
+    assert_eq!(spill.long_lookups.get(), 1);
 }
 
 #[test]

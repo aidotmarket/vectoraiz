@@ -9,7 +9,6 @@ use tempfile::TempDir;
 
 const MAX_WORDS: usize = 12;
 const PREFIX_LEN: usize = 3;
-const MAX_EXACT_LENGTHS: usize = 32;
 
 pub(super) struct Spill {
     // Drop the connection (including cached statements) before removing the directory.
@@ -18,7 +17,8 @@ pub(super) struct Spill {
     source: u64,
     max_words: usize,
     max_len: usize,
-    long_lengths: Vec<usize>,
+    min_long_len: Option<usize>,
+    short_long_lens: Vec<usize>,
     #[cfg(test)]
     pub(super) long_lookups: std::cell::Cell<usize>,
 }
@@ -71,7 +71,8 @@ impl Spill {
                 spelling TEXT NOT NULL, source INTEGER NOT NULL) WITHOUT ROWID;
             CREATE TABLE originals_long (key TEXT NOT NULL PRIMARY KEY, kind TEXT NOT NULL,
                 spelling TEXT NOT NULL, source INTEGER NOT NULL, prefix BLOB NOT NULL) WITHOUT ROWID;
-            CREATE INDEX originals_long_prefix ON originals_long(prefix);
+            CREATE TABLE originals_long_lens (prefix BLOB NOT NULL, len INTEGER NOT NULL,
+                PRIMARY KEY(prefix, len)) WITHOUT ROWID;
             CREATE TABLE locals (k TEXT NOT NULL PRIMARY KEY) WITHOUT ROWID;
             CREATE TABLE names (k TEXT NOT NULL PRIMARY KEY) WITHOUT ROWID;
         ",
@@ -82,7 +83,8 @@ impl Spill {
             source: 0,
             max_words: 0,
             max_len: 0,
-            long_lengths: Vec::new(),
+            min_long_len: None,
+            short_long_lens: Vec::new(),
             #[cfg(test)]
             long_lookups: std::cell::Cell::new(0),
         })
@@ -187,8 +189,29 @@ impl Spill {
                 }
             }
         }
-        self.db
-            .execute_batch("DELETE FROM names; DELETE FROM locals; COMMIT")?;
+        self.db.execute_batch(
+            "DELETE FROM names; DELETE FROM locals; DELETE FROM originals_long_lens;",
+        )?;
+        self.db.execute(
+            "INSERT OR IGNORE INTO originals_long_lens
+             SELECT prefix, length(CAST(key AS BLOB)) FROM originals_long
+             WHERE length(CAST(key AS BLOB)) >= ?1",
+            [PREFIX_LEN],
+        )?;
+        self.min_long_len = self.db.query_row(
+            "SELECT min(length(CAST(key AS BLOB))) FROM originals_long",
+            [],
+            |row| row.get(0),
+        )?;
+        self.short_long_lens = self
+            .db
+            .prepare(
+                "SELECT DISTINCT length(CAST(key AS BLOB)) AS len FROM originals_long
+                 WHERE length(CAST(key AS BLOB)) < ?1 ORDER BY len DESC",
+            )?
+            .query_map([PREFIX_LEN], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        self.db.execute_batch("COMMIT")?;
         let mut keys = self.db.prepare("SELECT key FROM originals")?;
         let mut rows = keys.query([])?;
         while let Some(row) = rows.next()? {
@@ -196,17 +219,11 @@ impl Spill {
             self.max_words = self.max_words.max(word_ranges(key).count());
             self.max_len = self.max_len.max(key.len());
         }
-        let mut lengths = self.db.prepare(
-            "SELECT DISTINCT length(CAST(key AS BLOB)) AS bytes FROM originals_long ORDER BY bytes DESC",
-        )?;
-        self.long_lengths = lengths
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
         Ok(())
     }
 
     pub fn has_originals(&self) -> bool {
-        self.max_words > 0 || !self.long_lengths.is_empty()
+        self.max_words > 0 || self.min_long_len.is_some()
     }
 
     pub fn matches(&self, text: &str, cancel: &AtomicBool) -> Result<Vec<(usize, usize, Kind)>> {
@@ -228,18 +245,14 @@ impl Spill {
                 }
             }
         }
-        if let Some(&min) = self.long_lengths.last() {
-            // Short keys have shorter stored prefixes than longer keys at the same start.
-            let exact = min < PREFIX_LEN || self.long_lengths.len() <= MAX_EXACT_LENGTHS;
-            let mut lookup = self.db.prepare_cached(if exact {
-                "SELECT kind FROM originals_long WHERE key=?1"
-            } else {
-                "SELECT key, kind FROM originals_long WHERE prefix=?1"
-            })?;
-            let mut prefix_lookup = self
+        if let Some(min) = self.min_long_len {
+            let mut lookup = self
                 .db
-                .prepare_cached("SELECT 1 FROM originals_long WHERE prefix=?1 LIMIT 1")?;
-            let mut missing_prefix = None;
+                .prepare_cached("SELECT kind FROM originals_long WHERE key=?1")?;
+            let mut prefix_lookup = self.db.prepare_cached(
+                "SELECT len FROM originals_long_lens WHERE prefix=?1 ORDER BY len DESC",
+            )?;
+            let mut last_prefix: Option<(&[u8], Vec<usize>)> = None;
             for (index, (start, _)) in text.char_indices().enumerate() {
                 if text.len() - start < min {
                     break;
@@ -251,60 +264,39 @@ impl Spill {
                     continue;
                 }
                 let suffix = &lower[start..];
-                let prefix = &suffix.as_bytes()[..min.min(PREFIX_LEN)];
-                if min >= PREFIX_LEN && missing_prefix == Some(prefix) {
-                    continue;
-                }
-                if exact {
-                    if min >= PREFIX_LEN {
-                        // Repeated punctuation can share a single negative index lookup.
+                let lengths = if suffix.len() >= PREFIX_LEN {
+                    let prefix = &suffix.as_bytes()[..PREFIX_LEN];
+                    if last_prefix.as_ref().is_none_or(|(last, _)| *last != prefix) {
+                        let mut rows = prefix_lookup.query([prefix])?;
+                        let mut lengths = Vec::new();
+                        while let Some(row) = rows.next()? {
+                            super::check(cancel)?;
+                            lengths.push(row.get(0)?);
+                        }
+                        // Count each length row, or one probe for an absent prefix.
                         #[cfg(test)]
-                        self.long_lookups.set(self.long_lookups.get() + 1);
-                        if !prefix_lookup.exists([prefix])? {
-                            missing_prefix = Some(prefix);
-                            continue;
-                        }
+                        self.long_lookups
+                            .set(self.long_lookups.get() + lengths.len().max(1));
+                        last_prefix = Some((prefix, lengths));
                     }
-                    for &len in &self.long_lengths {
-                        let Some(stop) = start.checked_add(len).filter(|&end| end <= text.len())
-                        else {
-                            continue;
-                        };
-                        if !text.is_char_boundary(stop) || !bounded(text, start..stop) {
-                            continue;
-                        }
-                        #[cfg(test)]
-                        self.long_lookups.set(self.long_lookups.get() + 1);
-                        if let Some(kind) = lookup_kind(&mut lookup, &lower[start..stop])? {
-                            matches.push((start, stop, kind));
-                            break;
-                        }
-                    }
+                    &last_prefix.as_ref().unwrap().1[..]
                 } else {
+                    &[]
+                };
+                for &len in self.short_long_lens.iter().chain(lengths) {
+                    super::check(cancel)?;
+                    let Some(stop) = start.checked_add(len).filter(|&end| end <= text.len()) else {
+                        continue;
+                    };
+                    if !text.is_char_boundary(stop) || !bounded(text, start..stop) {
+                        continue;
+                    }
                     #[cfg(test)]
                     self.long_lookups.set(self.long_lookups.get() + 1);
-                    let mut rows = lookup.query([prefix])?;
-                    let mut longest = None;
-                    let mut empty = true;
-                    while let Some(row) = rows.next()? {
-                        empty = false;
-                        super::check(cancel)?;
-                        let key = row.get_ref(0)?.as_str()?;
-                        if suffix.starts_with(key) {
-                            // A complete UTF-8 prefix ends on a character boundary.
-                            let stop = start + key.len();
-                            if bounded(text, start..stop)
-                                && longest.is_none_or(|(_, end, _)| stop > end)
-                            {
-                                longest =
-                                    Some((start, stop, kind_from_str(row.get_ref(1)?.as_str()?)?));
-                            }
-                        }
+                    if let Some(kind) = lookup_kind(&mut lookup, &lower[start..stop])? {
+                        // A protected span can reject a longer hit but leave this one usable.
+                        matches.push((start, stop, kind));
                     }
-                    if empty {
-                        missing_prefix = Some(prefix);
-                    }
-                    matches.extend(longest);
                 }
             }
             matches.sort_by_key(|&(start, end, _)| (start, std::cmp::Reverse(end)));
