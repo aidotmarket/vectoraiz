@@ -899,7 +899,16 @@ fn phone_candidates(
         let joined_to_phone = follows_phone[i]
             && i > 0
             && matches!(&text[groups[i - 1].end()..start], " " | "-" | ".");
-        let area_code = first.as_str().starts_with('0') && !joined_to_phone;
+        // A short area code can start a second phone with a day-first
+        // subscriber number. Keep year-first dates and timestamps separate.
+        let area_code = first.as_str().starts_with('0')
+            && (!joined_to_phone
+                || ((2..=5).contains(&first.as_str().len())
+                    && groups.get(i + 1..i + 4).is_some_and(|local| {
+                        matches!(&text[first.end()..local[0].start()], " " | "/" | "-")
+                            && local[0].as_str().len() <= 2
+                            && excluded.dates.get(&local[0].start()) == Some(&local[2].end())
+                    })));
         let mut digits = 0;
         let mut candidates = Vec::new();
         let mut sizes = Vec::new();
