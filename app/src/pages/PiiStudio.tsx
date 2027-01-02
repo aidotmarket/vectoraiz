@@ -265,9 +265,13 @@ export function PiiStudio({ state, control, onStart }: {
   const [error, setError] = useState("");
   const [jobId, setJobId] = useState<string>();
   const [progress, setProgress] = useState<ScrubProgress>();
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  const sourceResolveId = useRef<string | undefined>(undefined);
+  const activeAction = useRef<string | undefined>(undefined);
   const active = useRef<string | undefined>(undefined);
   const previewGen = useRef(0);
-  const currentSources = useRef(sources);
+  const prevSources = useRef(sources);
   const applyingConfig = useRef(false);
   const lastApplied = useRef<string | undefined>(undefined);
   const mounted = useRef(true);
@@ -309,7 +313,9 @@ export function PiiStudio({ state, control, onStart }: {
   }, [loaded]);
 
   async function chooseOutput() {
+    if (busyRef.current) return;
     setLoaded(false);
+    busyRef.current = "picking";
     setBusy("picking");
     setError("");
     try {
@@ -322,16 +328,19 @@ export function PiiStudio({ state, control, onStart }: {
     } catch (cause) {
       setError(message(cause));
     } finally {
+      busyRef.current = undefined;
       setBusy(undefined);
     }
   }
 
   useLayoutEffect(() => {
     previewGen.current++;
-    currentSources.current = sources;
-    if (!applyingConfig.current) {
+    if (prevSources.current !== sources && !applyingConfig.current) {
       setPolicy(previous => Object.keys(previous.column_actions).length
         ? { ...previous, column_actions: {} } : previous);
+    }
+    prevSources.current = sources;
+    if (!applyingConfig.current) {
       setLoaded(false);
     }
     applyingConfig.current = false;
@@ -355,10 +364,13 @@ export function PiiStudio({ state, control, onStart }: {
   }
 
   async function process(exporting: boolean, aiActionId?: string) {
+    if (busyRef.current || state.picker.busy) return;
+    activeAction.current = aiActionId;
+    busyRef.current = exporting ? "exporting" : "scanning";
+    setBusy(busyRef.current);
     const gen = ++previewGen.current;
-    const previewCurrent = () => mounted.current && gen === previewGen.current && sources === currentSources.current;
+    const previewCurrent = () => mounted.current && gen === previewGen.current && sources === prevSources.current;
     setLoaded(false);
-    setBusy(exporting ? "exporting" : "scanning");
     setError("");
     setProgress(undefined);
     setReceipt(undefined);
@@ -422,6 +434,8 @@ export function PiiStudio({ state, control, onStart }: {
       dispose.current = undefined;
       active.current = undefined;
       setJobId(undefined);
+      busyRef.current = undefined;
+      activeAction.current = undefined;
       setBusy(undefined);
     }
   }
@@ -436,8 +450,16 @@ export function PiiStudio({ state, control, onStart }: {
     if (!action || !actionId || current.current === actionId) return;
     current.current = actionId;
     let cancel: (() => void) | undefined;
+    function finishPicking() {
+      if (sourceResolveId.current !== actionId) return;
+      sourceResolveId.current = undefined;
+      if (busyRef.current === "picking") {
+        busyRef.current = undefined;
+        setBusy(undefined);
+      }
+    }
     async function execute() {
-      if (!action || busy || state.picker.busy || state.running || state.installing || state.transferBusy) throw new Error("busy");
+      if (!action || busyRef.current || state.picker.busy || state.running || state.installing || state.transferBusy) throw new Error("busy");
       if (action.kind === "navigate") {
         state.navigate(action.view);
         return;
@@ -472,14 +494,22 @@ export function PiiStudio({ state, control, onStart }: {
       state.navigate("Prepare Data");
       setError("");
       if (action.kind === "sources") {
-        const list = await piiListSources(action.sources);
-        if (!Array.isArray(list?.files)) throw new Error("source_listing_failed");
-        if (current.current !== actionId) return;
-        setSources(action.sources, list);
-        setOutput(action.output_folder ?? "");
-        setPreview(undefined);
-        setReceipt(undefined);
-        setProgress(undefined);
+        sourceResolveId.current = actionId;
+        busyRef.current = "picking";
+        setBusy("picking");
+        try {
+          const list = await piiListSources(action.sources);
+          if (current.current !== actionId) return;
+          if (active.current || (busyRef.current && busyRef.current !== "picking")) throw new Error("busy");
+          if (!Array.isArray(list?.files)) throw new Error("source_listing_failed");
+          setSources(action.sources, list);
+          setOutput(action.output_folder ?? "");
+          setPreview(undefined);
+          setReceipt(undefined);
+          setProgress(undefined);
+        } finally {
+          finishPicking();
+        }
       } else if (action.kind === "policy") {
         update(action.policy);
         setBlocklist(action.policy.blocklist_terms.join("\n"));
@@ -496,7 +526,8 @@ export function PiiStudio({ state, control, onStart }: {
     return () => {
       current.current = null;
       cancel?.();
-      if (active.current) {
+      finishPicking();
+      if (active.current && activeAction.current === actionId) {
         previewGen.current++;
         void piiScrubCancel(active.current).catch(() => {});
       }

@@ -131,7 +131,7 @@ Send Authorization: Bearer TOKEN on each remaining request. Use JSON with Conten
 
 - GET /v1/state returns view, selected sources, file counts, output folder, policy, preview summary, receipt, library and model status, agent and recent activity.
 - POST /v1/navigate with view Prepare Data, Manage Data, Published Data, Search, Connect to My AI or Settings. The legacy aliases Home, Clean data, Library, Ask and AI apps remain accepted.
-- POST /v1/sources with sources (nonempty array of absolute paths) and optional output_folder (separate empty folder). Use real paths without symlinks. Omitting the output preserves the current choice.
+- POST /v1/sources with sources (nonempty array of absolute paths) and optional output_folder (separate empty folder). Use real paths without symlinks. Omitting the output preserves the current choice. Changing sources clears column_actions.
 - POST /v1/policy with any subset of the fields below, e.g. {{"mode":"relational_tokens","locale":"en-GB","explanation":"Keep repeated names linkable across files."}}. Supplied fields replace their previous values.
 - POST /v1/preview with explanation only. Review the dataset counts, column keys, entity counts and warnings with me. Sample values stay in the app. Refresh after changing inputs or policy.
 - POST /v1/scrub with explanation only. Use the current preview to write clean copies and return a provenance receipt. Check zero_leak_readback_passed and remaining_leaks_count.

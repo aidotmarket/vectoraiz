@@ -3011,6 +3011,14 @@ it.each(["saved", "pasted"])("prepares the AI guide and validates %s JSON before
   })));
   expect(screen.getByRole("combobox", { name: /Action for Email/ })).toHaveValue("replace");
   expect(screen.getByRole("combobox", { name: /Action for Private/ })).toHaveValue("drop");
+  await user.click(screen.getByRole("checkbox", { name: "one.csv" }));
+  expect(screen.queryByRole("combobox", { name: /Action for Email/ })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Scan & Preview" }));
+  expect(await screen.findByRole("combobox", { name: /Action for Email/ })).toHaveValue("replace");
+  expect(piiInvoke).toHaveBeenCalledWith("pii_scrub_preview", expect.objectContaining({
+    sourceRoots: ["/reports/two.csv"],
+    policy: expect.objectContaining({ column_actions: { Email: "keep", Private: "drop", key1: "replace" } }),
+  }));
   await user.click(screen.getByRole("button", { name: "Choose Folder…" }));
   await screen.findByText("/reports");
   await user.click(screen.getByRole("button", { name: "Scan & Preview" }));
@@ -3250,34 +3258,54 @@ it.each(["event", "single leak", "delayed", "missing", "cancel returned false", 
   expect(scrubEvents.size).toBe(0);
 });
 
-it("blocks source switches during a scan and discards a preview overtaken by a pending source change", async () => {
+it.each(["resolve", "disconnect"])("protects a manual export during an AI source change (%s)", async scenario => {
   const picker = mockScrubPicker();
-  const scan = deferred();
   const listing = deferred();
   cleanedListInvoke.mockResolvedValue([cleanedBatch]);
   piiInvoke.mockImplementation((command, args) => {
-    if (command === "pii_scrub_preview") return scan.promise;
+    if (command === "pii_scrub_preview") return Promise.resolve({
+      preview_id: "dataset-a", files_scanned: 1, files_skipped: 0, warnings: [],
+      entity_counts: {}, detected_columns: [], sample_diffs: [],
+    });
+    if (command === "pii_scrub_run") return Promise.resolve({ job_id: "manual" });
     if (command === "pii_list_sources" && args.paths[0] === "/dataset-b") return listing.promise;
     return picker(command, args);
   });
-  render(<App />);
-  fireEvent.click(screen.getByRole("link", { name: "Prepare Data" }));
-  fireEvent.click(screen.getByRole("button", { name: "Choose Files…" }));
-  await screen.findByText("/canonical/input.csv");
-  fireEvent.click(screen.getByRole("button", { name: "Choose Clean Output Folder…" }));
-  await screen.findByText("/output");
-  // The live source change is already waiting for its file listing when the user starts a scan.
-  act(() => controlEvent.callback!({ payload: {
+  await selectScrubSources();
+  const scan = screen.getByRole("button", { name: "Scan & Preview" });
+  const run = screen.getByRole("button", { name: "Run Clean Export" });
+  await waitFor(() => expect(run).toBeEnabled());
+  const change = {
     enabled: true, agent_name: "Scout", action_id: "switch",
     action: { kind: "sources", sources: ["/dataset-b"], output_folder: "/output" },
-  } }));
+  };
+  const emit = (payload: unknown) => act(() => controlEvent.callback!({ payload }));
+  emit(change);
   expect(piiInvoke).toHaveBeenCalledWith("pii_list_sources", { paths: ["/dataset-b"] });
-  fireEvent.click(screen.getByRole("button", { name: "Scan & Preview" }));
-  await waitFor(() => expect(piiInvoke).toHaveBeenCalledWith("pii_scrub_preview", expect.objectContaining({
-    sourceRoots: ["/canonical/input.csv"],
-  })));
+  expect(scan).toBeDisabled();
+  expect(run).toBeDisabled();
+  fireEvent.click(scan);
+  fireEvent.click(run);
+  expect(piiInvoke.mock.calls.filter(([name]) => name === "pii_scrub_preview")).toHaveLength(1);
+  expect(piiInvoke).not.toHaveBeenCalledWith("pii_scrub_run", expect.anything());
   expect(screen.getByRole("button", { name: "Choose Files…" })).toBeDisabled();
   expect(screen.getByRole("button", { name: "Remove /canonical/input.csv" })).toBeDisabled();
+  if (scenario === "disconnect") {
+    emit({ enabled: false });
+    expect(run).toBeEnabled();
+    fireEvent.click(run);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled());
+    emit({ ...change, action_id: "blocked" });
+    await waitFor(() => expect(piiInvoke).toHaveBeenCalledWith("ai_control_action_result",
+      expect.objectContaining({ actionId: "blocked", error: "busy" })));
+    emit({ enabled: false });
+    await act(async () => listing.resolve({ files: [], total_files: 1, total_bytes: 100, truncated: false }));
+    expect(piiInvoke).not.toHaveBeenCalledWith("pii_scrub_cancel", expect.anything());
+    expect(screen.getByText("/canonical/input.csv")).toBeVisible();
+    expect(screen.queryByText("/dataset-b")).toBeNull();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
+    return;
+  }
   at("Fixed");
   const index = await screen.findByRole("button", { name: "Index cleaned output" });
   expect(index).toBeDisabled();
@@ -3286,15 +3314,12 @@ it("blocks source switches during a scan and discards a preview overtaken by a p
   fireEvent.click(screen.getByRole("link", { name: "Prepare Data" }));
   await act(async () => listing.resolve({ files: [], total_files: 1, total_bytes: 100, truncated: false }));
   expect(screen.getByText("/dataset-b")).toBeVisible();
-  await act(async () => scan.resolve({
-    preview_id: "dataset-a", files_scanned: 1, files_skipped: 0, warnings: [],
-    entity_counts: {}, detected_columns: [], sample_diffs: [],
-  }));
   expect(screen.getByRole("button", { name: "Scan & Preview" })).toBeEnabled();
   expect(screen.getByRole("button", { name: "Run Clean Export" })).toBeDisabled();
+  expect(screen.queryByRole("region", { name: "Scrub receipt" })).toBeNull();
   expect(piiInvoke).toHaveBeenCalledWith("ai_control_action_result", expect.objectContaining({
     actionId: "switch",
-    snapshot: expect.objectContaining({ selected_sources: ["/dataset-b"], preview_id: null }),
+    snapshot: expect.objectContaining({ selected_sources: ["/dataset-b"], preview_id: null, receipt: undefined }),
   }));
 });
 
