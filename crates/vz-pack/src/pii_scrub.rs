@@ -21,7 +21,8 @@ use scope::{open_preview_source, Scope, Source};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Seek,
+    io::{Read, Seek},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -160,6 +161,17 @@ fn check(cancel: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
+fn fingerprint(file: &std::fs::File) -> Result<(u64, i64, i64, i64, i64)> {
+    let meta = file.metadata()?;
+    Ok((
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    ))
+}
+
 fn discover_entities(
     detector: &mut Detector,
     sources: &mut [Source],
@@ -248,17 +260,22 @@ impl<'a> Pass<'a> {
                 cancel: self.cancel,
                 hash: sha2::Sha256::new(),
             };
-            if self.kind == "csv" {
+            let result = if self.kind == "csv" {
                 let separator = formats::delimiter(&mut reader.file)?;
                 self.csv(&mut reader, separator, &mut output)?;
+                Ok(())
             } else {
+                let before = fingerprint(&reader.file)?;
+                let result = self.parquet_stream(&mut reader.file, &mut output);
+                ensure!(fingerprint(&reader.file)? == before, "Source changed");
+                // Verify even on parse failure so a concurrent rewrite takes precedence.
                 reader.file.rewind()?;
-                std::io::copy(&mut reader, &mut std::io::sink())?;
-            }
+                let mut buf = [0u8; 64 * 1024];
+                while reader.read(&mut buf)? != 0 {}
+                result
+            };
             source.verify(&format!("{:x}", reader.hash.finalize()))?;
-            if self.kind == "parquet" {
-                self.parquet_stream(&mut reader.file, &mut output)?;
-            }
+            result?;
         } else {
             let bytes = self.process(source.read(self.cancel)?)?;
             output.write_all(&bytes)?;

@@ -999,7 +999,109 @@ fn pii_scrub_streaming_parquet_round_trip_and_refusals() {
     let mut output = Vec::new();
     let error = scrub.process_source(source, &mut output).unwrap_err();
     assert_eq!(error.to_string(), "Source changed");
-    assert!(output.is_empty());
+}
+
+fn write_parquet_rows(path: &Path, rows: usize) {
+    use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+    use parquet::arrow::ArrowWriter;
+
+    let values = std::sync::Arc::new(Int64Array::from(vec![42; rows])) as ArrayRef;
+    let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
+    let mut writer =
+        ArrowWriter::try_new(fs::File::create(path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+}
+
+#[test]
+fn pii_scrub_parquet_refuses_rewrite_during_output() {
+    struct Rewrite(Option<PathBuf>);
+    impl std::io::Write for Rewrite {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if let Some(path) = self.0.take() {
+                fs::write(path, b"changed")?;
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (_dir, input, output) = fixture();
+    let path = input.join("records.parquet");
+    write_parquet_rows(&path, 1);
+    let plan = preview(&[input], &output, anonymous(), &[]).unwrap();
+    let source = &plan.scope.sources[0];
+    let cancel = AtomicBool::new(false);
+    let mut detector = Detector::new(&plan.policy).unwrap();
+    let mut pass = Pass::new(&mut detector, &plan.policy, source, &cancel, 0);
+    let error = pass
+        .process_source(source, Rewrite(Some(path)))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Source changed");
+}
+
+#[test]
+fn pii_scrub_parquet_bounds_row_groups_and_skips_corrupt_input() {
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    let (_dir, input, output) = fixture();
+    write_parquet_rows(&input.join("a.parquet"), 17_000);
+    fs::write(input.join("b.parquet"), b"invalid parquet").unwrap();
+    let receipt = run(preview(&[input], &output, anonymous(), &[]).unwrap());
+    assert_eq!(receipt.files_skipped, 1);
+    let file = fs::File::open(output.join("dataset-000001.parquet")).unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+    assert!(reader.metadata().num_row_groups() >= 2);
+    assert_eq!(reader.metadata().file_metadata().num_rows(), 17_000);
+}
+
+#[test]
+fn pii_scrub_parquet_disk_full_aborts_staging() {
+    struct DiskFull<W>(W);
+    impl<W: std::io::Write> std::io::Write for DiskFull<W> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(rustix::io::Errno::NOSPC.into())
+        }
+    }
+
+    let (_dir, input, output) = fixture();
+    fs::write(input.join("a.txt"), "clean").unwrap();
+    write_parquet_rows(&input.join("b.parquet"), 1);
+    let plan = preview(&[input], &output, anonymous(), &[]).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut detector = Detector::new(&plan.policy).unwrap();
+    let mut dir = job::Directory::open(&output).unwrap();
+    let clean = &plan.scope.sources[0];
+    let pass = Pass::new(&mut detector, &plan.policy, clean, &cancel, 0);
+    let staged = dir
+        .stage(0, pass, &mut Default::default(), |pass, output| {
+            pass.process_source(clean, output)
+        })
+        .unwrap();
+    assert!(staged.is_some());
+
+    let parquet = &plan.scope.sources[1];
+    let pass = Pass::new(&mut detector, &plan.policy, parquet, &cancel, 0);
+    let error = dir
+        .stage(1, pass, &mut Default::default(), |pass, output| {
+            pass.process_source(parquet, DiskFull(output))
+        })
+        .err()
+        .expect("disk full must abort staging");
+    assert!(matches!(
+        error.downcast_ref::<parquet::errors::ParquetError>(),
+        Some(parquet::errors::ParquetError::External(_))
+    ));
+    assert_eq!(access_error(&error), "insufficient_disk_space");
+    drop(dir);
+    assert!(!output.exists());
 }
 
 #[test]

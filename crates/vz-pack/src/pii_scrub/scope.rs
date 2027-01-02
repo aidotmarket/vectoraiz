@@ -53,15 +53,18 @@ fn excluded(path: &Path, private: &[PathBuf]) -> Result<bool> {
     Ok(false)
 }
 
+pub(super) fn find_io_error(error: &anyhow::Error) -> Option<&std::io::Error> {
+    // ParquetError::External exposes its wrapped error through Error::source.
+    error.chain().find_map(|cause| cause.downcast_ref())
+}
+
 pub fn access_error(error: &anyhow::Error) -> String {
     use std::io::ErrorKind;
     if let Some(errno) = error.downcast_ref::<rustix::io::Errno>() {
         return access_error(&std::io::Error::from(*errno).into());
     }
-    if error
-        .downcast_ref::<std::io::Error>()
-        .is_some_and(|io| io.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()))
-    {
+    let io = find_io_error(error);
+    if io.is_some_and(|io| io.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())) {
         return "symlink_skipped".into();
     }
     let message = error.to_string();
@@ -85,13 +88,10 @@ pub fn access_error(error: &anyhow::Error) -> String {
     if message == "Cancelled" {
         return "cancelled".into();
     }
-    if error
-        .downcast_ref::<std::io::Error>()
-        .is_some_and(|io| io.raw_os_error() == Some(rustix::io::Errno::NOSPC.raw_os_error()))
-    {
+    if io.is_some_and(|io| io.raw_os_error() == Some(rustix::io::Errno::NOSPC.raw_os_error())) {
         return "insufficient_disk_space".into();
     }
-    match error.downcast_ref::<std::io::Error>().map(|io| io.kind()) {
+    match io.map(|io| io.kind()) {
         Some(ErrorKind::PermissionDenied) => "permission_denied. Check macOS System Settings > Privacy & Security > Files and Folders".into(),
         Some(ErrorKind::NotFound) => "not_found".into(),
         Some(ErrorKind::NotADirectory) => "symlink_skipped".into(),

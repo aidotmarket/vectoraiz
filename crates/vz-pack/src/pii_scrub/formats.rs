@@ -7,6 +7,7 @@ use parquet::arrow::{
     arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder},
     ArrowWriter,
 };
+use parquet::file::properties::WriterProperties;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
@@ -151,14 +152,13 @@ impl Pass<'_> {
         mut output: impl Write + Send,
     ) -> Result<()> {
         let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
-        let mut reader = || {
-            file.rewind()?;
+        let reader = |file: &File| {
             ParquetRecordBatchReaderBuilder::try_new_with_options(
                 file.try_clone()?,
                 options.clone(),
             )
         };
-        let mut builder = reader()?;
+        let mut builder = reader(file)?;
         let fields = builder.schema().fields().clone();
         let names = fields
             .iter()
@@ -201,7 +201,8 @@ impl Pass<'_> {
                 }
             }
             // File clones share a cursor. Finish inspection before rewinding.
-            builder = reader()?;
+            file.rewind()?;
+            builder = reader(file)?;
         }
         let mut output_fields = Vec::new();
         for col in &columns {
@@ -229,7 +230,18 @@ impl Pass<'_> {
             output_fields.push(Field::new(&col.heading, output_type, field.is_nullable()));
         }
         let schema = Arc::new(Schema::new(output_fields));
-        let mut writer = ArrowWriter::try_new(&mut output, schema.clone(), None)?;
+        let mut writer = if self.verify {
+            None
+        } else {
+            let properties = WriterProperties::builder()
+                .set_max_row_group_size(16 * 1024)
+                .build();
+            Some(ArrowWriter::try_new(
+                &mut output,
+                schema.clone(),
+                Some(properties),
+            )?)
+        };
         for batch in builder.with_batch_size(1024).build()? {
             check(self.cancel)?;
             let batch = batch?;
@@ -262,9 +274,16 @@ impl Pass<'_> {
                 };
                 arrays.push(changed);
             }
-            writer.write(&RecordBatch::try_new(schema.clone(), arrays)?)?;
+            if let Some(writer) = &mut writer {
+                writer.write(&RecordBatch::try_new(schema.clone(), arrays)?)?;
+                if writer.in_progress_size() >= 16 * 1024 * 1024 {
+                    writer.flush()?;
+                }
+            }
         }
-        writer.close()?;
+        if let Some(writer) = writer {
+            writer.close()?;
+        }
         Ok(())
     }
 

@@ -42,7 +42,7 @@ impl<W: Write> Write for Output<W> {
     }
 }
 
-struct Directory {
+pub(super) struct Directory {
     path: PathBuf,
     file: File,
     id: (u64, u64),
@@ -82,7 +82,7 @@ impl Staged {
 }
 
 impl Directory {
-    fn open(path: &Path) -> Result<Self> {
+    pub(super) fn open(path: &Path) -> Result<Self> {
         let parent = open_inventory_source(path.parent().unwrap(), true, None)?;
         let name = path.file_name().unwrap();
         let created = !path.try_exists()?;
@@ -123,12 +123,12 @@ impl Directory {
         Ok(())
     }
 
-    fn stage<'a>(
+    pub(super) fn stage<'a>(
         &mut self,
         index: usize,
-        source: &Source,
         mut pass: Pass<'a>,
         record: &mut catalog::FileRecord,
+        write: impl FnOnce(&mut Pass<'a>, &mut Output<&mut File>) -> Result<()>,
     ) -> Result<Option<Pass<'a>>> {
         self.check()?;
         let temp = format!(".scrub-{}", uuid::Uuid::new_v4());
@@ -149,13 +149,11 @@ impl Directory {
         });
         let item = self.files.last_mut().unwrap();
         let mut output = Output::new(&mut file);
-        let result = pass
-            .process_source(source, &mut output)
-            .and_then(|_| output.flush().map_err(Into::into));
+        let result = write(&mut pass, &mut output).and_then(|_| output.flush().map_err(Into::into));
         item.hash = format!("{:x}", output.hash.finalize());
         drop(file);
         if let Err(error) = result {
-            if error.downcast_ref::<std::io::Error>().is_some()
+            if scope::find_io_error(&error).is_some()
                 || access_error(&error) == "insufficient_disk_space"
             {
                 return Err(error);
@@ -468,7 +466,9 @@ impl Job<'_> {
                 None
             } else {
                 let pass = Pass::new(&mut detector, policy, source, self.cancel, 0);
-                dir.stage(index, source, pass, &mut self.files[index])?
+                dir.stage(index, pass, &mut self.files[index], |pass, output| {
+                    pass.process_source(source, output)
+                })?
             };
             if let Some(pass) = staged {
                 let record = &mut self.files[index];
