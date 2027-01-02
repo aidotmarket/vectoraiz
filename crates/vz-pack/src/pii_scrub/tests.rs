@@ -2438,9 +2438,13 @@ fn pii_scrub_spilled_sparse_lengths_bound_lookups_and_allow_cancellation() {
     }
     detector.finish_source(true);
     detector.prepare_matcher().unwrap();
-    let result = detector.replace_cancellable("abcé Bob.", None, false, &cancel, |_, _, _| {});
-    assert!(result.is_empty());
-    assert!(detector.check_spill().is_err());
+    let (_dir, input, output) = fixture();
+    fs::write(input.join("records.txt"), "abcé Bob.").unwrap();
+    let plan = preview(&[input], &output, anonymous(), &[]).unwrap();
+    let source = &plan.scope.sources[0];
+    let mut pass = Pass::new(&mut detector, &plan.policy, source, &cancel, 0);
+    assert!(pass.text("abcé Bob.", "body", None, None).is_empty());
+    assert_eq!(pass.check_spill().unwrap_err().to_string(), "Cancelled");
 }
 
 #[test]
@@ -2458,6 +2462,13 @@ fn pii_scrub_spilled_many_lengths_use_byte_prefix_and_longest_bounded_match() {
     let start = text.find("éé").unwrap();
     assert_eq!(matches, vec![(start, text.len() - 2, detect::PERSON)]);
     assert_eq!(spill.long_lookups.get(), 2);
+
+    spill
+        .insert(detect::Entry::Original("A.".into(), detect::PERSON))
+        .unwrap();
+    spill.prepare_matcher().unwrap();
+    let matches = spill.matches(text, &AtomicBool::new(false)).unwrap();
+    assert_eq!(matches, vec![(start, text.len() - 2, detect::PERSON)]);
 }
 
 #[test]

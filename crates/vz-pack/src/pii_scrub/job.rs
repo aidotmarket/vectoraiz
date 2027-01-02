@@ -180,7 +180,7 @@ impl Directory {
         let item = self.files.last_mut().unwrap();
         let mut output = Output::new(wrap(file));
         let result = write(&mut pass, &mut output).and_then(|_| output.flush().map_err(Into::into));
-        pass.detector.check_spill()?;
+        pass.check_spill()?;
         item.hash = format!("{:x}", output.hash.finalize());
         drop(output.writer);
         if let Err(error) = result {
@@ -590,6 +590,7 @@ impl Job<'_> {
                 anyhow::bail!("Readback detected remaining PII");
             }
         }
+        check(self.cancel)?;
         detector.check_spill()?;
         dir.check()?;
         self.receipt.output_manifest_sha256 = output_hash;
@@ -618,7 +619,7 @@ impl Pass<'_> {
             file.read_to_end(&mut data)?;
             self.process(data)?;
         }
-        self.detector.check_spill()?;
+        self.check_spill()?;
         receipt.remaining_leaks_count += self.leaks;
         if self.leaks > 0 {
             let column = self

@@ -229,7 +229,8 @@ impl Spill {
             }
         }
         if let Some(&min) = self.long_lengths.last() {
-            let exact = self.long_lengths.len() <= MAX_EXACT_LENGTHS;
+            // Short keys have shorter stored prefixes than longer keys at the same start.
+            let exact = min < PREFIX_LEN || self.long_lengths.len() <= MAX_EXACT_LENGTHS;
             let mut lookup = self.db.prepare_cached(if exact {
                 "SELECT kind FROM originals_long WHERE key=?1"
             } else {
@@ -251,16 +252,18 @@ impl Spill {
                 }
                 let suffix = &lower[start..];
                 let prefix = &suffix.as_bytes()[..min.min(PREFIX_LEN)];
-                if missing_prefix == Some(prefix) {
+                if min >= PREFIX_LEN && missing_prefix == Some(prefix) {
                     continue;
                 }
                 if exact {
-                    // Repeated punctuation can share a single negative index lookup.
-                    #[cfg(test)]
-                    self.long_lookups.set(self.long_lookups.get() + 1);
-                    if !prefix_lookup.exists([prefix])? {
-                        missing_prefix = Some(prefix);
-                        continue;
+                    if min >= PREFIX_LEN {
+                        // Repeated punctuation can share a single negative index lookup.
+                        #[cfg(test)]
+                        self.long_lookups.set(self.long_lookups.get() + 1);
+                        if !prefix_lookup.exists([prefix])? {
+                            missing_prefix = Some(prefix);
+                            continue;
+                        }
                     }
                     for &len in &self.long_lengths {
                         let Some(stop) = start.checked_add(len).filter(|&end| end <= text.len())

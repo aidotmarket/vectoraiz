@@ -203,6 +203,7 @@ fn discover_entities(
     if !policy.neutralize_filenames {
         names::resolve(detector, sources, cancel)?;
     }
+    check(cancel)?;
     detector.check_spill()?;
     Ok(skipped)
 }
@@ -297,6 +298,11 @@ impl<'a> Pass<'a> {
         result
     }
 
+    fn check_spill(&self) -> Result<()> {
+        check(self.cancel)?;
+        self.detector.check_spill()
+    }
+
     fn text(
         &mut self,
         value: &str,
@@ -305,8 +311,12 @@ impl<'a> Pass<'a> {
         column: Option<usize>,
     ) -> String {
         let preview = &mut self.preview;
-        self.detector
-            .replace(value, hint, self.verify, |kind, before, after| {
+        self.detector.replace_cancellable(
+            value,
+            hint,
+            self.verify,
+            self.cancel,
+            |kind, before, after| {
                 if self.verify {
                     self.leaks += 1;
                     self.leak_column = self.leak_column.or(column);
@@ -329,7 +339,8 @@ impl<'a> Pass<'a> {
                         after: after.into(),
                     });
                 }
-            })
+            },
+        )
     }
 
     fn hint(&self, index: usize) -> Option<Kind> {
@@ -505,7 +516,7 @@ pub fn preview_filtered(
         );
         let mut output = job::Output::new(std::io::sink());
         let result = pass.process_source(source, &mut output);
-        pass.detector.check_spill()?;
+        pass.check_spill()?;
         if let Err(error) = result {
             preview.files_skipped += 1;
             preview.warnings.push(skipped(&source.kind, Some(&error)));
