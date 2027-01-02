@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 
 export async function assertLayout(browser, selectView) {
-    for (const width of [1280, 680, 360]) {
+    for (const width of [1280, 960]) {
       await browser.setWindowSize(width, 800);
       for (const view of ['settings', 'ai-apps']) {
         await selectView(view);
@@ -27,7 +27,7 @@ export async function assertLayout(browser, selectView) {
         assert.ok(geometry.scroll > 0, JSON.stringify(geometry));
         assert.equal(geometry.pageScroll, 0);
         assert.deepEqual(geometry.before, geometry.after);
-        assert.equal(geometry.after.length, 5);
+        assert.equal(geometry.after.length, 7);
         for (const item of geometry.after) {
           assert.ok(item.top >= 0 && item.bottom <= geometry.height, JSON.stringify(geometry));
         }

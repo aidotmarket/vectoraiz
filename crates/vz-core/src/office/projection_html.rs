@@ -3,11 +3,6 @@ use super::*;
 use scraper::{Html, Node as HtmlNode};
 
 pub(super) fn extract(input: &[u8], out: &mut Projection, estate: bool) -> Result<()> {
-    ensure!(
-        input.len() as u64 <= PART_BYTES,
-        "PROJECTION_PART_BYTES_EXCEEDED at html: {} / {PART_BYTES}",
-        input.len()
-    );
     let text = decode_html(input)?;
     extract_text(&text, input, out, estate)
 }
@@ -27,11 +22,6 @@ pub(super) fn extract_text(
             && !input.starts_with(&[0xd0, 0xcf, 0x11, 0xe0]),
         "PROJECTION_HTML_CONTAINER_MISMATCH: container disguised as HTML"
     );
-    ensure!(
-        input.len() as u64 <= PART_BYTES,
-        "PROJECTION_PART_BYTES_EXCEEDED at html: {} / {PART_BYTES}",
-        input.len()
-    );
     ensure!(!text.contains('\0'), "PROJECTION_HTML_MALFORMED: NUL byte");
     let html = Html::parse_document(text);
     out.parts = 1;
@@ -39,11 +29,6 @@ pub(super) fn extract_text(
     let mut states = BTreeMap::new();
     let mut styled = false;
     for (index, node) in html.tree.root().descendants().enumerate() {
-        out.limit()?;
-        ensure!(
-            index < MAX_VALUES,
-            "PROJECTION_INVENTORY_LIMIT_EXCEEDED at html: {index} / {MAX_VALUES}"
-        );
         let parent = node
             .parent()
             .and_then(|p| states.get(&p.id()))

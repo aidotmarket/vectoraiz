@@ -1,6 +1,13 @@
+use crate::catalog::*;
+use crate::cleaned_outputs::*;
 use crate::{cloud, desktop_pipeline, mcp_apps, mcp_channel, mcp_tools, models, settings};
 use cloud::{cloud_failure, lifecycle_failure};
 use vz_core::cloud_gate::{self, Provider, SendError};
+mod ai_control;
+use ai_control::*;
+mod pii;
+pub(crate) use pii::private_paths;
+use pii::*;
 
 // The overlap smoke test must not depend on Search being slower than its UI poll.
 #[cfg(feature = "smoke-test")]
@@ -349,6 +356,18 @@ fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R>
         .manage(mcp_apps::Apps::default())
         .manage(PendingUpdate::default())
         .manage(EstateJobs::default())
+        .manage(AiControlState::default())
+        .manage(PiiJobs::default())
+        .manage(Sweeps::default())
+        .on_window_event(|window, event| {
+            use tauri::Manager;
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                let roots = paths.iter().filter_map(|path| {
+                    vz_core::estate_inventory::canonicalize_user_root(path).ok()
+                }).collect::<Vec<_>>();
+                window.state::<PiiJobs>().remember(&roots);
+            }
+        })
         .plugin(tauri_plugin_updater::Builder::new().build());
     #[cfg(feature = "smoke-test")]
     let builder = builder.on_page_load(|webview, payload| {
@@ -390,6 +409,36 @@ fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R>
         estate_inventory_start,
         estate_inventory_page,
         estate_inventory_cancel,
+        pii_pick_folder,
+        pii_pick_files,
+        pii_pick_output_folder,
+        pii_resolve_paths,
+        pii_list_sources,
+        ai_control_start,
+        ai_control_status,
+        ai_control_respond,
+        ai_control_disconnect,
+        ai_control_sync_state,
+        ai_control_action_result,
+        pii_prepare_ai_handoff,
+        pii_load_ai_handoff,
+        pii_scrub_preview,
+        pii_scrub_run,
+        pii_scrub_cancel,
+        pii_scrub_receipt,
+        library_files,
+        file_preview,
+        catalog_runs,
+        catalog_files,
+        catalog_file_history,
+        catalog_add_note,
+        catalog_set_tag,
+        catalog_sweep,
+        catalog_verify_folder,
+        cleaned_outputs_list,
+        cleaned_outputs_remove,
+        clean_file_preview,
+        reveal_in_finder,
         estate_scan_start,
         estate_scan_page,
         estate_scan_cancel,
@@ -479,6 +528,14 @@ pub(crate) fn run() {
         }
     }
     configure(tauri::Builder::default().setup(|app| {
+        if registry_home(app.handle())
+            .ok()
+            .and_then(|home| vz_pack::pii_scrub::catalog::Catalog::open(&home).ok())
+            .and_then(|db| db.recover().ok())
+            .is_none()
+        {
+            eprintln!("Catalog recovery unavailable");
+        }
         vz_pack::listing_policy::system().refresh();
         if let Ok(data) = data_root(app.handle()) {
             if data.is_dir() {
@@ -534,6 +591,9 @@ pub(crate) fn run() {
             app.state::<models::Operations>().cancel();
             app.state::<models::Operations>().cancel_transfer();
             app.state::<mcp_apps::Apps>().channel.stop.cancel();
+            app.state::<AiControlState>().stop();
+            app.state::<Sweeps>().replace(None);
+            app.state::<PiiJobs>().cancel_active();
             if let Some(job) = app.state::<EstateJobs>().current.lock().unwrap().as_ref() {
                 job.cancel.cancel();
             }
@@ -800,6 +860,8 @@ async fn pipeline_index<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     operations: tauri::State<'_, models::Operations>,
     folder: String,
+    include_files: Option<Vec<std::path::PathBuf>>,
+    exclude_files: Option<Vec<std::path::PathBuf>>,
     progress: tauri::ipc::Channel<vz_core::index::Progress>,
 ) -> Result<serde_json::Value, tauri::ipc::InvokeError> {
     let _timer = vz_core::engine::PhaseTimer::new("pipeline_index_total");
@@ -821,6 +883,7 @@ async fn pipeline_index<R: tauri::Runtime>(
     }
     let data = data_root(&app)?;
     let (_, assets, pins) = pipeline_paths(&app)?;
+    let home = registry_home(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
         let mut cache = guard;
         #[cfg(feature = "smoke-test")]
@@ -833,7 +896,8 @@ async fn pipeline_index<R: tauri::Runtime>(
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
         }
-        let mut run = || -> anyhow::Result<serde_json::Value> {
+        let verified = desktop_pipeline::catalog_gate(&home, std::path::Path::new(&folder))?;
+        let run = || -> anyhow::Result<serde_json::Value> {
             let engines = cache.get_or_load(false, || {
                 vz_core::engine::Engines::load_embedding(&assets, &pins, pipeline_cpu_requested())
                     .map_err(desktop_pipeline::model_load_error)
@@ -850,6 +914,9 @@ async fn pipeline_index<R: tauri::Runtime>(
                         let _ = progress.send(desktop_pipeline::display_progress(value));
                     },
                     &scan_control,
+                    include_files,
+                    exclude_files.unwrap_or_default(),
+                    verified,
                 ))?;
             Ok(serde_json::to_value(result)?)
         };
@@ -1813,6 +1880,11 @@ fn estate_inventory_start<R: tauri::Runtime>(
 ) -> Result<EstateStart, vz_pack::listing_commands::ListingFailure> {
     let policy = vz_pack::listing_policy::system();
     let lease = estate_policy(policy).map_err(|error| estate_failure(error.into()))?;
+    let roots = roots
+        .iter()
+        .map(|root| vz_core::estate_inventory::canonicalize_user_root(root))
+        .collect::<anyhow::Result<Vec<_>>>()
+        .map_err(vz_pack::listing_commands::ListingFailure::from)?;
     vz_core::estate_inventory::validate_inventory_roots(&roots, None)
         .map_err(vz_pack::listing_commands::ListingFailure::from)?;
     let run = || -> anyhow::Result<EstateStart> {
@@ -1829,6 +1901,7 @@ fn estate_inventory_start<R: tauri::Runtime>(
         let store = estate_store(&app, true)?;
         let generation = uuid::Uuid::new_v4();
         store.begin_estate_inventory(generation, &roots)?;
+        app.state::<PiiJobs>().remember(&roots);
         let id = uuid::Uuid::new_v4();
         let cancel = tokio_util::sync::CancellationToken::new();
         *current = Some(EstateJob {
@@ -2358,6 +2431,7 @@ mod estate_tests {
         let fixture_runtime = std::env::var_os("VZ_ESTATE_RUNTIME").map(std::path::PathBuf::from);
         let context = crate::test_context();
         let app = test::mock_builder()
+            .manage(PiiJobs::default())
             .manage(EstateJobs {
                 review_root: Some(review_root.clone()),
                 scan_runtime: Some(

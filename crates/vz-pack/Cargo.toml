@@ -20,10 +20,18 @@ vz-core.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 csv.workspace = true
+csv-core = "0.1"
 regex.workspace = true
+getrandom = "=0.3.4"
+mailparse.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false }
+scraper = "=0.24.0"
+unicode-normalization = "0.1"
 uuid = { version = "1", features = ["serde", "v4"] }
 anyhow = "1"
 quick-xml = { version = "=0.38.4", features = ["serialize"] }
+aho-corasick = "1"
+calamine = "0.30"
 arrow-array = "56.2"
 arrow-schema = "56.2"
 arrow-cast = "56.2"
@@ -43,6 +51,9 @@ tokio-util = { version = "0.7", features = ["rt"] }
 tokio = { version = "1", features = ["rt-multi-thread", "io-util", "time"] }
 rusqlite.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 vz-core = { workspace = true, features = ["test-support"] }

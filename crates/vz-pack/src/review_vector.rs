@@ -170,9 +170,6 @@ pub(super) fn build(
     let result = (|| {
         let started = Instant::now();
         let mut spent = Duration::ZERO;
-        let mut expanded = 0u64;
-        let mut parts = 0usize;
-        let mut entries = 0usize;
         let mut docs = Vec::new();
         let mut mapping = BTreeMap::new();
         let mut document_ids = BTreeMap::new();
@@ -207,7 +204,7 @@ pub(super) fn build(
                 excluded_targets.insert(location);
                 continue;
             }
-            let bytes = source_bytes(&doc, 512_000_000)?;
+            let bytes = source_bytes(&doc)?;
             let document_start = Instant::now();
             let mut projection = project(
                 &location,
@@ -219,21 +216,6 @@ pub(super) fn build(
                 spent,
             )?;
             spent += document_start.elapsed();
-            expanded += projection.expanded_bytes;
-            parts += projection.parts;
-            entries += projection.nodes.len() + projection.omissions.len();
-            ensure!(
-                expanded <= 2 * 1024 * 1024 * 1024,
-                "PROJECTION_PACK_BYTES_EXCEEDED: {expanded} / 2147483648"
-            );
-            ensure!(
-                parts <= 100_000,
-                "PROJECTION_PACK_PARTS_EXCEEDED: {parts} / 100000"
-            );
-            ensure!(
-                entries <= 20_000_000,
-                "PROJECTION_PACK_INVENTORY_EXCEEDED: {entries} / 20000000"
-            );
             let mut text = String::new();
             let mut previous_flow: Option<String> = None;
             let mut nodes = BTreeMap::new();
@@ -556,19 +538,9 @@ pub(super) fn build(
                     .replace('\\', "/");
                 let read_start = Instant::now();
                 let bytes = std::fs::read(entry.path())?;
-                expanded += bytes.len() as u64;
-                ensure!(
-                    expanded <= 2 * 1024 * 1024 * 1024,
-                    "PROJECTION_PACK_BYTES_EXCEEDED: {expanded} / 2147483648"
-                );
                 let values =
                     readback(&name, &bytes, &changes.identity_terms, pack, started, spent)?;
                 spent += read_start.elapsed();
-                entries += values.len();
-                ensure!(
-                    entries <= 20_000_000,
-                    "PROJECTION_PACK_INVENTORY_EXCEEDED: {entries} / 20000000"
-                );
                 inventory.extend(values);
             }
         }

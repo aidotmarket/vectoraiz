@@ -175,6 +175,8 @@ const report = checkpoint => window.__TAURI_INTERNALS__.invoke('self_test', { ch
   }
   if (window.__VZ_SMOKE__.acquisition) {
     await navigate('Settings');
+    await wait(() => document.querySelector('#tab-Models'));
+    document.querySelector('#tab-Models').click();
     await report('acquisition: empty model directory, awaiting model status');
     await wait(() => downloadButton() && !downloadButton().disabled);
     // Acquisition owns a 900s total budget and at most three UI attempts, in
@@ -200,8 +202,11 @@ const report = checkpoint => window.__TAURI_INTERNALS__.invoke('self_test', { ch
   const pipelineDeadline = Date.now() + 300000;
   const pipelineWait = predicate => wait(predicate, Math.max(1, pipelineDeadline - Date.now()));
   await navigate('Library');
-  await pipelineWait(() => button('Index folder'));
-  const folder = [...document.querySelectorAll('label')].find(label => label.textContent.startsWith('Folder')).querySelector('input');
+  await pipelineWait(() => activeView().querySelector('#library-folder'));
+  const folder = activeView().querySelector('#library-folder');
+  const pathEntry = folder.closest('details');
+  if (!pathEntry.open) pathEntry.querySelector('summary').click();
+  await pipelineWait(() => pathEntry.open && !folder.disabled);
   if (!window.__VZ_SMOKE__.fixture) throw new Error('Absolute fixture path is required');
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(folder, window.__VZ_SMOKE__.fixture);
   folder.dispatchEvent(new Event('input', { bubbles: true }));
@@ -217,7 +222,11 @@ const report = checkpoint => window.__TAURI_INTERNALS__.invoke('self_test', { ch
   await pipelineWait(() => button('Search') && !button('Search').disabled);
   button('Search').click();
   await pipelineWait(() => activeView().querySelector('section ol li')?.textContent.includes('thirty days') && !button('Ask').disabled);
-  const previousSearch = [...activeView().querySelectorAll('section ol li')].map(li => li.textContent);
+  const normalizeHeading = heading => heading.trim().replace(/\s+/g, ' ');
+  const previousSearch = [...activeView().querySelectorAll('section ol li')].map(li => ({
+    heading: normalizeHeading(li.querySelector('h3').textContent),
+    text: li.querySelector('p').textContent,
+  }));
   const { hits: repeatedHits } = await window.__TAURI_INTERNALS__.invoke('pipeline_search', { query });
   if (!repeatedHits[0]?.chunk.text.includes('thirty days')) throw new Error('Repeated Search lost its result');
   await report('searched again');
@@ -261,7 +270,10 @@ const report = checkpoint => window.__TAURI_INTERNALS__.invoke('self_test', { ch
     throw new Error('Overlapping Ask without an answer path did not return no_answer: ' + overlapDetails);
   }
   const { hits: nextHits } = await secondSearch;
-  const rendered = nextHits.map(hit => `${hit.chunk.text} · ${hit.file_name || `Document ${hit.chunk.doc_id.slice(0, 8)}`} · Page ${hit.chunk.page}`);
+  const rendered = nextHits.map(hit => ({
+    heading: normalizeHeading(`${hit.file_name || `Document ${hit.chunk.doc_id.slice(0, 8)}`} Page ${hit.chunk.page}`),
+    text: hit.chunk.text,
+  }));
   if (JSON.stringify(rendered) !== JSON.stringify(previousSearch)) throw new Error('Invalid Folder changed search results');
   await report('searched; empty/blank/missing-folder IPC preserved seeded index');
   await report(askNeedsLock ? 'inference lock refused Search and Ask overlaps' : 'inference lock refused overlapping Search; Ask without an answer path returned no_answer');
@@ -310,7 +322,12 @@ const report = checkpoint => window.__TAURI_INTERNALS__.invoke('self_test', { ch
     }
   }
   await navigate('Settings');
-  const diagnostics = document.querySelector('main details');
+  await pipelineWait(() => document.querySelector('#tab-About'));
+  document.querySelector('#tab-About').click();
+  const diagnosticsSelector = 'main > .view[aria-label="Settings"] details';
+  await pipelineWait(() => document.querySelector('#tab-About[aria-selected="true"]')
+    && document.querySelector(diagnosticsSelector));
+  const diagnostics = document.querySelector(diagnosticsSelector);
   diagnostics.querySelector('summary').click();
   await pipelineWait(() => diagnostics.open && button('Run self-test') && !button('Run self-test').disabled);
   button('Run self-test').click();

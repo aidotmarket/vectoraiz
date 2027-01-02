@@ -11,11 +11,12 @@ use std::{
 };
 use unicode_normalization::UnicodeNormalization;
 
-pub const MAX_UNITS: usize = 100_000;
 pub const MAX_UNIT_BYTES: usize = 256 * 1024;
 const NORMALIZATION_VERSION: &str = "nfc-lf-v1";
 const COLUMN_RULES_VERSION: &str = "table-columns-v2";
-const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
+// Leave room for JSON escaping, request metadata and the reply frame.
+const BATCH_BYTES: usize = 4 * 1024 * 1024;
+const BATCH_UNITS: usize = 16_384;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum Locale {
@@ -208,8 +209,6 @@ impl EstateScanJob {
     }
 
     fn validate(&self) -> Result<()> {
-        ensure!(self.units.len() <= MAX_UNITS, "Too many scan units");
-        let mut size = 0;
         let mut locations = BTreeSet::new();
         for unit in &self.units {
             ensure!(
@@ -222,8 +221,6 @@ impl EstateScanJob {
                 unit.value.len() <= MAX_UNIT_BYTES,
                 "Scan unit exceeds limit"
             );
-            size += unit.location.len() + unit.value.len();
-            ensure!(size <= MAX_INPUT_BYTES, "Scan input exceeds limit");
         }
         ensure!(
             self.table_columns
@@ -260,11 +257,34 @@ impl EstateScanJob {
         Ok(ranges)
     }
 
-    pub(crate) fn checked_result(
-        &self,
-        output: EstateWorkerOutput,
-        peak_rss_bytes: u64,
-    ) -> Result<EstateScanResult> {
+    pub(crate) fn batches(&self) -> impl Iterator<Item = Self> + '_ {
+        let mut remaining = self.units.as_slice();
+        std::iter::from_fn(move || {
+            if remaining.is_empty() {
+                return None;
+            }
+            let mut size = 0;
+            let count = remaining
+                .iter()
+                .take(BATCH_UNITS)
+                .take_while(|unit| {
+                    size += unit.location.len() + unit.value.len() + 32;
+                    size <= BATCH_BYTES
+                })
+                .count()
+                .max(1);
+            let (batch, rest) = remaining.split_at(count);
+            remaining = rest;
+            Some(Self {
+                revision: self.revision.clone(),
+                runtime: self.runtime.clone(),
+                units: batch.to_vec(),
+                table_columns: BTreeMap::new(),
+            })
+        })
+    }
+
+    pub(crate) fn decode_batch(&self, output: EstateWorkerOutput) -> Result<Vec<UnitResult>> {
         ensure!(
             self.revision == output.revision,
             "Scanner revision does not match"
@@ -275,10 +295,35 @@ impl EstateScanJob {
             results.len() == self.units.len(),
             "Incomplete scanner output"
         );
+        Ok(results)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn checked_result(
+        &self,
+        output: EstateWorkerOutput,
+        peak: u64,
+    ) -> Result<EstateScanResult> {
+        let mut results = Some(self.decode_batch(output)?);
+        self.finish_results(|| Ok((results.take().context("Incomplete scanner output")?, peak)))
+    }
+
+    pub(crate) fn finish_results(
+        &self,
+        mut next_batch: impl FnMut() -> Result<(Vec<UnitResult>, u64)>,
+    ) -> Result<EstateScanResult> {
+        let mut peak_rss_bytes = 0;
+        let mut results = Vec::new().into_iter();
         let mut findings = BTreeSet::new();
         let ranges = self.table_ranges()?;
         let mut tables = BTreeMap::<_, Vec<_>>::new();
-        for (index, (unit, result)) in self.units.iter().zip(results).enumerate() {
+        for (index, unit) in self.units.iter().enumerate() {
+            if results.len() == 0 {
+                let (batch, peak) = next_batch()?;
+                peak_rss_bytes = peak_rss_bytes.max(peak);
+                results = batch.into_iter();
+            }
+            let result = results.next().context("Incomplete scanner output")?;
             ensure!(
                 result.unit_sha256 == hash(unit.value.as_bytes()),
                 "Scanner unit changed"
@@ -323,6 +368,7 @@ impl EstateScanJob {
                 ));
             }
         }
+        ensure!(results.len() == 0, "Excess scanner output");
         // Verified XLSX table ranges keep their own scope when projected to
         // derived CSV. Outside those ranges, row 1 is the header convention.
         for cells in tables.values() {
@@ -475,6 +521,24 @@ mod tests {
                 "findings": if matching.contains(&i) { json!([{"entity":"email","start":0,"end":1}]) } else { json!([]) }
             })).collect()),
         }
+    }
+
+    #[test]
+    fn estate_scan_batches_large_inputs_without_losing_units() {
+        let job = fixture_job(
+            (0..100_001)
+                .map(|i| unit(&i.to_string(), &"x".repeat(90)))
+                .collect(),
+        );
+        job.validate().unwrap();
+        let mut count = 0;
+        for batch in job.batches() {
+            assert!(batch.units.len() <= BATCH_UNITS);
+            assert!(batch.units.iter().map(|u| u.value.len()).sum::<usize>() <= BATCH_BYTES);
+            assert_eq!(batch.units[0].location, count.to_string());
+            count += batch.units.len();
+        }
+        assert_eq!(count, job.units.len());
     }
 
     #[test]

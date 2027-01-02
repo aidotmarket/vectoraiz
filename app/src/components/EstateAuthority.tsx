@@ -1,5 +1,5 @@
 import {useState} from "react";
-import {invoke} from "@tauri-apps/api/core";
+import {invoke} from "../lib/native";
 
 type Scope = {
   scope_ref: string;

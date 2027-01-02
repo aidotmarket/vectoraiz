@@ -5,21 +5,9 @@ use calamine::{open_workbook_auto, Reader};
 use quick_xml::{events::Event, Reader as XmlReader};
 use std::{fs::File, io::Read};
 
-pub const MAX_TOTAL: u64 = 512_000_000;
-pub const MAX_PART: u64 = 256_000_000;
-pub const MAX_ENTRIES: usize = 10_000;
 pub const MAX_RATIO: u64 = 100;
 
-pub fn check_expansion(entries: usize, total: u64, size: u64, compressed: u64) -> Result<()> {
-    if entries > MAX_ENTRIES {
-        bail!("zip entry count exceeds 10000");
-    }
-    if total > MAX_TOTAL {
-        bail!("zip total uncompressed size exceeds 512 MB");
-    }
-    if size > MAX_PART {
-        bail!("zip part exceeds 256 MB");
-    }
+pub fn check_expansion(_entries: usize, _total: u64, size: u64, compressed: u64) -> Result<()> {
     if size > compressed.saturating_mul(MAX_RATIO) {
         bail!("zip compression ratio exceeds 100:1");
     }
@@ -43,8 +31,13 @@ pub fn validate_zip(path: &std::path::Path) -> Result<zip::ZipArchive<File>> {
         let mut part = archive.by_index(i)?;
         let declared = part.size();
         let compressed = part.compressed_size();
-        let actual = std::io::copy(&mut (&mut part).take(MAX_PART + 1), &mut std::io::sink())?;
-        actual_total += actual;
+        let actual = std::io::copy(
+            &mut (&mut part).take(declared.saturating_add(1)),
+            &mut std::io::sink(),
+        )?;
+        actual_total = actual_total
+            .checked_add(actual)
+            .context("zip size overflow")?;
         check_expansion(count, actual_total, actual, compressed)?;
         if actual != declared {
             bail!("zip declared and actual sizes differ");
@@ -97,9 +90,7 @@ fn parse_inner(request: &Request) -> Result<Vec<Page>> {
         "docx" => {
             let mut zip = validate_zip(path)?;
             let mut xml = String::new();
-            zip.by_name("word/document.xml")?
-                .take(MAX_PART)
-                .read_to_string(&mut xml)?;
+            zip.by_name("word/document.xml")?.read_to_string(&mut xml)?;
             let mut reader = XmlReader::from_str(&xml);
             let mut text = String::new();
             loop {
@@ -149,7 +140,7 @@ fn parse_inner(request: &Request) -> Result<Vec<Page>> {
             let mut pages = Vec::new();
             for (i, name) in names.iter().enumerate() {
                 let mut xml = String::new();
-                zip.by_name(name)?.take(MAX_PART).read_to_string(&mut xml)?;
+                zip.by_name(name)?.read_to_string(&mut xml)?;
                 let mut reader = XmlReader::from_str(&xml);
                 let mut text = String::new();
                 let mut in_text = false;
@@ -198,7 +189,6 @@ fn pptx_slide_order(zip: &mut zip::ZipArchive<File>) -> Result<Vec<String>> {
     let resolved = (|| -> Result<Vec<String>> {
         let mut xml = String::new();
         zip.by_name("ppt/_rels/presentation.xml.rels")?
-            .take(MAX_PART)
             .read_to_string(&mut xml)?;
         let mut reader = quick_xml::NsReader::from_str(&xml);
         let mut rels = BTreeMap::new();
@@ -232,7 +222,6 @@ fn pptx_slide_order(zip: &mut zip::ZipArchive<File>) -> Result<Vec<String>> {
         }
         xml.clear();
         zip.by_name("ppt/presentation.xml")?
-            .take(MAX_PART)
             .read_to_string(&mut xml)?;
         let mut reader = quick_xml::NsReader::from_str(&xml);
         let mut ordered = Vec::new();
@@ -498,25 +487,8 @@ mod tests {
         assert!(pages[0].text.contains("Searchable ordinary document"));
     }
     #[test]
-    fn entry_limit() {
-        assert!(check_expansion(MAX_ENTRIES + 1, 0, 0, 0)
-            .unwrap_err()
-            .to_string()
-            .contains("entry count"));
-    }
-    #[test]
-    fn total_limit() {
-        assert!(check_expansion(1, MAX_TOTAL + 1, 1, 1)
-            .unwrap_err()
-            .to_string()
-            .contains("total"));
-    }
-    #[test]
-    fn part_limit() {
-        assert!(check_expansion(1, MAX_PART + 1, MAX_PART + 1, MAX_PART)
-            .unwrap_err()
-            .to_string()
-            .contains("part"));
+    fn permits_large_archives_with_safe_ratios() {
+        check_expansion(10_001, 3_000_000_000, 900_000_000, 9_000_000).unwrap();
     }
     #[test]
     fn ratio_limit() {
@@ -559,31 +531,14 @@ mod tests {
         file
     }
     #[test]
-    fn real_archive_entry_refusal() {
-        let file = forged_archive(MAX_ENTRIES + 1, 0, 0);
-        assert!(validate_zip(file.path())
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("entry count"));
+    fn real_archive_many_parts() {
+        let file = forged_archive(10_001, 0, 0);
+        assert_eq!(validate_zip(file.path()).unwrap().len(), 10_001);
     }
     #[test]
-    fn real_archive_part_refusal() {
-        let file = forged_archive(1, 100, (MAX_PART + 1) as u32);
-        assert!(validate_zip(file.path())
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("part"));
-    }
-    #[test]
-    fn real_archive_total_refusal() {
-        let file = forged_archive(3, 2 * 1024 * 1024, 200 * 1024 * 1024);
-        assert!(validate_zip(file.path())
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("total"));
+    fn forged_size_still_refused() {
+        let file = forged_archive(1, 100, 101);
+        assert!(validate_zip(file.path()).is_err());
     }
     #[test]
     fn real_archive_ratio_refusal() {

@@ -17,11 +17,7 @@ use std::{
 };
 
 pub const VERSION: u32 = 1;
-const DOCUMENT_BYTES: u64 = 512_000_000;
-const CSV_BYTES: usize = 16 * 1024 * 1024;
 const CSV_CELL_BYTES: usize = 1024 * 1024;
-const CSV_CELLS: usize = 250_000;
-const RESULT_BYTES: u64 = 96 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -136,7 +132,7 @@ pub enum Event {
     },
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Unit {
     pub location: String,
     pub value: String,
@@ -193,15 +189,8 @@ impl ExtractionJob {
     pub fn extract(self, message: Option<Vec<u8>>) -> Result<()> {
         let result = match self.input {
             ExtractionInput::Document { path, format } => {
-                let max = if format == "csv" {
-                    CSV_BYTES as u64
-                } else {
-                    DOCUMENT_BYTES
-                };
-                let input = File::open(path)?;
-                let extraction = match read_bounded(input, max) {
-                    Ok(Some(input)) => document_projection(&format, &input, self.pdfium.as_deref()),
-                    Ok(None) => Extraction::with_status(Status::Limit),
+                let extraction = match fs::read(path) {
+                    Ok(input) => document_projection(&format, &input, self.pdfium.as_deref()),
                     Err(_) => Extraction::with_status(Status::Unreadable),
                 };
                 ExtractionResult::Document { extraction }
@@ -220,35 +209,10 @@ impl ExtractionJob {
                 }
             }
         };
-        let mut output = BoundedWriter {
-            file: crate::private_fs::create_file(&self.output)?,
-            remaining: RESULT_BYTES,
-        };
+        let mut output = crate::private_fs::create_file(&self.output)?;
         serde_json::to_writer(&mut output, &result)?;
         output.flush()?;
         Ok(())
-    }
-}
-
-struct BoundedWriter {
-    file: File,
-    remaining: u64,
-}
-
-impl Write for BoundedWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() as u64 > self.remaining {
-            return Err(io::Error::other(
-                "Inventory projection output limit exceeded",
-            ));
-        }
-        let written = self.file.write(bytes)?;
-        self.remaining -= written as u64;
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
     }
 }
 
@@ -353,7 +317,6 @@ pub(crate) fn document_projection(format: &str, input: &[u8], pdfium: Option<&Pa
 /// UTF-8 comma CSV with quoted newlines, doubled quotes and stable positions.
 /// A short record is retained as entered; no padding or formula rewriting.
 fn csv(input: &[u8]) -> Result<Extraction> {
-    ensure!(input.len() <= CSV_BYTES, "ESTATE_CSV_LIMIT");
     let input = std::str::from_utf8(input)?
         .trim_start_matches('\u{feff}')
         .as_bytes();
@@ -416,7 +379,6 @@ fn csv(input: &[u8]) -> Result<Extraction> {
 }
 
 fn csv_cell(result: &mut Extraction, row: usize, col: usize, value: String) -> Result<()> {
-    ensure!(result.units.len() < CSV_CELLS, "ESTATE_CSV_LIMIT");
     result.add(format!("csv/row/{row}/cell/{col}"), value);
     Ok(())
 }
@@ -472,10 +434,6 @@ impl Projector {
         crate::worker::run_estate(&self.worker, job, message, check)?;
         check()?;
         let file = File::open(output)?;
-        ensure!(
-            file.metadata()?.len() <= RESULT_BYTES,
-            "Inventory projection output limit exceeded"
-        );
         Ok(serde_json::from_reader(BufReader::new(file))?)
     }
 
@@ -490,29 +448,17 @@ impl Projector {
         if status != Status::Extracted {
             return Ok(Extraction::with_status(status));
         }
-        let max = if format == "csv" {
-            CSV_BYTES as u64
-        } else {
-            DOCUMENT_BYTES
-        };
-        if source.metadata()?.len() > max {
-            return Ok(Extraction::with_status(Status::Limit));
-        }
+        crate::private_fs::require_space(&self.scratch, source.metadata()?.len())?;
         let staging = tempfile::tempdir_in(&self.scratch)?;
         let path = staging.path().join("source");
         {
             let mut output = crate::private_fs::create_file(&path)?;
             let mut buffer = [0; 64 * 1024];
-            let mut copied = 0u64;
             loop {
                 check()?;
                 let count = source.read(&mut buffer)?;
                 if count == 0 {
                     break;
-                }
-                copied += count as u64;
-                if copied > max {
-                    return Ok(Extraction::with_status(Status::Limit));
                 }
                 output.write_all(&buffer[..count])?;
             }
@@ -570,6 +516,13 @@ fn worker_status(error: &anyhow::Error) -> Status {
     } else {
         Status::WorkerFailed
     }
+}
+
+/// Resolve only a path explicitly selected by the user. Never use this for
+/// descendants discovered during a walk or to re-resolve a stored scope.
+pub fn canonicalize_user_root(path: &Path) -> Result<PathBuf> {
+    validate_root_path(path)?;
+    fs::canonicalize(path).context("Selected path is missing or unavailable")
 }
 
 pub fn validate_root_path(path: &Path) -> Result<()> {
@@ -706,11 +659,18 @@ pub fn validate_inventory_roots(roots: &[PathBuf], excluded: Option<&Path>) -> R
     check_inventory_roots(roots, excluded_id(excluded)?)
 }
 
+/// Open an already resolved source without following any further links.
+pub fn open_inventory_source(
+    path: &Path,
+    directory: bool,
+    excluded: Option<&Path>,
+) -> Result<File> {
+    validate_root_path(path)?;
+    Ok(open_source(path, directory, excluded_id(excluded)?)?)
+}
+
 fn check_inventory_roots(roots: &[PathBuf], excluded: Option<DirectoryId>) -> Result<()> {
-    ensure!(
-        !roots.is_empty() && roots.len() <= 32,
-        "Select between 1 and 32 folders"
-    );
+    ensure!(!roots.is_empty(), "Select at least one folder");
     let mut lineages: Vec<(Vec<DirectoryId>, Option<DirectoryId>)> = Vec::new();
     for (index, root) in roots.iter().enumerate() {
         validate_root_path(root)?;
@@ -1292,7 +1252,7 @@ impl Scan<'_> {
             let status = if attest(path, &source, &source_revision, self.excluded).is_err() {
                 Status::SourceChanged
             } else {
-                outcome.map_or(Status::Unreadable, |value| value.status)
+                outcome.map_or_else(document_error_status, |value| value.status)
             };
             row.set_status(status);
             self.emit(Event::Row(row))?;
@@ -1506,6 +1466,18 @@ fn completeness(reason: Option<Status>) -> Completeness {
     }
 }
 
+fn document_error_status(error: anyhow::Error) -> Status {
+    if error.to_string() == "insufficient_disk_space"
+        || error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.raw_os_error() == Some(libc::ENOSPC))
+    {
+        Status::Limit
+    } else {
+        Status::Unreadable
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -1513,6 +1485,54 @@ mod tests {
         ffi::CString,
         os::unix::{ffi::OsStrExt, fs::symlink},
     };
+
+    #[test]
+    fn estate_inventory_accepts_33_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let roots: Vec<_> = (0..33).map(|i| base.join(i.to_string())).collect();
+        for root in &roots {
+            fs::create_dir(root).unwrap();
+        }
+        validate_inventory_roots(&roots, None).unwrap();
+    }
+
+    #[test]
+    fn estate_inventory_disk_space_is_a_limit() {
+        for error in [
+            anyhow::anyhow!("insufficient_disk_space"),
+            std::io::Error::from_raw_os_error(libc::ENOSPC).into(),
+        ] {
+            assert_eq!(document_error_status(error), Status::Limit);
+        }
+    }
+
+    #[test]
+    fn estate_inventory_resolves_selected_link_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let projects = base.join("projects");
+        let selected = base.join("selected");
+        fs::create_dir(&projects).unwrap();
+        fs::write(projects.join("file.txt"), "readable").unwrap();
+        symlink("file.txt", projects.join("nested.txt")).unwrap();
+        symlink(&projects, &selected).unwrap();
+        let root = canonicalize_user_root(&selected).unwrap();
+        validate_inventory_roots(std::slice::from_ref(&root), None).unwrap();
+        assert!(validate_inventory_roots(std::slice::from_ref(&root), Some(&projects)).is_err());
+        let mut projector = Projector::new(PathBuf::new(), None, base.clone());
+        projector.inline = true;
+        let mut rows = Vec::new();
+        scan(&[root], None, &projector, &|| Ok(()), &mut |event| {
+            if let Event::Row(row) = event {
+                rows.push((row.relative_path, row.status));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(rows.contains(&(Some("file.txt".into()), Status::Extracted)));
+        assert!(rows.contains(&(Some("nested.txt".into()), Status::Symlink)));
+    }
 
     #[test]
     fn estate_inventory_keeps_worker_failures_item_level_when_another_projection_succeeds() {
@@ -1692,10 +1712,10 @@ mod tests {
             document_projection("csv", &oversized, None).status,
             Status::Limit
         );
-        let oversized = vec![b','; CSV_CELLS + 1];
+        let oversized = vec![b','; 250_001];
         assert_eq!(
             document_projection("csv", &oversized, None).status,
-            Status::Limit
+            Status::Extracted
         );
     }
 

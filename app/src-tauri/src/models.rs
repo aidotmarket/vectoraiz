@@ -485,58 +485,13 @@ pub fn space_needed(dir: &Path, pins: &[Pin], importing: bool) -> Result<u64> {
     Ok(needed.saturating_add(needed.div_ceil(10)))
 }
 pub fn check_space(dir: &Path, needed: u64) -> Result<()> {
-    let available = free_space(dir)?;
+    let available = vz_core::private_fs::free_space(dir)?;
     ensure!(
         available >= needed,
         "Not enough free disk space: {needed} bytes needed; {available} bytes available"
     );
     Ok(())
 }
-#[cfg(target_os = "macos")]
-fn free_space(dir: &Path) -> Result<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    // Darwin sys/statvfs.h: unsigned long fields are 64-bit, but
-    // fsblkcnt_t/fsfilcnt_t are unsigned int (32-bit), including on arm64.
-    #[repr(C)]
-    struct StatVfs {
-        sizes: [u64; 2],
-        counts: [u32; 6],
-        flags: [u64; 3],
-    }
-    unsafe extern "C" {
-        fn statvfs(path: *const std::ffi::c_char, data: *mut StatVfs) -> i32;
-    }
-    let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
-    let mut data = StatVfs {
-        sizes: [0; 2],
-        counts: [0; 6],
-        flags: [0; 3],
-    };
-    // SAFETY: a terminated path and a correctly sized, aligned output structure.
-    if unsafe { statvfs(path.as_ptr(), &mut data) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(data.sizes[1].saturating_mul(u64::from(data.counts[2])))
-}
-#[cfg(not(target_os = "macos"))]
-fn free_space(dir: &Path) -> Result<u64> {
-    let output = std::process::Command::new("df")
-        .arg("-Pk")
-        .arg(dir)
-        .output()?;
-    ensure!(output.status.success(), "Cannot check free disk space");
-    let text = String::from_utf8(output.stdout)?;
-    Ok(text
-        .lines()
-        .last()
-        .context("disk space")?
-        .split_whitespace()
-        .nth(3)
-        .context("disk space")?
-        .parse::<u64>()?
-        * 1024)
-}
-
 pub enum Source<'a> {
     Download(&'a Client),
     Import(File),
@@ -1016,6 +971,9 @@ mod scan_registration_tests {
                 &assets,
                 |_| {},
                 &control,
+                None,
+                vec![],
+                None,
             ),
         );
         assert!(result.is_err());

@@ -11,11 +11,7 @@ use serde_json::json;
 use sha2::Sha256;
 #[cfg(any(test, feature = "listing-originals"))]
 use std::io::Cursor;
-use std::{
-    collections::BTreeMap,
-    io::{Read, Write},
-    path::Path,
-};
+use std::{collections::BTreeMap, io::Write, path::Path};
 use uuid::Uuid;
 use vz_core::{
     engine::Engines,
@@ -211,17 +207,9 @@ fn preparation_refusal_with_pdfium(
             supported,
             "original format has no proven rewrite handler; exclude or re-ingest as text"
         );
+        #[cfg(feature = "listing-originals")]
         let office = ["docx", "xlsx", "pptx"].contains(&doc.kind.as_str());
-        let bytes = source_bytes(
-            doc,
-            if office {
-                512_000_000
-            } else if ["pdf", "html", "htm"].contains(&doc.kind.as_str()) {
-                256_000_000
-            } else {
-                64 * 1024 * 1024
-            },
-        )?;
+        let bytes = source_bytes(doc)?;
         #[cfg(feature = "listing-originals")]
         if office {
             sanitize::office_worker(artifact, &bytes, budget, false)?;
@@ -243,13 +231,10 @@ fn preparation_refusal_with_pdfium(
     result.err().map(|error| format!("{error:#}"))
 }
 
-fn source_bytes(doc: &vz_core::pipeline::Document, limit: u64) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(&doc.path)?
-        .take(limit + 1)
-        .read_to_end(&mut bytes)?;
+fn source_bytes(doc: &vz_core::pipeline::Document) -> Result<Vec<u8>> {
+    let bytes = std::fs::read(&doc.path)?;
     ensure!(
-        bytes.len() as u64 <= limit && sha256(&bytes) == doc.sha256,
+        sha256(&bytes) == doc.sha256,
         "source changed since indexing"
     );
     Ok(bytes)
@@ -400,14 +385,7 @@ fn build(
             if changes.exclusions.contains(&location) {
                 continue;
             }
-            let mut bytes = source_bytes(
-                &doc,
-                if has_office {
-                    512 * 1024 * 1024
-                } else {
-                    64 * 1024 * 1024
-                },
-            )?;
+            let mut bytes = source_bytes(&doc)?;
             let office = ["docx", "xlsx", "pptx"].contains(&doc.kind.as_str());
             // A stable per-pack pseudonym preserves identity-bound edits without
             // exposing a path digest or linking independent packs to one index.
@@ -556,6 +534,7 @@ fn build(
             originals.start_file(
                 name,
                 zip::write::SimpleFileOptions::default()
+                    .large_file(bytes.len() as u64 >= u32::MAX as u64)
                     .compression_method(zip::CompressionMethod::Stored),
             )?;
             originals.write_all(&bytes)?;
@@ -769,6 +748,8 @@ impl BuildEngine for Engines {
 mod tests {
     use super::*;
     use crate::listing_policy::{ListingPolicy, ManagedPolicy, PolicySource};
+    #[cfg(feature = "listing-originals")]
+    use std::io::Read;
     use std::sync::{Arc, Mutex};
     #[cfg(not(feature = "listing-originals"))]
     include!("../../vz-core/tests/support/image_only_pdf.rs");
@@ -3505,7 +3486,6 @@ pub(crate) mod raw_estate {
         for (_, grid) in sheets {
             let columns: BTreeSet<_> = grid.values().flat_map(|row| row.keys().copied()).collect();
             let source_rows: Vec<_> = grid.keys().copied().collect();
-            let mut cells = 0usize;
             let mut rows = Vec::new();
             let mut locations = BTreeMap::new();
             let mut table_columns = BTreeMap::new();
@@ -3536,11 +3516,6 @@ pub(crate) mod raw_estate {
                     };
                     values.push(value);
                 }
-                cells += values.len();
-                ensure!(
-                    cells <= estate_scan::MAX_UNITS,
-                    "Derived estate table exceeds scan limits"
-                );
                 rows.push(values);
             }
             derived.push(Derived {
@@ -4121,11 +4096,10 @@ pub(crate) mod raw_estate {
                 };
                 let (record, bytes, count) = build_member(generation, candidate, member, entry)
                     .with_context(|| EstateItemReviewError(item_id))?;
-                derived_bytes += record.size;
-                ensure!(
-                    derived_bytes <= MAX_DERIVED_BYTES && ledger.members.len() < MAX_ITEMS,
-                    "Estate output exceeds the staging limit"
-                );
+                derived_bytes = derived_bytes
+                    .checked_add(record.size)
+                    .context("Estate size overflow")?;
+                vz_core::private_fs::require_space(work.path(), record.size)?;
                 transform_count += count;
                 put(work.path(), &record.entry.name, &bytes)?;
                 allowed.insert(record.entry.name.clone(), member_retentions);
@@ -4175,10 +4149,7 @@ pub(crate) mod raw_estate {
                     let (member, bytes, transforms) =
                         build_member(generation, candidate, chosen, entry)
                             .with_context(|| EstateItemReviewError(*item_id))?;
-                    ensure!(
-                        bytes.len() <= MAX_SAMPLE_BYTES,
-                        "Standalone sample exceeds the byte limit"
-                    );
+                    vz_core::private_fs::require_space(&output, member.size)?;
                     put(&output, name.as_str(), &bytes)?;
                     ledger.sample = Some(member);
                     ledger.sample_transform_count = transforms;

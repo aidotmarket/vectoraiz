@@ -20,9 +20,6 @@ use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 pub const ZIP_NAME: &str = "estate.zip";
 const CARD_NAME: &str = "data-card.json";
 const INDEX_NAME: &str = "member-index.json";
-pub(crate) const MAX_ITEMS: usize = crate::review_store::MAX_FILES - 2;
-pub(crate) const MAX_SAMPLE_BYTES: usize = 64 * 1024 * 1024;
-pub(crate) const MAX_DERIVED_BYTES: u64 = crate::review_store::MAX_BYTES;
 
 #[derive(Debug)]
 pub(crate) struct EstateItemReviewError(pub i64);
@@ -470,6 +467,10 @@ pub(crate) fn stage_zip(
     snapshot.rewind()?;
     let commitment = artifact(&mut *snapshot, ZIP_NAME, check)?;
     snapshot.rewind()?;
+    vz_core::private_fs::require_space(
+        path.parent().context("Missing estate output parent")?,
+        commitment.size,
+    )?;
     let mut output = crate::review_store::private_file(path)?;
     let mut buffer = [0; 65536];
     loop {
@@ -497,13 +498,18 @@ pub(crate) fn write_zip(
         (CARD_NAME, serde_json::to_value(card)?),
         (INDEX_NAME, serde_json::to_value(index)?),
     ] {
-        writer.start_file(name, options)?;
-        writer.write_all(&serde_json::to_vec(&value)?)?;
+        let bytes = serde_json::to_vec(&value)?;
+        writer.start_file(
+            name,
+            options.large_file(bytes.len() as u64 >= u32::MAX as u64),
+        )?;
+        writer.write_all(&bytes)?;
     }
     for member in &index.members {
         check()?;
-        writer.start_file(&member.name, options)?;
         let mut source = File::open(work.join(&member.name))?;
+        let size = source.metadata()?.len();
+        writer.start_file(&member.name, options.large_file(size >= u32::MAX as u64))?;
         let mut buf = [0; 65536];
         loop {
             check()?;
@@ -565,10 +571,13 @@ pub(crate) fn verify_zip(
         archive.len() == count
             && archive.offset() == 0
             && archive.comment().is_empty()
-            && archive.zip64_comment().is_none(),
+            && archive
+                .zip64_comment()
+                .is_none_or(|comment| comment.is_empty()),
         "Unexpected estate ZIP membership"
     );
-    verify_directory_end(&mut layout, archive.central_directory_start(), count)?;
+    let directory_end =
+        verify_directory_end(&mut layout, archive.central_directory_start(), count)?;
     let mut next_local = 0;
     let mut next_central = archive.central_directory_start();
     let mut json = BTreeMap::from([
@@ -589,6 +598,7 @@ pub(crate) fn verify_zip(
         );
         let data_start = entry.data_start();
         let compressed_size = entry.compressed_size();
+        let size = entry.size();
         let name = name.to_owned();
         if let Some(value) = json.remove(name.as_str()) {
             let limit = serde_json::to_vec(&value)?.len() as u64;
@@ -605,7 +615,7 @@ pub(crate) fn verify_zip(
                 .context("Unexpected or duplicate ZIP member")?;
             (|| -> Result<()> {
                 ensure!(
-                    entry.size() == member.size && member.size <= MAX_DERIVED_BYTES,
+                    entry.size() == member.size,
                     "Estate ZIP member size mismatch"
                 );
                 let mut bytes = Vec::new();
@@ -632,11 +642,19 @@ pub(crate) fn verify_zip(
         let mut header = [0; 30];
         layout.read_exact(&mut header)?;
         let name_len = usize::from(u16::from_le_bytes([header[26], header[27]]));
+        let extra = usize::from(u16::from_le_bytes([header[28], header[29]]));
+        let large = size >= u32::MAX as u64 || compressed_size >= u32::MAX as u64;
+        let offset64 = next_local >= u32::MAX as u64;
+        let expected_extra = if large || offset64 {
+            4 + 16 * usize::from(large) + 8 * usize::from(offset64)
+        } else {
+            0
+        };
         ensure!(
             header[..4] == *b"PK\x03\x04"
                 && name_len == name.len()
-                && header[28..30] == [0, 0]
-                && data_start == next_local + 30 + name_len as u64,
+                && extra == expected_extra
+                && data_start == next_local + 30 + name_len as u64 + extra as u64,
             "Unexpected local ZIP header"
         );
         let mut local_name = vec![0; name_len];
@@ -645,40 +663,74 @@ pub(crate) fn verify_zip(
             local_name == name.as_bytes(),
             "Local ZIP member name mismatch"
         );
+        if extra != 0 {
+            let mut field = vec![0; extra];
+            layout.read_exact(&mut field)?;
+            ensure!(
+                field[..2] == [1, 0] && field[2..4] == ((extra - 4) as u16).to_le_bytes(),
+                "Unexpected ZIP64 extra data"
+            );
+        }
         next_local = data_start
             .checked_add(compressed_size)
             .context("ZIP size overflow")?;
-        next_central += 46 + name_len as u64;
+        next_central += 46 + name_len as u64 + extra as u64;
     }
     ensure!(
         json.is_empty()
             && expected.is_empty()
             && next_local == archive.central_directory_start()
-            && next_central == layout.metadata()?.len() - 22,
+            && next_central == directory_end,
         "Missing member or unexpected ZIP bytes"
     );
     Ok(())
 }
 
-fn verify_directory_end(file: &mut File, directory: u64, count: usize) -> Result<()> {
-    // C3 writes a small, single-disk archive with no comment or ZIP64 records.
+fn verify_directory_end(file: &mut File, directory: u64, count: usize) -> Result<u64> {
+    // Match the exact single-disk footer emitted by ZipWriter, including
+    // the locator and extended counts when the directory requires ZIP64.
     let end = file.seek(SeekFrom::End(-22))?;
     let mut bytes = [0; 22];
     file.read_exact(&mut bytes)?;
     let short = |at| u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap());
     let long = |at| u64::from(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()));
+    let count32 = count.min(u16::MAX as usize) as u16;
     ensure!(
         bytes[..4] == *b"PK\x05\x06"
             && short(4) == 0
             && short(6) == 0
-            && usize::from(short(8)) == count
-            && usize::from(short(10)) == count
-            && long(16) == directory
-            && directory + long(12) == end
+            && short(8) == count32
+            && short(10) == count32
+            && long(16) == directory.min(u32::MAX as u64)
             && short(20) == 0,
         "Invalid estate ZIP directory or duplicate entry"
     );
-    Ok(())
+    if count <= u16::MAX as usize
+        && directory <= u32::MAX as u64
+        && directory.checked_add(long(12)) == Some(end)
+    {
+        return Ok(end);
+    }
+    let extended = end.checked_sub(76).context("Missing ZIP64 directory")?;
+    file.seek(SeekFrom::Start(extended))?;
+    let mut footer = [0; 76];
+    file.read_exact(&mut footer)?;
+    let word = |at| u64::from_le_bytes(footer[at..at + 8].try_into().unwrap());
+    ensure!(
+        footer[..4] == *b"PK\x06\x06"
+            && word(4) == 44
+            && word(16) == 0
+            && word(24) == count as u64
+            && word(32) == count as u64
+            && word(48) == directory
+            && directory.checked_add(word(40)) == Some(extended)
+            && long(12) == word(40).min(u32::MAX as u64)
+            && footer[56..64] == *b"PK\x06\x07\0\0\0\0"
+            && word(64) == extended
+            && footer[72..] == [1, 0, 0, 0],
+        "Invalid estate ZIP64 directory"
+    );
+    Ok(extended)
 }
 
 pub(crate) fn inspect_member(
@@ -750,6 +802,30 @@ mod tests {
             authority_statement: stamp.authority_statement,
             authority_document_sha256: stamp.authority_document_sha256,
         }
+    }
+
+    #[test]
+    fn estate_zip64_directory_accepts_large_counts_and_rejects_trailing_bytes() {
+        let file = tempfile::tempfile().unwrap();
+        let mut writer = ZipWriter::new(file);
+        let count = usize::from(u16::MAX) + 1;
+        for i in 0..count {
+            writer
+                .start_file(
+                    i.to_string(),
+                    SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+                )
+                .unwrap();
+        }
+        let mut file = writer.finish().unwrap();
+        let zip = ZipArchive::new(file.try_clone().unwrap()).unwrap();
+        let directory = zip.central_directory_start();
+        assert_eq!(zip.len(), count);
+        verify_directory_end(&mut file, directory, count).unwrap();
+        assert!(verify_directory_end(&mut file, directory, count + 1).is_err());
+        file.seek(SeekFrom::End(0)).unwrap();
+        file.write_all(b"trailing").unwrap();
+        assert!(verify_directory_end(&mut file, directory, count).is_err());
     }
 
     #[test]

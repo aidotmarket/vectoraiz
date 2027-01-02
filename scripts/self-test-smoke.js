@@ -17,9 +17,13 @@
   }));
   await wait(() => document.querySelector('nav a[href="#settings"]'));
   document.querySelector('nav a[href="#settings"]').click();
-  await wait(() => document.querySelector('nav a[href="#settings"]').getAttribute('aria-current') === 'page'
-    && document.querySelector('main > .view[aria-label="Settings"] details'));
-  const diagnostics = document.querySelector('main details');
+  await wait(() => document.querySelector('nav a[href="#settings"][aria-current="page"]')
+    && document.querySelector('#tab-About'));
+  document.querySelector('#tab-About').click();
+  const diagnosticsSelector = 'main > .view[aria-label="Settings"] details';
+  await wait(() => document.querySelector('#tab-About[aria-selected="true"]')
+    && document.querySelector(diagnosticsSelector));
+  const diagnostics = document.querySelector(diagnosticsSelector);
   diagnostics.querySelector('summary').click();
   const button = () => [...diagnostics.querySelectorAll('button')].find(b => b.textContent === 'Run self-test');
   await wait(() => diagnostics.open && button() && !button().disabled);

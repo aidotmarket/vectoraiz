@@ -583,21 +583,22 @@ fn office_container_limits_in_rewrite_and_readback() {
         encrypted[central + 8] |= 1;
         assert!(office::rebuild(&format!("x.{ext}"), &encrypted, &BTreeMap::new()).is_err());
         assert!(office::inspect(&format!("x.{ext}"), &encrypted).is_err());
-        let mut too_large = source.clone();
-        let central = too_large
-            .windows(4)
-            .position(|b| b == b"PK\x01\x02")
-            .unwrap();
-        too_large[central + 24..central + 28]
-            .copy_from_slice(&((office::MAX_BYTES + 1) as u32).to_le_bytes());
-        assert!(
-            office::rebuild(&format!("x.{ext}"), &too_large, &BTreeMap::new())
+        let limit = Some(source.len() as u64);
+        let name = format!("x.{ext}");
+        assert_eq!(
+            office::rebuild_bounded(&name, &source, &BTreeMap::new(), limit)
                 .err()
                 .unwrap()
-                .to_string()
-                .contains("OFFICE_DOCUMENT_BYTES_EXCEEDED")
+                .to_string(),
+            office::OFFICE_MEMORY_LIMIT
         );
-        assert!(office::inspect(&format!("x.{ext}"), &too_large).is_err());
+        assert_eq!(
+            office::inspect_bounded(&name, &source, limit)
+                .err()
+                .unwrap()
+                .to_string(),
+            office::OFFICE_MEMORY_LIMIT
+        );
         let mut p = fixture(ext);
         let main = match ext {
             "docx" => "word/document.xml",
@@ -613,25 +614,31 @@ fn office_container_limits_in_rewrite_and_readback() {
                 .contains("duplicate")
         );
     }
-    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    for i in 0..=office::MAX_PARTS {
-        zip.start_file(
-            format!("part{i}.xml"),
-            zip::write::SimpleFileOptions::default(),
-        )
-        .unwrap();
+    let mut parts = fixture("docx");
+    for i in 0..1024 {
+        add(
+            &mut parts,
+            &format!("word/part{i}.xml"),
+            "application/xml",
+            "<part/>",
+        );
     }
-    let bytes = zip.finish().unwrap().into_inner();
-    assert!(office::rebuild("x.docx", &bytes, &BTreeMap::new())
-        .err()
-        .unwrap()
-        .to_string()
-        .contains("OFFICE_PART_LIMIT_EXCEEDED"));
-    assert!(office::inspect("x.docx", &bytes)
-        .err()
-        .unwrap()
-        .to_string()
-        .contains("OFFICE_PART_LIMIT_EXCEEDED"));
+    let bytes = archive(&parts);
+    let limit = Some(bytes.len() as u64 + 1024);
+    assert_eq!(
+        office::rebuild_bounded("x.docx", &bytes, &BTreeMap::new(), limit)
+            .err()
+            .unwrap()
+            .to_string(),
+        office::OFFICE_MEMORY_LIMIT
+    );
+    assert_eq!(
+        office::inspect_bounded("x.docx", &bytes, limit)
+            .err()
+            .unwrap()
+            .to_string(),
+        office::OFFICE_MEMORY_LIMIT
+    );
 }
 #[test]
 fn office_external_links_and_template() {

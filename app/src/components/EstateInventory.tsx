@@ -1,4 +1,7 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../lib/native";
+import { usePicker } from "../hooks/usePicker";
+import { readableFolder } from "../lib/desktop";
+import { FolderOpen } from "lucide-react";
 import { useEffect, useState } from "react";
 import { EstateScanReview } from "./ListingReview";
 
@@ -83,6 +86,25 @@ function Groups({ groups, roots }: { groups: Group[]; roots?: Root[] }) {
     {group.name || (!roots && "Unknown")} — {number.format(group.files)} files, {number.format(group.bytes)} bytes
     {group.unknown_sizes > 0 && ` (${number.format(group.unknown_sizes)} sizes unknown)`}
   </li>)}</ul>;
+}
+
+function EstateFolder({index, root, disabled, update}: {
+  index: number; root: string; disabled: boolean; update: (path: string) => void;
+}) {
+  const picker = usePicker(update, false, disabled);
+  const label = `Folder ${index + 1}`;
+  return <div className="stack">
+    <div className="actions">
+      <button type="button" disabled={disabled || picker.busy} onClick={() => void picker.choose("folder")}
+        aria-label={`Choose folder ${index + 1}`}><FolderOpen />Choose Folder…</button>
+      {root && <div><h3>{readableFolder(root).name}</h3><small>{readableFolder(root).path}</small></div>}
+    </div>
+    {picker.message && <p className="picker-message" aria-live="polite">{picker.message}</p>}
+    {picker.fallback && <details>
+      <summary>Enter a path instead</summary>
+      <label>{label} <input value={root} disabled={disabled} onChange={event => update(event.target.value)} /></label>
+    </details>}
+  </div>;
 }
 
 export function EstateInventory() {
@@ -174,17 +196,19 @@ export function EstateInventory() {
 
   return <section className="card stack" aria-labelledby="estate-title">
     <h2 id="estate-title">Estate inventory</h2>
-    <p>Enter the full paths of the folders or mounted drives to inventory.</p>
+    <p>Choose the folders or mounted drives to inventory.</p>
     <form className="stack" onSubmit={event => { event.preventDefault(); void start(); }}>
       {roots.map((root, index) => <div key={index} className="stack">
-        <label>Folder {index + 1} <input value={root} disabled={busy}
-          onChange={event => setRoots(values => values.map((value, i) => i === index ? event.target.value : value))} /></label>
+        <EstateFolder index={index} root={root} disabled={busy}
+          update={path => setRoots(values => values.map((value, i) => i === index ? path : value))} />
         {roots.length > 1 && <button type="button" disabled={busy}
           onClick={() => setRoots(values => values.filter((_, i) => i !== index))}>Remove folder {index + 1}</button>}
       </div>)}
-      <button type="button" disabled={roots.length >= 32 || busy}
+      <div className="actions">
+      <button type="button" disabled={busy}
         onClick={() => setRoots(values => [...values, ""])}>Add a folder</button>
-      <button type="submit" disabled={!roots.some(root => root.trim()) || busy}>{starting ? "Starting…" : "Start inventory"}</button>
+      <button type="submit" className="primary" disabled={!roots.some(root => root.trim()) || busy}>{starting ? "Starting…" : "Start inventory"}</button>
+      </div>
     </form>
     {job && <button disabled={cancelling} onClick={() => void cancel()}>{cancelling ? "Cancelling…" : "Cancel inventory"}</button>}
     {error && <p role="alert">{error}</p>}

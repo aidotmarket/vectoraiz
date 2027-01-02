@@ -40,9 +40,6 @@ const XM: &str = "http://schemas.microsoft.com/office/excel/2006/main";
 const MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 const P14: &str = "http://schemas.microsoft.com/office/powerpoint/2010/main";
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
-pub const MAX_BYTES: u64 = 512 * 1024 * 1024;
-pub const MAX_VALUES: usize = 5_000_000;
-pub const MAX_PARTS: usize = 10_000;
 pub use chart_sources::ChartSources;
 
 pub const ALLOWLIST_VERSION: u32 = 5;
@@ -97,11 +94,6 @@ impl Report {
         content: bool,
         warning: bool,
     ) -> Result<()> {
-        ensure!(
-            self.inventory.len() < MAX_VALUES,
-            "OFFICE_INVENTORY_LIMIT_EXCEEDED at {location}: {} / {MAX_VALUES}",
-            self.inventory.len() + 1
-        );
         self.inventory.push(Value {
             location,
             kind: kind.into(),
@@ -217,7 +209,6 @@ fn parse_with_report(bytes: &[u8], part: &str, report: &mut Report) -> Result<No
     let mut locations: Vec<String> = vec![];
     let mut sibling_counts = vec![BTreeMap::<(String, String), usize>::new()];
     let mut root = None;
-    let mut count = 0;
     fn attach(n: Node, stack: &mut [Node], root: &mut Option<Node>) -> Result<()> {
         if let Some(parent) = stack.last_mut() {
             parent.children.push(n);
@@ -230,10 +221,9 @@ fn parse_with_report(bytes: &[u8], part: &str, report: &mut Report) -> Result<No
         let ev = reader.read_event()?;
         match ev {
             Event::Start(ref e) | Event::Empty(ref e) => {
-                count += 1;
                 ensure!(
-                    count <= MAX_VALUES && stack.len() < 128,
-                    "OFFICE_XML_LIMIT_EXCEEDED at {part}: {count} nodes / {} depth",
+                    stack.len() < 128,
+                    "OFFICE_XML_LIMIT_EXCEEDED at {part}: {} depth",
                     stack.len()
                 );
                 let (ns, local) = reader.resolve_element(e.name());
@@ -943,8 +933,8 @@ fn inspect_formulas(root: &Node, part: &str, report: &mut Report) -> Result<()> 
                 ensure!(
                     b.0 >= a.0
                         && b.1 >= a.1
-                        && (b.0 - a.0 + 1) * (b.1 - a.1 + 1) <= MAX_VALUES as i64,
-                    "array formula range exceeds Office inventory limit at {part}"
+                        && (b.0 - a.0 + 1) * (b.1 - a.1 + 1) <= cached.len() as i64,
+                    "array formula range exceeds cached cells at {part}"
                 );
                 for row in a.1..=b.1 {
                     for col in a.0..=b.0 {
@@ -1847,7 +1837,26 @@ fn walk(
     Ok(result)
 }
 fn read_package(input: &[u8]) -> Result<(BTreeMap<String, Vec<u8>>, u64)> {
+    read_package_bounded(input, None)
+}
+
+pub const OFFICE_MEMORY_LIMIT: &str = "office_memory_limit";
+
+fn read_package_bounded(
+    input: &[u8],
+    limit: Option<u64>,
+) -> Result<(BTreeMap<String, Vec<u8>>, u64)> {
     let mut zip = zip::ZipArchive::new(Cursor::new(input))?;
+    // Account for the live archive before inflating any members. Archives
+    // using data descriptors also need the running check below.
+    let remaining = limit.map(|limit| limit.saturating_sub(input.len() as u64));
+    if let Some(remaining) = remaining {
+        ensure!(
+            zip.decompressed_size()
+                .is_none_or(|size| size <= u128::from(remaining)),
+            OFFICE_MEMORY_LIMIT
+        );
+    }
     // ZipArchive indexes by name and collapses exact duplicates. Count the
     // original central-directory records before trusting that index.
     let mut central = usize::try_from(zip.central_directory_start())?;
@@ -1869,18 +1878,9 @@ fn read_package(input: &[u8]) -> Result<(BTreeMap<String, Vec<u8>>, u64)> {
             "truncated Office ZIP directory entry"
         );
         entries += 1;
-        ensure!(
-            entries <= MAX_PARTS,
-            "OFFICE_PART_LIMIT_EXCEEDED: {entries} / {MAX_PARTS}"
-        );
     }
     ensure!(entries == zip.len(), "duplicate Office ZIP member names");
 
-    ensure!(
-        zip.len() <= MAX_PARTS,
-        "OFFICE_PART_LIMIT_EXCEEDED: {} / {MAX_PARTS}",
-        zip.len()
-    );
     let mut parts = BTreeMap::new();
     let mut seen = BTreeSet::new();
     let mut total = 0u64;
@@ -1901,30 +1901,84 @@ fn read_package(input: &[u8]) -> Result<(BTreeMap<String, Vec<u8>>, u64)> {
             continue;
         }
         ensure!(
-            part.size() <= MAX_BYTES,
-            "OFFICE_DOCUMENT_BYTES_EXCEEDED at {name}: {} / {MAX_BYTES}",
             part.size()
-        );
-        ensure!(
-            part.size() <= part.compressed_size().saturating_mul(100),
+                <= part
+                    .compressed_size()
+                    .saturating_mul(crate::parsers::MAX_RATIO),
             "Office expansion ratio exceeds 100:1 at {name}"
         );
-        let mut bytes = Vec::new();
-        part.by_ref().take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() as u64 == part.size(),
-            "Office declared/actual size mismatch at {name}"
-        );
+        let declared = part.size();
         total = total
-            .checked_add(bytes.len() as u64)
+            .checked_add(declared)
             .context("Office size overflow")?;
+        let mut bytes = Vec::new();
+        if let Some(remaining) = remaining {
+            ensure!(total <= remaining, OFFICE_MEMORY_LIMIT);
+            bytes
+                .try_reserve_exact(usize::try_from(declared)?)
+                .map_err(|_| anyhow::anyhow!(OFFICE_MEMORY_LIMIT))?;
+        }
+        part.by_ref().take(declared).read_to_end(&mut bytes)?;
         ensure!(
-            total <= MAX_BYTES,
-            "OFFICE_DOCUMENT_BYTES_EXCEEDED at {name}: {total} / {MAX_BYTES}"
+            bytes.len() as u64 == declared && part.read(&mut [0])? == 0,
+            "Office declared/actual size mismatch at {name}"
         );
         parts.insert(name, bytes);
     }
+    // Check the whole workbook before expanding even the first cell. Both
+    // rebuild and readback use this path, including across multiple sheets.
+    if let Some(bytes) = parts.get("xl/sharedStrings.xml") {
+        let strings = parse(bytes, "xl/sharedStrings.xml")?;
+        let costs: Vec<_> = strings.children.iter().map(shared_string_bytes).collect();
+        let mut budget = shared_string_budget(input, total, limit);
+        for (part, bytes) in &parts {
+            if part.starts_with("xl/worksheets/") && part.ends_with(".xml") {
+                charge_shared_cells(&parse(bytes, part)?, &costs, &mut budget)?;
+            }
+        }
+    }
     Ok((parts, total))
+}
+
+fn shared_string_budget(input: &[u8], expanded: u64, limit: Option<u64>) -> u64 {
+    limit
+        .map(|limit| limit.saturating_sub(input.len() as u64))
+        .unwrap_or(512 * 1024 * 1024)
+        .saturating_sub(expanded)
+}
+
+fn shared_string_bytes(node: &Node) -> u64 {
+    let mut bytes =
+        std::mem::size_of::<Node>() + node.ns.len() + node.local.len() + node.text.len();
+    for ((ns, key), value) in &node.attrs {
+        bytes +=
+            ns.len() + key.len() + value.len() + std::mem::size_of::<(String, String, String)>();
+    }
+    bytes as u64 + node.children.iter().map(shared_string_bytes).sum::<u64>()
+}
+
+fn charge_shared_cells(node: &Node, costs: &[u64], budget: &mut u64) -> Result<()> {
+    if node.ns == S && node.local == "c" && node.attr("t") == Some("s") {
+        let index = shared_index(node)?;
+        let cost = costs
+            .get(index)
+            .context("dangling shared-string reference")?;
+        *budget = budget.checked_sub(*cost).context(OFFICE_MEMORY_LIMIT)?;
+    }
+    for child in &node.children {
+        charge_shared_cells(child, costs, budget)?;
+    }
+    Ok(())
+}
+
+fn shared_index(cell: &Node) -> Result<usize> {
+    cell.children
+        .iter()
+        .find(|c| c.ns == S && c.local == "v")
+        .context("shared-string cell lacks value")?
+        .text
+        .parse()
+        .context("invalid shared-string index")
 }
 fn media(input: &[u8], name: &str) -> Result<Vec<u8>> {
     Ok(filter_media(input, name)?.0)
@@ -2076,7 +2130,11 @@ fn filter_media(input: &[u8], name: &str) -> Result<(Vec<u8>, Vec<Removal>)> {
     };
     let mut reader = image::ImageReader::with_format(Cursor::new(&output), format);
     let mut limits = image::Limits::default();
-    limits.max_alloc = Some(256 * 1024 * 1024);
+    limits.max_alloc = Some(
+        (output.len() as u64)
+            .saturating_mul(100)
+            .clamp(64 * 1024 * 1024, 256 * 1024 * 1024),
+    );
     reader.limits(limits);
     reader
         .decode()
@@ -2177,19 +2235,27 @@ fn expected_type(path: &str, root: &Node, ext: &str) -> Result<&'static str> {
         _ => bail!("unsupported/mismatched Office content type at {path}"),
     })
 }
-fn shared_strings(trees: &mut BTreeMap<String, Node>, report: &mut Report) -> Result<()> {
-    let strings = trees
-        .get("xl/sharedStrings.xml")
-        .map(|n| n.children.clone())
+fn shared_strings(
+    trees: &mut BTreeMap<String, Node>,
+    report: &mut Report,
+    mut budget: u64,
+) -> Result<()> {
+    let table = trees.remove("xl/sharedStrings.xml");
+    let strings = table
+        .as_ref()
+        .map(|n| n.children.as_slice())
         .unwrap_or_default();
+    // Cleansing can remove or flatten children and change which item an
+    // index selects. Charge the actual table across all sheets before cloning.
+    let costs: Vec<_> = strings.iter().map(shared_string_bytes).collect();
+    for (part, root) in trees.iter() {
+        if part.starts_with("xl/worksheets/") {
+            charge_shared_cells(root, &costs, &mut budget)?;
+        }
+    }
     fn cells(n: &mut Node, strings: &[Node]) -> Result<()> {
         if n.ns == S && n.local == "c" && n.attr("t") == Some("s") {
-            let v = n
-                .children
-                .iter()
-                .find(|c| c.ns == S && c.local == "v")
-                .context("shared-string cell lacks value")?;
-            let index: usize = v.text.parse().context("invalid shared-string index")?;
+            let index = shared_index(n)?;
             let si = strings
                 .get(index)
                 .context("dangling shared-string reference")?;
@@ -2199,6 +2265,7 @@ fn shared_strings(trees: &mut BTreeMap<String, Node>, report: &mut Report) -> Re
             n.attrs
                 .insert((String::new(), "t".into()), "inlineStr".into());
             n.children = vec![inline];
+            return Ok(());
         }
         for c in &mut n.children {
             cells(c, strings)?;
@@ -2207,10 +2274,10 @@ fn shared_strings(trees: &mut BTreeMap<String, Node>, report: &mut Report) -> Re
     }
     for (part, n) in trees.iter_mut() {
         if part.starts_with("xl/worksheets/") {
-            cells(n, &strings)?;
+            cells(n, strings)?;
         }
     }
-    if trees.remove("xl/sharedStrings.xml").is_some() {
+    if let Some(table) = table {
         report.remove(
             "xl/sharedStrings.xml",
             "copied referenced shared strings into cells; removed orphan strings",
@@ -2218,7 +2285,7 @@ fn shared_strings(trees: &mut BTreeMap<String, Node>, report: &mut Report) -> Re
                 ns: S.into(),
                 local: "sst".into(),
                 attrs: BTreeMap::new(),
-                children: strings,
+                children: table.children,
                 text: String::new(),
                 source_cell: None,
                 ignorable: Default::default(),
@@ -2235,10 +2302,14 @@ pub fn rebuild(
     input: &[u8],
     edits: &BTreeMap<String, Edit>,
 ) -> Result<(Vec<u8>, Report)> {
-    rebuild_inner(name,input,edits).map_err(|e|anyhow::anyhow!("This Office file cannot be safely prepared for listing: {name}: {e:#}. Save a supported, unencrypted .docx/.xlsx/.pptx without macros or external dependencies, then re-ingest, or exclude this file."))
+    rebuild_bounded(name,input,edits,None).map_err(|e|anyhow::anyhow!("This Office file cannot be safely prepared for listing: {name}: {e:#}. Save a supported, unencrypted .docx/.xlsx/.pptx without macros or external dependencies, then re-ingest, or exclude this file."))
 }
 pub fn inspect(name: &str, input: &[u8]) -> Result<Report> {
-    let (parts, total) = read_package(input)?;
+    inspect_bounded(name, input, None)
+}
+
+pub fn inspect_bounded(name: &str, input: &[u8], limit: Option<u64>) -> Result<Report> {
+    let (parts, total) = read_package_bounded(input, limit)?;
     validate_graph(&parts, name.rsplit('.').next().unwrap_or(""))?;
     let mut report = Report {
         allowlist_version: ALLOWLIST_VERSION,
@@ -2460,6 +2531,7 @@ pub fn edit_with_chart_sources(
         zip.start_file(
             part,
             zip::write::SimpleFileOptions::default()
+                .large_file(bytes.len() as u64 >= u32::MAX as u64)
                 .compression_method(zip::CompressionMethod::Stored),
         )?;
         zip.write_all(&bytes)?;
@@ -2479,14 +2551,15 @@ pub fn edit_with_chart_sources(
     }
     Ok((output, report))
 }
-fn rebuild_inner(
+pub fn rebuild_bounded(
     name: &str,
     input: &[u8],
     edits: &BTreeMap<String, Edit>,
+    limit: Option<u64>,
 ) -> Result<(Vec<u8>, Report)> {
     let ext = name.rsplit('.').next().unwrap_or("");
     ensure!(words("docx xlsx pptx", ext), "unsupported Office extension");
-    let (mut parts, expanded) = read_package(input)?;
+    let (mut parts, expanded) = read_package_bounded(input, limit)?;
     let source_parts = parts.len();
     let mut report = Report::default();
     let mut trees = BTreeMap::new();
@@ -2633,7 +2706,11 @@ fn rebuild_inner(
         trees.insert(part.clone(), root);
     }
     if ext == "xlsx" {
-        shared_strings(&mut trees, &mut report)?;
+        shared_strings(
+            &mut trees,
+            &mut report,
+            shared_string_budget(input, expanded, limit),
+        )?;
         report.warnings.push(
             "Excel values only: static cached snapshot; caches are not verified current".into(),
         );
@@ -2982,13 +3059,15 @@ fn rebuild_inner(
         zip.start_file(
             part,
             zip::write::SimpleFileOptions::default()
+                .large_file(bytes.len() as u64 >= u32::MAX as u64)
                 .compression_method(zip::CompressionMethod::Stored),
         )?;
         zip.write_all(bytes)?;
     }
     let output = zip.finish()?.into_inner();
     // The independent walk reopens ZIP headers, type table and relationships.
-    let reopened = inspect(name, &output)?;
+    drop(rewritten);
+    let reopened = inspect_bounded(name, &output, limit)?;
     report.allowlist_version = ALLOWLIST_VERSION;
     report.warnings.extend(reopened.warnings);
     report.inventory = reopened.inventory;
@@ -3037,6 +3116,129 @@ fn validate_references(root: &Node, part: &str, ids: Option<&BTreeSet<String>>) 
 #[cfg(test)]
 mod media_tests {
     use super::*;
+
+    #[test]
+    fn bounded_package_refuses_aggregate_before_inflation() {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for name in ["first.xml", "second.xml"] {
+            zip.start_file(
+                name,
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+            zip.write_all(&[0; 1024]).unwrap();
+        }
+        let input = zip.finish().unwrap().into_inner();
+        let limit = Some(input.len() as u64 + 1536);
+        let error = rebuild_bounded("test.docx", &input, &BTreeMap::new(), limit)
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), OFFICE_MEMORY_LIMIT);
+        assert_eq!(
+            inspect_bounded("test.docx", &input, limit)
+                .err()
+                .unwrap()
+                .to_string(),
+            OFFICE_MEMORY_LIMIT
+        );
+        assert_eq!(read_package(&input).unwrap().1, 2048);
+    }
+
+    #[test]
+    fn bounded_package_refuses_repeated_shared_strings_across_sheets() {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let text = "x".repeat(32_768);
+        zip.start_file("xl/sharedStrings.xml", options).unwrap();
+        write!(
+            zip,
+            r#"<sst xmlns="{S}"><si><r><t>{text}</t></r></si></sst>"#
+        )
+        .unwrap();
+        for sheet in 1..=2 {
+            zip.start_file(format!("xl/worksheets/sheet{sheet}.xml"), options)
+                .unwrap();
+            write!(zip, r#"<worksheet xmlns="{S}"><sheetData>"#).unwrap();
+            for row in 1..=8192 {
+                write!(
+                    zip,
+                    r#"<row r="{row}"><c r="A{row}" t="s"><v>0</v></c></row>"#
+                )
+                .unwrap();
+            }
+            write!(zip, "</sheetData></worksheet>").unwrap();
+        }
+        let input = zip.finish().unwrap().into_inner();
+        let limit = Some(512 * 1024 * 1024);
+        for error in [
+            rebuild_bounded("test.xlsx", &input, &BTreeMap::new(), limit)
+                .err()
+                .unwrap(),
+            inspect_bounded("test.xlsx", &input, limit).err().unwrap(),
+        ] {
+            assert_eq!(error.to_string(), OFFICE_MEMORY_LIMIT);
+        }
+    }
+
+    #[test]
+    fn cleansed_shared_string_indices_are_charged_before_expansion() {
+        let table = "xl/sharedStrings.xml";
+        let sheet = "xl/worksheets/sheet1.xml";
+        let xml = format!(
+            r#"<sst xmlns="{S}" xmlns:mc="{MC}" xmlns:ext="http://schemas.microsoft.com/office/test" mc:Ignorable="ext"><ext:small/><si><t>{}</t></si></sst>"#,
+            "x".repeat(32_768)
+        );
+        let cells = r#"<c t="s"><v>0</v></c>"#.repeat(16_385);
+        let worksheet = format!(
+            r#"<worksheet xmlns="{S}"><sheetData><row>{cells}</row></sheetData></worksheet>"#
+        );
+        let mut trees = BTreeMap::from([
+            (table.to_owned(), parse(xml.as_bytes(), table).unwrap()),
+            (
+                sheet.to_owned(),
+                parse(worksheet.as_bytes(), sheet).unwrap(),
+            ),
+        ]);
+        let limit = 512 * 1024 * 1024;
+        let costs: Vec<_> = trees[table]
+            .children
+            .iter()
+            .map(shared_string_bytes)
+            .collect();
+        let mut raw_budget = limit;
+        charge_shared_cells(&trees[sheet], &costs, &mut raw_budget).unwrap();
+        let mut report = Report::default();
+        for (part, root) in &mut trees {
+            cleanse(root, part, &mut report).unwrap();
+        }
+        assert_eq!(trees[table].children[0].local, "si");
+        let error = shared_strings(&mut trees, &mut report, limit).unwrap_err();
+        assert_eq!(error.to_string(), OFFICE_MEMORY_LIMIT);
+        assert_eq!(
+            trees[sheet].children[0].children[0].children[0].attr("t"),
+            Some("s")
+        );
+    }
+
+    #[test]
+    fn png_declaring_huge_dimensions_exceeds_decode_limit() {
+        let mut encoded = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(1, 1)
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .unwrap();
+        let mut png = encoded.into_inner();
+        // Valid RGB8 IHDR and CRC for 65536 x 65536 pixels.
+        png[16..24].copy_from_slice(&[0, 1, 0, 0, 0, 1, 0, 0]);
+        png[29..33].copy_from_slice(&0xe3e6a7b4u32.to_be_bytes());
+        let error = filter_media(&png, "image.png").unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<image::ImageError>(),
+            Some(image::ImageError::Limits(_))
+        ));
+    }
+
     #[test]
     fn png_icc_profile_is_removed_and_pixels_survive() {
         let image = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(

@@ -29,10 +29,6 @@ use uuid::Uuid;
 #[cfg(target_os = "macos")]
 mod macos;
 
-pub(crate) const MAX_FILES: usize = 50_000;
-pub(crate) const MAX_BYTES: u64 = 2_000_000_000;
-const MAX_RECORD_BYTES: u64 = 64 * 1024 * 1024;
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileHash {
@@ -228,7 +224,6 @@ pub(crate) fn review_candidates(
             false,
         ));
     }
-    anyhow::ensure!(result.len() <= MAX_FILES, "review document limit");
     Ok(result)
 }
 
@@ -1384,17 +1379,9 @@ fn check_regular(path: &Path) -> Result<fs::Metadata> {
 fn hash_file_checked(path: &Path, check: &dyn Fn() -> Result<()>) -> Result<FileHash> {
     check()?;
     let metadata = check_regular(path)?;
-    ensure!(metadata.len() <= MAX_BYTES, "review file byte limit");
-    // An empty writer.lock still participates in the tree commitment. Taking
-    // zero bytes preserves its empty-file hash without reading the lock file.
-    let limit = if metadata.len() == 0 {
-        0
-    } else {
-        MAX_BYTES + 1
-    };
-    let (size, sha256) = crate::hash_reader(File::open(path)?.take(limit), check)?;
+    let (size, sha256) = crate::hash_reader(File::open(path)?, check)?;
     ensure!(
-        size == metadata.len() && size <= MAX_BYTES && check_regular(path)?.len() == size,
+        size == metadata.len() && check_regular(path)?.len() == size,
         "review input changed while hashing"
     );
     Ok(FileHash {
@@ -1443,7 +1430,6 @@ fn index_tree(
             Err(error) => return Err(error.into()),
         }
     }
-    ensure!(bytes <= MAX_BYTES, "review tree byte limit");
     let (content, referenced) = if root.join("state.sqlite").exists() {
         let (digest, generations) = vz_core::storage::State::review_content_checked(root, check)?;
         (
@@ -1498,31 +1484,22 @@ fn strict_tree(
     include: impl FnMut(&walkdir::DirEntry) -> bool,
 ) -> Result<BTreeMap<String, FileHash>> {
     plain_directory(root)?;
-    // Logical SQLite rows do not consume the physical file-entry budget.
-    let logical_entries = files.len();
-    for (count, entry) in walkdir::WalkDir::new(root)
+    for entry in walkdir::WalkDir::new(root)
         .max_depth(64)
         .into_iter()
         .filter_entry(include)
-        .enumerate()
     {
         check()?;
-        ensure!(count <= MAX_FILES, "review tree entry count limit");
         let entry = entry?;
         if entry.file_type().is_dir() {
             ensure!(entry.depth() < 64, "review directory depth limit");
             plain_directory(entry.path())?;
             continue;
         }
-        ensure!(
-            files.len() - logical_entries < MAX_FILES,
-            "review file count limit"
-        );
         let hash = hash_file_checked(entry.path(), check)?;
         bytes = bytes
             .checked_add(hash.size)
             .context("review byte overflow")?;
-        ensure!(bytes <= MAX_BYTES, "review total byte limit");
         let name = entry
             .path()
             .strip_prefix(root)?
@@ -1570,13 +1547,8 @@ fn check_private(path: &Path) -> Result<()> {
 }
 
 fn check_private_tree(root: &Path, check: &dyn Fn() -> Result<()>) -> Result<()> {
-    for (count, entry) in walkdir::WalkDir::new(root)
-        .max_depth(64)
-        .into_iter()
-        .enumerate()
-    {
+    for entry in walkdir::WalkDir::new(root).max_depth(64).into_iter() {
         check()?;
-        ensure!(count <= MAX_FILES, "private storage entry limit");
         let entry = entry?;
         ensure!(
             entry.file_type().is_dir() || entry.file_type().is_file(),
@@ -1625,10 +1597,6 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let partial = path.with_extension(format!("{}.partial", Uuid::new_v4()));
     let result = (|| {
         let bytes = serde_json::to_vec(value)?;
-        ensure!(
-            bytes.len() as u64 <= MAX_RECORD_BYTES,
-            "review record size limit"
-        );
         let mut file = private_file(&partial)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
@@ -1649,19 +1617,10 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 fn read_input_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    ensure!(
-        check_regular(path)?.len() <= MAX_RECORD_BYTES,
-        "review record size limit"
-    );
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(MAX_RECORD_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= MAX_RECORD_BYTES,
-        "review record size limit"
-    );
-    Ok(serde_json::from_slice(&bytes)?)
+    check_regular(path)?;
+    Ok(serde_json::from_reader(std::io::BufReader::new(
+        File::open(path)?,
+    ))?)
 }
 
 fn sync_directory(path: &Path) -> Result<()> {
@@ -1787,9 +1746,9 @@ mod tests {
         assert_eq!(binding.index_binding, Some(2));
         fs::create_dir_all(root.join(".vz-scan/many/entries")).unwrap();
         fs::write(root.join(".vz-scan/many/entries/staged"), "private").unwrap();
-        // Exceed the real entry budget inside the reserved workspace. Pruning
+        // Populate the reserved workspace with many entries. Pruning
         // must happen before traversal and accounting.
-        for n in 0..=MAX_FILES {
+        for n in 0..=50_000 {
             File::create(root.join(".vz-scan/many/entries").join(n.to_string())).unwrap();
         }
         fs::create_dir_all(root.join("generations/orphan")).unwrap();
@@ -1844,7 +1803,7 @@ mod tests {
             .write(true)
             .open(root.join("state.sqlite-wal"))
             .unwrap();
-        wal.set_len(MAX_BYTES + 4096).unwrap();
+        wal.set_len(2_000_000_000 + 4096).unwrap();
         fs::write(std::env::var_os("VZ_SIDECAR_READY").unwrap(), "ready").unwrap();
         loop {
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1882,7 +1841,7 @@ mod tests {
         }
         child.kill().unwrap();
         child.wait().unwrap();
-        assert!(fs::metadata(root.join("state.sqlite-wal")).unwrap().len() > MAX_BYTES);
+        assert!(fs::metadata(root.join("state.sqlite-wal")).unwrap().len() > 2_000_000_000);
         // First capture after death, without recovery or another State open.
         binding.check().unwrap();
         #[cfg(unix)]
@@ -2686,15 +2645,8 @@ mod tests {
     }
 
     #[test]
-    fn oversized_inputs_and_excessive_depth_block_instead_of_truncating_inventory() {
+    fn excessive_depth_blocks_instead_of_truncating_inventory() {
         let fixture = Fixture::new();
-        let large = fixture.0.join("rebuilt/large.bin");
-        File::create(&large)
-            .unwrap()
-            .set_len(MAX_BYTES + 1)
-            .unwrap();
-        assert!(tree(&fixture.0.join("rebuilt")).is_err());
-        fs::remove_file(large).unwrap();
         let mut path = fixture.0.join("rebuilt");
         for _ in 0..64 {
             path.push("nested");
@@ -5410,10 +5362,7 @@ impl ReviewStore {
         document: &Path,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<EstateAuthorityScope> {
-        ensure!(
-            !ids.is_empty() && ids.len() <= crate::estate_pack::MAX_ITEMS,
-            "Choose eligible inventory items"
-        );
+        ensure!(!ids.is_empty(), "Choose eligible inventory items");
         let db = self.open_estate_database(generation)?;
         self.refresh_estate_roots(&db)?;
         Self::check_estate_scope_complete(&db)?;

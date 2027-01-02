@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -290,7 +290,7 @@ pub async fn index(
         crate::active_index::ScanOptions {
             explicit: Some(state),
             flat: true,
-            control: None,
+            ..Default::default()
         },
     )
     .await;
@@ -307,6 +307,7 @@ pub async fn index(
 #[derive(Default)]
 pub(crate) struct ScanOutcome {
     pub completed_walk: bool,
+    pub catalog_mismatch: bool,
     pub source: Option<std::path::PathBuf>,
     pub seen: HashSet<String>,
     pub succeeded: HashSet<String>,
@@ -323,6 +324,17 @@ pub(crate) struct ScanOutcome {
     pub seal_updates: Vec<(String, Seal)>,
 }
 
+pub const CATALOG_MISMATCH: &str =
+    "File changed after catalog verification. Use Verify folder in Library.";
+
+/// A file under a tracked root must have an approved digest, including on reuse.
+#[derive(Default)]
+pub struct VerifiedOutputs {
+    pub roots: Vec<PathBuf>,
+    pub digests: HashMap<PathBuf, String>,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn scan(
     state: &mut ScanWorkspace,
     folder: &Path,
@@ -330,6 +342,9 @@ pub(crate) async fn scan(
     engines: &Engines,
     assets: &Path,
     mut progress: impl FnMut(&Progress),
+    include_files: Option<Vec<PathBuf>>,
+    exclude_files: Vec<PathBuf>,
+    verified: Option<VerifiedOutputs>,
 ) -> Result<ScanOutcome> {
     let folder = folder.to_owned();
     if !folder.is_dir() {
@@ -339,6 +354,28 @@ pub(crate) async fn scan(
             error: Some(anyhow::anyhow!("source missing")),
             ..Default::default()
         });
+    }
+    let selected_paths = |paths: Vec<PathBuf>| -> Result<HashSet<PathBuf>> {
+        paths
+            .into_iter()
+            .map(|path| {
+                crate::estate_inventory::validate_root_path(&path)?;
+                // Leave the leaf intact for the no-follow open and walk comparisons.
+                let name = path.file_name().context("Expected a file name")?;
+                let parent = path.parent().context("Expected a parent folder")?;
+                let path = parent.canonicalize()?.join(name);
+                anyhow::ensure!(path.starts_with(&folder), "File outside selected folder");
+                Ok(path)
+            })
+            .collect()
+    };
+    let mut included = include_files.map(selected_paths).transpose()?;
+    let excluded = selected_paths(exclude_files)?;
+    if let Some(paths) = &included {
+        anyhow::ensure!(!paths.is_empty(), "No files selected");
+        for path in paths {
+            crate::estate_inventory::open_inventory_source(path, false, None)?;
+        }
     }
     let mut files = Vec::new();
     let mut stats = Progress::default();
@@ -371,6 +408,10 @@ pub(crate) async fn scan(
             }
         };
         if entry.file_type().is_file()
+            && !excluded.contains(entry.path())
+            && included
+                .as_mut()
+                .is_none_or(|paths| paths.remove(entry.path()))
             && entry
                 .path()
                 .extension()
@@ -392,6 +433,13 @@ pub(crate) async fn scan(
         {
             files.push(entry.into_path());
         }
+    }
+    anyhow::ensure!(
+        included.as_ref().is_none_or(|paths| paths.is_empty()),
+        "Selected files unavailable"
+    );
+    if included.is_some() || !excluded.is_empty() {
+        anyhow::ensure!(!files.is_empty(), "No supported files selected");
     }
     files.sort();
     stats.total = files.len() + stats.failed;
@@ -444,6 +492,15 @@ pub(crate) async fn scan(
                     outcome.retain.insert(path_text.clone());
                 }
                 return Err(anyhow::anyhow!("generation directory unavailable: {error}"));
+            }
+            if let Some(approval) = &verified {
+                if approval.roots.iter().any(|root| path.starts_with(root))
+                    && approval.digests.get(&path) != Some(&hash)
+                {
+                    outcome.changed.insert(path_text.clone());
+                    outcome.catalog_mismatch = true;
+                    bail!(CATALOG_MISMATCH);
+                }
             }
             let [staged, published] = state.unchanged(&path_text, &hash)?;
             let mut staged_error = None;

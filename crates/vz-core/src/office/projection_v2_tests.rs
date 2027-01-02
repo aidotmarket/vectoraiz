@@ -783,20 +783,21 @@ fn projection_pdf_real_jpeg_flat_image_and_document_ratio() {
         .iter()
         .any(|n| n.text.contains("FLAT_SCAN_OCR") && n.kind.contains("invisible")));
 
-    for balanced in [false, true] {
+    for ordinary_neighbors in [false, true] {
         let mut doc = Document::load_mem(&pdf(&[""], false)).unwrap();
         let mut content = b"BT /F1 12 Tf 30 700 Td (RATIO_TEXT) Tj ET\n".to_vec();
         content.extend(vec![b' '; 100_000]);
         let mut compressed = Stream::new(dictionary! {}, content);
         compressed.compress().unwrap();
+        assert!(compressed.content.len() * 100 < 100_000);
         let first = doc.add_object(compressed);
         let mut contents = vec![Object::Reference(first)];
-        if balanced {
-            let second = doc.add_object(Stream::new(
-                dictionary! {},
-                format!("%{}\n", "x".repeat(4_000)).into_bytes(),
-            ));
-            contents.push(Object::Reference(second));
+        if ordinary_neighbors {
+            // These streams bring the document below 100:1, but cannot
+            // subsidize the individual Flate stream between them.
+            let ordinary = || Stream::new(dictionary! {}, b"q Q\n".repeat(4096));
+            contents.insert(0, Object::Reference(doc.add_object(ordinary())));
+            contents.push(Object::Reference(doc.add_object(ordinary())));
         } else {
             let unused = doc.add_object(Stream::new(
                 dictionary! {"Subtype"=>"Image"},
@@ -811,15 +812,11 @@ fn projection_pdf_real_jpeg_flat_image_and_document_ratio() {
             .unwrap()
             .set("Contents", contents);
         let result = extract_with_pdfium("pdf", &save_pdf(doc), Some(&library()));
-        if balanced {
-            assert!(values(&result.unwrap()).contains("RATIO_TEXT"));
-        } else {
-            assert!(result
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("EXPANSION_RATIO_EXCEEDED"));
-        }
+        assert!(result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("EXPANSION_RATIO_EXCEEDED"));
     }
 }
 
@@ -1056,11 +1053,7 @@ fn projection_pdf_decode_caps_ignore_labels_and_resource_names() {
             .unwrap()
             .set("Resources", resources);
         let error = super::pdf::metadata(&save_pdf(doc), &mut Projection::new()).unwrap_err();
-        let expected = if mib == 300 {
-            "PROJECTION_PART_BYTES_EXCEEDED"
-        } else {
-            "PROJECTION_EXPANSION_RATIO_EXCEEDED"
-        };
+        let expected = "PROJECTION_EXPANSION_RATIO_EXCEEDED";
         assert!(
             format!("{error:#}").contains(expected),
             "{role}/{name}/{label}: {error:#}"

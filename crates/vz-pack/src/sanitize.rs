@@ -13,8 +13,6 @@ use std::{
 };
 
 const MAX_DEPTH: usize = 8;
-const MAX_BYTES: usize = 64 * 1024 * 1024;
-const MAX_ENTRIES: usize = 200_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,27 +50,12 @@ impl Changes {
             self.identity_terms.len() <= 128 && self.identity_terms.iter().all(|s| s.len() <= 256),
             "private identity input limit"
         );
-        ensure!(
-            self.edits.len() <= 50_000 && self.exclusions.len() <= 50_000,
-            "private edit count limit"
-        );
-        let mut bytes = 0usize;
-        for (key, value) in &self.edits {
-            ensure!(
-                key.len() <= 4096 && value.len() <= 1024 * 1024,
-                "edit size limit"
-            );
-            bytes = bytes
-                .checked_add(key.len() + value.len())
-                .context("edit size overflow")?;
+        for key in self.edits.keys() {
+            ensure!(key.len() <= 4096, "edit size limit");
         }
         for key in &self.exclusions {
             ensure!(key.len() <= 4096, "exclusion size limit");
-            bytes = bytes
-                .checked_add(key.len())
-                .context("exclusion size overflow")?;
         }
-        ensure!(bytes <= 8 * 1024 * 1024, "total edit size limit");
         Ok(())
     }
 }
@@ -140,12 +123,8 @@ pub fn inspect_vector_artifact(
 
 #[derive(Default)]
 pub(crate) struct Budget {
-    bytes: usize,
-    entries: usize,
     #[cfg(not(feature = "listing-originals"))]
     pub(crate) projection: Option<vz_core::office::projection::Projection>,
-    office: bool,
-    zip_entries: usize,
     #[cfg(feature = "listing-originals")]
     pub(crate) removals: Vec<vz_core::office::Removal>,
     #[cfg(feature = "listing-originals")]
@@ -158,51 +137,12 @@ pub(crate) struct Budget {
     pub(crate) chart_sources: BTreeMap<String, vz_core::office::ChartSources>,
     pub(crate) cancel: Option<tokio_util::sync::CancellationToken>,
     pub(crate) started: Option<std::time::Instant>,
-    current_part: String,
     #[cfg(feature = "listing-originals")]
     pub(crate) worker_time: BTreeMap<String, std::time::Duration>,
 }
 impl Budget {
     pub(crate) fn enable_office(&mut self) {
-        self.office = true;
         self.started.get_or_insert_with(std::time::Instant::now);
-    }
-    fn max_bytes(&self) -> usize {
-        if self.office {
-            2 * 1024 * 1024 * 1024
-        } else {
-            MAX_BYTES
-        }
-    }
-    fn charge(&mut self, bytes: usize) -> Result<()> {
-        self.bytes = self
-            .bytes
-            .checked_add(bytes)
-            .context("expanded size overflow")?;
-        self.entries += 1;
-        if self.office {
-            ensure!(
-                self.bytes <= self.max_bytes(),
-                "OFFICE_PACK_EXPANDED_BYTES_LIMIT_EXCEEDED at {}: {} / {} bytes",
-                self.current_part,
-                self.bytes,
-                self.max_bytes()
-            );
-            ensure!(
-                self.entries <= 20_000_000,
-                "OFFICE_PACK_INVENTORY_LIMIT_EXCEEDED at {}: {} / 20000000 entries",
-                self.current_part,
-                self.entries
-            );
-        }
-        ensure!(
-            self.bytes <= self.max_bytes()
-                && self.entries <= if self.office { 20_000_000 } else { MAX_ENTRIES },
-            "inspection limit exceeded: {} bytes / {} entries",
-            self.bytes,
-            self.entries
-        );
-        Ok(())
     }
 }
 
@@ -230,10 +170,8 @@ fn entry(
     kind: &str,
     value: Option<String>,
     changes: &Changes,
-    budget: &mut Budget,
+    _budget: &mut Budget,
 ) -> Result<()> {
-    budget.current_part = location.into();
-    budget.charge(location.len() + value.as_ref().map_or(0, String::len))?;
     let lower = value.as_deref().unwrap_or_default().to_lowercase();
     let category = format!("{kind} {location}").to_lowercase();
     let warning = ["confidential", "project", "client"]
@@ -292,7 +230,7 @@ fn extension(name: &str) -> Result<&str> {
     Ok(ext)
 }
 
-/// Rebuild one artifact in memory, bounded across all recursive calls. Mapping
+/// Rebuild one artifact in memory. Mapping
 /// is private and is intentionally a separate result from delivered bytes.
 pub(crate) fn rewrite(
     name: &str,
@@ -301,7 +239,6 @@ pub(crate) fn rewrite(
     mapping: &mut BTreeMap<String, String>,
     budget: &mut Budget,
 ) -> Result<Vec<u8>> {
-    budget.current_part = name.into();
     transform(name, input, changes, mapping, budget, 0)
 }
 
@@ -313,12 +250,10 @@ fn transform(
     budget: &mut Budget,
     depth: usize,
 ) -> Result<Vec<u8>> {
-    budget.current_part = name.into();
     if ["docx", "xlsx", "pptx"].contains(&extension(name)?) {
         budget.enable_office();
     }
     ensure!(depth <= MAX_DEPTH, "container depth limit");
-    budget.charge(input.len())?;
     match extension(name)? {
         #[cfg(not(feature = "listing-originals"))]
         "docx" | "xlsx" | "pptx" => anyhow::bail!("original-file handler disabled"),
@@ -328,13 +263,6 @@ fn transform(
             budget
                 .chart_sources
                 .insert(name.into(), report.chart_sources.clone());
-            budget.zip_entries += report.source_parts;
-            ensure!(
-                budget.zip_entries <= 100_000,
-                "OFFICE_PACK_ZIP_ENTRIES_LIMIT_EXCEEDED at {name}: {} / 100000 entries",
-                budget.zip_entries
-            );
-            budget.charge(report.expanded_bytes as usize)?;
             let removal_warnings: BTreeSet<_> = report
                 .removals
                 .iter()
@@ -362,21 +290,6 @@ fn transform(
         }
         "zip" => {
             let mut archive = zip::ZipArchive::new(Cursor::new(input))?;
-            for i in 0..archive.len() {
-                let part = archive.by_index(i)?;
-                if [".docx", ".xlsx", ".pptx"]
-                    .iter()
-                    .any(|suffix| part.name().ends_with(suffix))
-                {
-                    budget.enable_office();
-                }
-            }
-            budget.zip_entries += archive.len();
-            ensure!(
-                budget.zip_entries <= if budget.office { 100_000 } else { MAX_ENTRIES },
-                "ZIP entry limit: {}",
-                budget.zip_entries
-            );
             let mut seen = BTreeSet::new();
             let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
             for i in 0..archive.len() {
@@ -401,10 +314,6 @@ fn transform(
                     continue;
                 }
                 ensure!(
-                    part.size() <= budget.max_bytes() as u64,
-                    "ZIP expanded byte limit"
-                );
-                ensure!(
                     part.size() <= part.compressed_size().saturating_mul(100),
                     "ZIP expansion ratio exceeds 100:1 at {location}"
                 );
@@ -414,9 +323,8 @@ fn transform(
                 mapping.insert(location.clone(), format!("{name}!{neutral}"));
                 let mut bytes = Vec::new();
                 part.by_ref()
-                    .take(budget.max_bytes() as u64 + 1)
+                    .take(declared.saturating_add(1))
                     .read_to_end(&mut bytes)?;
-                ensure!(bytes.len() <= budget.max_bytes(), "ZIP expanded byte limit");
                 ensure!(
                     bytes.len() as u64 == declared,
                     "ZIP declared/actual size mismatch at {location}"
@@ -433,16 +341,17 @@ fn transform(
                 output.start_file(
                     neutral,
                     zip::write::SimpleFileOptions::default()
+                        .large_file(bytes.len() as u64 >= u32::MAX as u64)
                         .compression_method(zip::CompressionMethod::Stored),
                 )?;
                 output.write_all(&bytes)?;
             }
             Ok(output.finish()?.into_inner())
         }
-        "parquet" => rewrite_parquet(name, input, changes, budget),
+        "parquet" => rewrite_parquet(name, input, changes),
         "json" => {
             let mut value: Value = serde_json::from_slice(input)?;
-            rewrite_json(&mut value, name, changes, budget, depth)?;
+            rewrite_json(&mut value, name, changes, depth)?;
             value.sort_all_objects();
             Ok(serde_json::to_vec_pretty(&value)?)
         }
@@ -465,15 +374,8 @@ fn transform(
     }
 }
 
-fn rewrite_json(
-    value: &mut Value,
-    location: &str,
-    changes: &Changes,
-    budget: &mut Budget,
-    depth: usize,
-) -> Result<()> {
+fn rewrite_json(value: &mut Value, location: &str, changes: &Changes, depth: usize) -> Result<()> {
     ensure!(depth <= 64, "JSON depth limit");
-    budget.charge(0)?;
     match value {
         Value::Object(map) => {
             let old = std::mem::take(map);
@@ -482,7 +384,7 @@ fn rewrite_json(
                 if changes.exclusions.contains(&path) {
                     continue;
                 }
-                rewrite_json(&mut value, &path, changes, budget, depth + 1)?;
+                rewrite_json(&mut value, &path, changes, depth + 1)?;
                 let key = changes
                     .edits
                     .get(&format!("{path}/@key"))
@@ -496,13 +398,7 @@ fn rewrite_json(
         }
         Value::Array(values) => {
             for (i, value) in values.iter_mut().enumerate() {
-                rewrite_json(
-                    value,
-                    &format!("{location}/{i}"),
-                    changes,
-                    budget,
-                    depth + 1,
-                )?;
+                rewrite_json(value, &format!("{location}/{i}"), changes, depth + 1)?;
             }
         }
         Value::String(text) => {
@@ -584,12 +480,7 @@ fn structural_column(name: &str) -> bool {
     PROTECTED_COLUMNS.contains(&name)
 }
 
-fn rewrite_parquet(
-    name: &str,
-    input: &[u8],
-    changes: &Changes,
-    budget: &mut Budget,
-) -> Result<Vec<u8>> {
+fn rewrite_parquet(name: &str, input: &[u8], changes: &Changes) -> Result<Vec<u8>> {
     let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(input))?;
     let schema = reader.schema();
     ensure!(
@@ -628,7 +519,6 @@ fn rewrite_parquet(
     let mut row_offset = 0;
     for batch in reader.with_batch_size(256).build()? {
         let batch = batch?;
-        budget.charge(batch.get_array_memory_size())?;
         let mut columns: Vec<ArrayRef> = Vec::new();
         for (column, array) in batch.columns().iter().enumerate() {
             if let Some(strings) = array.as_any().downcast_ref::<StringArray>() {
@@ -693,25 +583,11 @@ fn inspect_at(
     budget: &mut Budget,
     depth: usize,
 ) -> Result<()> {
-    budget.current_part = name.into();
     if ["docx", "xlsx", "pptx"].contains(&extension(name)?) {
         budget.enable_office();
     }
-    if extension(name)? == "zip" {
-        let mut archive = zip::ZipArchive::new(Cursor::new(input))?;
-        for i in 0..archive.len() {
-            let part = archive.by_index(i)?;
-            if [".docx", ".xlsx", ".pptx"]
-                .iter()
-                .any(|ext| part.name().ends_with(ext))
-            {
-                budget.enable_office();
-            }
-        }
-    }
     ensure!(depth <= MAX_DEPTH, "container depth limit");
     check_identifier(name, &changes.identity_terms)?;
-    budget.charge(input.len())?;
     entry(
         out,
         name,
@@ -726,13 +602,6 @@ fn inspect_at(
         #[cfg(feature = "listing-originals")]
         "docx" | "xlsx" | "pptx" => {
             let (_, report) = office_worker(name, input, budget, true)?;
-            budget.zip_entries += report.parts;
-            ensure!(
-                budget.zip_entries <= 100_000,
-                "OFFICE_PACK_ZIP_ENTRIES_LIMIT_EXCEEDED at {name}: {} / 100000 entries",
-                budget.zip_entries
-            );
-            budget.charge(report.expanded_bytes as usize)?;
             for v in report.inventory {
                 let location = format!("{name}!{}", v.location);
                 entry(out, &location, &v.kind, v.value, changes, budget)?;
@@ -772,12 +641,6 @@ fn inspect_at(
         }
         "zip" => {
             let mut zip = zip::ZipArchive::new(Cursor::new(input))?;
-            budget.zip_entries += zip.len();
-            ensure!(
-                budget.zip_entries <= if budget.office { 100_000 } else { MAX_ENTRIES },
-                "ZIP readback entry limit at {name}: {}",
-                budget.zip_entries
-            );
             let mut seen = BTreeSet::new();
             entry(
                 out,
@@ -799,10 +662,7 @@ fn inspect_at(
                     mode == 0 || mode == 0o100000,
                     "rebuilt ZIP link/special entry forbidden"
                 );
-                ensure!(
-                    !part.is_dir() && part.size() <= budget.max_bytes() as u64,
-                    "invalid rebuilt ZIP entry"
-                );
+                ensure!(!part.is_dir(), "invalid rebuilt ZIP entry");
                 let location = format!("{name}!{}", part.name());
                 let declared = part.size();
                 ensure!(
@@ -811,7 +671,7 @@ fn inspect_at(
                 );
                 let mut bytes = Vec::new();
                 part.by_ref()
-                    .take(budget.max_bytes() as u64 + 1)
+                    .take(declared.saturating_add(1))
                     .read_to_end(&mut bytes)?;
                 ensure!(
                     bytes.len() as u64 == declared,
@@ -845,7 +705,6 @@ fn inspect_at(
             let mut offset = 0;
             for batch in reader.with_batch_size(256).build()? {
                 let batch = batch?;
-                budget.charge(batch.get_array_memory_size())?;
                 for (column, array) in batch.columns().iter().enumerate() {
                     for row in 0..batch.num_rows() {
                         let value = if array.is_null(row) {
@@ -1721,19 +1580,6 @@ mod tests {
             &Changes::default(),
             &mut BTreeMap::new(),
             &mut Budget::default()
-        )
-        .is_err());
-        let mut budget = Budget {
-            bytes: MAX_BYTES,
-            entries: 0,
-            ..Budget::default()
-        };
-        assert!(rewrite(
-            "x.txt",
-            b"x",
-            &Changes::default(),
-            &mut BTreeMap::new(),
-            &mut budget
         )
         .is_err());
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));

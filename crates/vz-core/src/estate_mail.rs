@@ -6,12 +6,14 @@ use mailparse::{DispositionType, MailHeaderMap};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, io::BufRead, path::Path};
 
-pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+// The 128 MiB message and 256 MiB projection limits leave ample headroom
+// for MIME decoding below the worker's 1,536 MiB RSS watchdog.
+pub const MAX_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_DEPTH: usize = 16;
 const MAX_PARTS: usize = 512;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_ENVELOPE_BYTES: usize = 1024;
-const MAX_PROJECTED_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PROJECTED_BYTES: usize = 2 * MAX_MESSAGE_BYTES;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct MessageSpan {
@@ -802,6 +804,23 @@ fn classify(error: &anyhow::Error) -> Status {
 mod tests {
     use super::*;
     use std::io::{BufReader, Cursor, Read};
+
+    #[test]
+    fn estate_inventory_projects_large_message() {
+        let mut message = b"Subject: large\r\n\r\n".to_vec();
+        message.resize(17 * 1024 * 1024, b'x');
+        let mut frame = (message.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(&message);
+        let decoded = crate::worker::read_estate_message(frame.as_slice()).unwrap();
+        let items = project(&decoded, None);
+        assert_eq!(items[0].extraction.status, Status::Extracted);
+        assert_eq!(items[0].size, Some(message.len() as u64));
+        assert!(items[0]
+            .extraction
+            .units
+            .iter()
+            .any(|unit| { unit.location == "mail/body" && unit.value.len() > 16 * 1024 * 1024 }));
+    }
 
     #[test]
     fn estate_mbox_recovers_after_an_oversized_message_without_buffering_long_lines() {

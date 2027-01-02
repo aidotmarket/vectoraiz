@@ -9,7 +9,7 @@
 .env.*
 THIRD_PARTY_NOTICES
 
-/.assets/
+/.assets
 /.vz-index/
 /spike/pack-output/
 /.tools/
